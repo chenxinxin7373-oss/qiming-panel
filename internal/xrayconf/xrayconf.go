@@ -129,13 +129,18 @@ func GenerateVLESSReality(spec InboundSpec) ([]byte, error) {
 	return json.MarshalIndent(cfg, "", "  ")
 }
 
-// ValidateStructural checks the config parses and carries only VLESS
-// inbounds, each with at least one client. It never shells out. An
-// explicitly empty config (no inbounds at all) is valid — it is the
-// empty config (ADR-003) and must pass so it can be applied. What is
-// still rejected: invalid JSON, a non-VLESS inbound, and a half-built
-// config — an inbound that is present but has zero clients. The empty
-// state must be "no inbounds", never "an inbound with no clients".
+// ValidateStructural checks the config parses and carries only
+// supported inbounds, each with at least one client. It never shells
+// out. An explicitly empty config (no inbounds at all) is valid — it
+// is the empty config (ADR-003) and must pass so it can be applied.
+// What is still rejected: invalid JSON, an unsupported protocol, and
+// a half-built config — an inbound that is present but has zero
+// clients. The empty state must be "no inbounds", never "an inbound
+// with no clients". v0.2 accepts vless, trojan and shadowsocks
+// (ADR-009); the per-protocol client shape is checked too: VLESS
+// clients carry a uuid, Trojan clients a password, Shadowsocks
+// clients a password (plus a method for legacy methods, empty for
+// SS2022 — Xray rejects anything else).
 func ValidateStructural(raw []byte) error {
 	if !json.Valid(raw) {
 		return fmt.Errorf("xrayconf: config is not valid JSON")
@@ -145,8 +150,12 @@ func ValidateStructural(raw []byte) error {
 			Protocol string `json:"protocol"`
 			Port     int    `json:"port"`
 			Settings struct {
-				Clients []struct {
-					ID string `json:"id"`
+				Method   string `json:"method"`
+				Password string `json:"password"`
+				Clients  []struct {
+					ID       string `json:"id"`
+					Password string `json:"password"`
+					Method   string `json:"method"`
 				} `json:"clients"`
 			} `json:"settings"`
 		} `json:"inbounds"`
@@ -159,11 +168,55 @@ func ValidateStructural(raw []byte) error {
 		return nil
 	}
 	for _, in := range cfg.Inbounds {
-		if in.Protocol != "vless" {
-			return fmt.Errorf("xrayconf: unsupported protocol %q (v0.1 only supports vless)", in.Protocol)
-		}
-		if len(in.Settings.Clients) == 0 {
-			return fmt.Errorf("xrayconf: inbound on port %d has no clients", in.Port)
+		switch in.Protocol {
+		case "vless":
+			if len(in.Settings.Clients) == 0 {
+				return fmt.Errorf("xrayconf: inbound on port %d has no clients", in.Port)
+			}
+			for _, c := range in.Settings.Clients {
+				if c.ID == "" {
+					return fmt.Errorf("xrayconf: vless inbound on port %d has a client without uuid", in.Port)
+				}
+			}
+		case "trojan":
+			if len(in.Settings.Clients) == 0 {
+				return fmt.Errorf("xrayconf: inbound on port %d has no clients", in.Port)
+			}
+			for _, c := range in.Settings.Clients {
+				if c.Password == "" {
+					return fmt.Errorf("xrayconf: trojan inbound on port %d has a client without password", in.Port)
+				}
+			}
+		case "shadowsocks":
+			if in.Settings.Method == "" {
+				return fmt.Errorf("xrayconf: shadowsocks inbound on port %d has no method", in.Port)
+			}
+			if err := ValidateSSMethod(in.Settings.Method); err != nil {
+				return err
+			}
+			if len(in.Settings.Clients) == 0 {
+				return fmt.Errorf("xrayconf: inbound on port %d has no clients", in.Port)
+			}
+			for _, c := range in.Settings.Clients {
+				if c.Password == "" {
+					return fmt.Errorf("xrayconf: shadowsocks inbound on port %d has a client without password", in.Port)
+				}
+				if IsSS2022Method(in.Settings.Method) {
+					if c.Method != "" {
+						return fmt.Errorf("xrayconf: ss2022 clients must have an empty method")
+					}
+					if err := SS2022KeyLen(in.Settings.Method, c.Password); err != nil {
+						return err
+					}
+				} else if c.Method == "" {
+					return fmt.Errorf("xrayconf: legacy shadowsocks inbound on port %d has a client without method", in.Port)
+				}
+			}
+			if IsSS2022Method(in.Settings.Method) && in.Settings.Password == "" {
+				return fmt.Errorf("xrayconf: ss2022 inbound on port %d requires a top-level password", in.Port)
+			}
+		default:
+			return fmt.Errorf("xrayconf: unsupported protocol %q (only vless, trojan and shadowsocks are supported)", in.Protocol)
 		}
 	}
 	return nil

@@ -111,11 +111,16 @@ type Node struct {
 
 // Client — clients table: the grant of a user on an inbound.
 // Traffic attribution is by (user_id, inbound_id) through this row.
+// A row is the user's credential bundle for that inbound: UUID for
+// VLESS, Password for Trojan / Shadowsocks (v0.2, ADR-009). Both are
+// generated together at creation; Password is empty only for rows
+// created before migration 007, which the Master backfills at startup.
 type Client struct {
 	ID        int64     `json:"id"`
 	UserID    int64     `json:"user_id"`
 	InboundID int64     `json:"inbound_id"`
 	UUID      string    `json:"uuid"`
+	Password  string    `json:"password,omitempty"`
 	Enabled   bool      `json:"enabled"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`

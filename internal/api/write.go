@@ -105,9 +105,13 @@ func isValidUUID(s string) bool {
 // --- inbound settings validation (doc §7) ---
 
 type inboundSettingsJSON struct {
-	Clients []struct {
-		ID   string `json:"id"`
-		Flow string `json:"flow"`
+	Method   string `json:"method"`
+	Password string `json:"password"`
+	Clients  []struct {
+		ID       string `json:"id"`
+		Password string `json:"password"`
+		Method   string `json:"method"`
+		Flow     string `json:"flow"`
 	} `json:"clients"`
 }
 
@@ -122,6 +126,168 @@ type inboundStreamJSON struct {
 		ShortID     string   `json:"shortId"`
 		Fingerprint string   `json:"fingerprint"`
 	} `json:"realitySettings"`
+}
+
+// validateInbound dispatches to the per-protocol validator (v0.2,
+// ADR-009): vless and trojan share the REALITY stream shape, only
+// the credential differs (uuid vs password); shadowsocks has its own
+// settings shape (method + server key) and plain TCP. Every other
+// protocol is still rejected with a 400.
+func validateInbound(protocol string, port int, settingsRaw, streamRaw json.RawMessage) error {
+	switch protocol {
+	case "vless":
+		return validateVLESSInbound(port, settingsRaw, streamRaw)
+	case "trojan":
+		return validateTrojanInbound(port, settingsRaw, streamRaw)
+	case "shadowsocks":
+		return validateSSInbound(port, settingsRaw, streamRaw)
+	default:
+		return fmt.Errorf("unsupported protocol %q (only vless, trojan and shadowsocks are supported)", protocol)
+	}
+}
+
+// validateTrojanInbound checks a Trojan + REALITY inbound: the stream
+// is validated exactly like VLESS (dest, serverNames, keypair,
+// shortId, fingerprint); the settings clients are only a template
+// (membership is merged from the clients table), so a stored entry
+// just needs a non-empty password when present. Trojan + TLS is
+// rejected — v0.2 only offers Trojan + REALITY (ADR-009 §1).
+func validateTrojanInbound(port int, settingsRaw, streamRaw json.RawMessage) error {
+	if len(bytes.TrimSpace(settingsRaw)) == 0 || bytes.TrimSpace(settingsRaw)[0] != '{' {
+		return fmt.Errorf("settings must be a JSON object")
+	}
+	var settings inboundSettingsJSON
+	if err := json.Unmarshal(settingsRaw, &settings); err != nil {
+		return fmt.Errorf("settings: %w", err)
+	}
+	for _, c := range settings.Clients {
+		if c.Password == "" {
+			return fmt.Errorf("settings.clients: trojan client password is required")
+		}
+	}
+	if len(bytes.TrimSpace(streamRaw)) == 0 || bytes.TrimSpace(streamRaw)[0] != '{' {
+		return fmt.Errorf("stream_settings must be a JSON object")
+	}
+	var stream inboundStreamJSON
+	if err := json.Unmarshal(streamRaw, &stream); err != nil {
+		return fmt.Errorf("stream_settings: %w", err)
+	}
+	if stream.Network != "" && stream.Network != "tcp" {
+		return fmt.Errorf("stream_settings.network: unsupported network %q (only tcp is supported)", stream.Network)
+	}
+	if stream.Security != "reality" {
+		return fmt.Errorf("stream_settings.security: unsupported security %q (trojan only supports reality in v0.2)", stream.Security)
+	}
+	r := stream.Reality
+	if r.Dest == "" {
+		return fmt.Errorf("stream_settings.realitySettings.dest is required")
+	}
+	if len(r.ServerNames) == 0 || r.ServerNames[0] == "" {
+		return fmt.Errorf("stream_settings.realitySettings.serverNames must not be empty")
+	}
+	if r.PrivateKey == "" || r.PublicKey == "" {
+		return fmt.Errorf("stream_settings.realitySettings requires a REALITY key pair (generate with `xray x25519`)")
+	}
+	if r.ShortID == "" {
+		return fmt.Errorf("stream_settings.realitySettings.shortId is required (xray requires a non-empty shortIds list)")
+	}
+	fingerprint := r.Fingerprint
+	if fingerprint == "" {
+		fingerprint = "chrome"
+	}
+	samplePassword, err := xrayconf.GeneratePassword(22)
+	if err != nil {
+		return err
+	}
+	cfg, err := xrayconf.GenerateTrojanReality(xrayconf.TrojanSpec{
+		Port:    port,
+		Clients: []xrayconf.TrojanClientEntry{{Password: samplePassword}},
+		Reality: xrayconf.RealityParams{
+			Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
+			PublicKey: r.PublicKey, ShortID: r.ShortID, Fingerprint: fingerprint,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return xrayconf.ValidateStructural(cfg)
+}
+
+// validateSSInbound checks a Shadowsocks inbound: settings.method
+// must be one of the six supported methods (ADR-009 §3); SS2022
+// needs a top-level password of the exact key length and per-client
+// methods must be empty; legacy methods need no top-level password
+// and stored clients must carry the inbound's method. The stream is
+// plain TCP — any security setting is rejected.
+func validateSSInbound(port int, settingsRaw, streamRaw json.RawMessage) error {
+	if len(bytes.TrimSpace(settingsRaw)) == 0 || bytes.TrimSpace(settingsRaw)[0] != '{' {
+		return fmt.Errorf("settings must be a JSON object")
+	}
+	var settings inboundSettingsJSON
+	if err := json.Unmarshal(settingsRaw, &settings); err != nil {
+		return fmt.Errorf("settings: %w", err)
+	}
+	if err := xrayconf.ValidateSSMethod(settings.Method); err != nil {
+		return fmt.Errorf("settings.method: %w", err)
+	}
+	is2022 := xrayconf.IsSS2022Method(settings.Method)
+	if is2022 {
+		if settings.Password == "" {
+			return fmt.Errorf("settings.password is required for ss2022 (the server key)")
+		}
+		if err := xrayconf.SS2022KeyLen(settings.Method, settings.Password); err != nil {
+			return fmt.Errorf("settings.password: %w", err)
+		}
+	}
+	for _, c := range settings.Clients {
+		if c.Password == "" {
+			return fmt.Errorf("settings.clients: shadowsocks client password is required")
+		}
+		if is2022 {
+			if c.Method != "" {
+				return fmt.Errorf("settings.clients: ss2022 clients must have an empty method")
+			}
+			if err := xrayconf.SS2022KeyLen(settings.Method, c.Password); err != nil {
+				return fmt.Errorf("settings.clients: %w", err)
+			}
+		} else if c.Method != "" && c.Method != settings.Method {
+			return fmt.Errorf("settings.clients: client method %q does not match inbound method %q", c.Method, settings.Method)
+		}
+	}
+	if len(bytes.TrimSpace(streamRaw)) == 0 || bytes.TrimSpace(streamRaw)[0] != '{' {
+		return fmt.Errorf("stream_settings must be a JSON object")
+	}
+	var stream inboundStreamJSON
+	if err := json.Unmarshal(streamRaw, &stream); err != nil {
+		return fmt.Errorf("stream_settings: %w", err)
+	}
+	if stream.Network != "" && stream.Network != "tcp" {
+		return fmt.Errorf("stream_settings.network: unsupported network %q (only tcp is supported)", stream.Network)
+	}
+	if stream.Security != "" && stream.Security != "none" {
+		return fmt.Errorf("stream_settings.security: unsupported security %q (shadowsocks uses plain tcp)", stream.Security)
+	}
+	samplePassword, err := xrayconf.GeneratePassword(22)
+	if err != nil {
+		return err
+	}
+	sample := xrayconf.ShadowsocksSpec{
+		Port: port, Method: settings.Method, Password: settings.Password,
+	}
+	if is2022 {
+		key, err := xrayconf.GenerateSS2022Key(settings.Method)
+		if err != nil {
+			return err
+		}
+		sample.Clients = []xrayconf.SSClientEntry{{Password: key}}
+	} else {
+		sample.Clients = []xrayconf.SSClientEntry{{Password: samplePassword, Method: settings.Method}}
+	}
+	cfg, err := xrayconf.GenerateShadowsocks(sample)
+	if err != nil {
+		return err
+	}
+	return xrayconf.ValidateStructural(cfg)
 }
 
 // validateVLESSInbound checks the settings / stream_settings JSON of a
@@ -375,8 +541,8 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	if protocol == "" {
 		protocol = "vless"
 	}
-	if protocol != "vless" {
-		http.Error(w, "unsupported protocol "+protocol+": v0.1 only supports vless (trojan/shadowsocks arrive in v0.2)", http.StatusBadRequest)
+	if protocol != "vless" && protocol != "trojan" && protocol != "shadowsocks" {
+		http.Error(w, "unsupported protocol "+protocol+": only vless, trojan and shadowsocks are supported", http.StatusBadRequest)
 		return
 	}
 	if req.Port < 1 || req.Port > 65535 {
@@ -389,11 +555,11 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	}
 	// Build the desired config and structurally validate it BEFORE
 	// anything is persisted (doc §7/§8): a bad config never lands.
-	if err := validateVLESSInbound(req.Port, req.Settings, req.StreamSettings); err != nil {
+	if err := validateInbound(protocol, req.Port, req.Settings, req.StreamSettings); err != nil {
 		http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	in, node, code, err := s.createInboundPersist(r, serverID, req.Port, req.Settings, req.StreamSettings, req.Name, req.GroupID, req.Sort, "expert")
+	in, node, code, err := s.createInboundPersist(r, serverID, protocol, req.Port, req.Settings, req.StreamSettings, req.Name, req.GroupID, req.Sort, "expert")
 	if err != nil {
 		http.Error(w, err.Error(), code)
 		return
@@ -406,9 +572,9 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 // conflict check, default name, the transactional
 // CreateInboundWithNode, auto-apply notification and the audit log.
 // The caller must already have validated the desired config
-// (validateVLESSInbound) — a bad config never reaches here. mode is
+// (validateInbound) — a bad config never reaches here. mode is
 // "expert" or "simple" and is recorded in the audit detail only.
-func (s *Server) createInboundPersist(r *http.Request, serverID int64, port int, settingsRaw, streamRaw json.RawMessage, name string, groupID *int64, sort int, mode string) (*core.Inbound, *core.Node, int, error) {
+func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol string, port int, settingsRaw, streamRaw json.RawMessage, name string, groupID *int64, sort int, mode string) (*core.Inbound, *core.Node, int, error) {
 	ctx := r.Context()
 	inUse, err := s.portInUse(ctx, serverID, port, 0)
 	if err != nil {
@@ -422,7 +588,7 @@ func (s *Server) createInboundPersist(r *http.Request, serverID int64, port int,
 		name = fmt.Sprintf("启明-%d", port)
 	}
 	in := &core.Inbound{
-		ServerID: serverID, Protocol: "vless", Port: port,
+		ServerID: serverID, Protocol: protocol, Port: port,
 		Settings: string(settingsRaw), StreamSettings: string(streamRaw),
 		ConfigVersion: 1, SyncStatus: "pending", Enabled: true,
 	}
@@ -439,7 +605,7 @@ func (s *Server) createInboundPersist(r *http.Request, serverID int64, port int,
 	}
 	s.notifyApply(in.ID)
 	s.audit(r, "inbound.create", fmt.Sprintf("inbound:%d", in.ID),
-		fmt.Sprintf("protocol=vless port=%d mode=%s sync_status=pending", in.Port, mode))
+		fmt.Sprintf("protocol=%s port=%d mode=%s sync_status=pending", in.Protocol, in.Port, mode))
 	return in, node, 0, nil
 }
 
@@ -447,6 +613,22 @@ func (s *Server) createInboundPersist(r *http.Request, serverID int64, port int,
 
 type createClientRequest struct {
 	InboundID int64 `json:"inbound_id"`
+}
+
+// clientPasswordForInbound picks the password shape for a new grant:
+// an SS2022 inbound gets a fixed-length base64 key for its method,
+// every other protocol gets a 22-char random password. The stored
+// value is what desired-config and subscriptions merge verbatim.
+func clientPasswordForInbound(in *core.Inbound) (string, error) {
+	if in.Protocol == "shadowsocks" {
+		var settings struct {
+			Method string `json:"method"`
+		}
+		if err := json.Unmarshal([]byte(in.Settings), &settings); err == nil && xrayconf.IsSS2022Method(settings.Method) {
+			return xrayconf.GenerateSS2022Key(settings.Method)
+		}
+	}
+	return xrayconf.GeneratePassword(22)
 }
 
 func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
@@ -501,7 +683,21 @@ func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	c := &core.Client{UserID: userID, InboundID: req.InboundID, UUID: uuid, Enabled: true}
+	// The password credential (Trojan / Shadowsocks, ADR-009) is
+	// generated together with the uuid: one client row is one
+	// credential bundle, and every protocol the user later gets an
+	// inbound for already has its credential waiting. One exception:
+	// an SS2022 inbound needs a fixed-length base64 key per user, not
+	// a 22-char password — generate the right shape at grant time so
+	// the grant response already carries the real key (the lazy
+	// ensure in desired-config would otherwise replace it on the
+	// first apply, and the response would be stale).
+	password, err := clientPasswordForInbound(in)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	c := &core.Client{UserID: userID, InboundID: req.InboundID, UUID: uuid, Password: password, Enabled: true}
 	if err := s.Store.CreateClient(r.Context(), c); err != nil {
 		if isUniqueViolation(err) {
 			http.Error(w, "client already exists for this inbound", http.StatusConflict)
@@ -879,8 +1075,10 @@ func (s *Server) handlePatchInbound(w http.ResponseWriter, r *http.Request) {
 	}
 	if desiredChanged {
 		// Re-validate the (possibly changed) desired config before
-		// persisting — a bad config never lands (doc §7/§8).
-		if err := validateVLESSInbound(in.Port, newSettings, newStream); err != nil {
+		// persisting — a bad config never lands (doc §7/§8). The
+		// protocol itself is immutable: changing it means new
+		// settings of a different shape, so create a new inbound.
+		if err := validateInbound(in.Protocol, in.Port, newSettings, newStream); err != nil {
 			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 			return
 		}

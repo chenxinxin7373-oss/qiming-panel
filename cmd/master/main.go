@@ -86,6 +86,17 @@ func main() {
 		log.Fatalf("ensure admin: %v", err)
 	}
 
+	// v0.2 (ADR-009): clients created before migration 007 have no
+	// password credential. Backfill them at startup so Trojan /
+	// Shadowsocks inbounds always have complete credential bundles;
+	// a failure here is not fatal — the lazy ensure in the
+	// desired-config / subscription builders covers the rest.
+	if n, err := api.BackfillClientPasswords(context.Background(), st); err != nil {
+		log.Printf("warning: backfill client passwords: %v (%d done)", err, n)
+	} else if n > 0 {
+		log.Printf("backfilled passwords for %d pre-007 client(s)", n)
+	}
+
 	apiSrv := api.NewServer(st, version)
 	apiSrv.SetXrayBin(*xrayBin)
 	apiSrv.ConfigureAutoApply(api.AutoApplyConfig{

@@ -92,6 +92,14 @@ type NodeStore interface {
 
 type ClientStore interface {
 	CreateClient(ctx context.Context, c *core.Client) error
+	// SetClientPassword writes one client's password credential (v0.2,
+	// ADR-009) — the startup backfill for pre-007 rows and the lazy
+	// ensure in the desired-config / subscription builders.
+	SetClientPassword(ctx context.Context, id int64, password string) error
+	// ListClientsWithEmptyPassword returns pre-007 rows that never got
+	// a password credential (password IS NULL or '') — the startup
+	// backfill's input. A second backfill finds none: idempotent.
+	ListClientsWithEmptyPassword(ctx context.Context) ([]core.Client, error)
 	GetClientByUUID(ctx context.Context, uuid string) (*core.Client, error)
 	ListClientsByUser(ctx context.Context, userID int64) ([]core.Client, error)
 	// ListClientsByInbound returns every grant on one inbound — the

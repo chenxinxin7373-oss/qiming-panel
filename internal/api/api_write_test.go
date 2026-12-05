@@ -148,13 +148,18 @@ func TestAdminWriteFlow(t *testing.T) {
 		t.Fatalf("node not persisted for inbound: %v %+v", err, n)
 	}
 
-	// 6. Port conflict -> 409; trojan -> 400; bad REALITY -> 400 and nothing stored.
+	// 6. Port conflict -> 409; vmess -> 400; bad REALITY -> 400 and nothing stored.
 	code, body, _ = doReq(t, h, "POST", "/api/v1/admin/inbounds",
 		fmt.Sprintf(`{"server_id":1,"protocol":"vless","port":443,"settings":{"clients":[]},"stream_settings":%s}`, realitySettings), admin)
 	expectCode(t, "duplicate port", code, http.StatusConflict, body)
 	code, body, _ = doReq(t, h, "POST", "/api/v1/admin/inbounds",
+		fmt.Sprintf(`{"server_id":1,"protocol":"vmess","port":8443,"settings":{},"stream_settings":%s}`, realitySettings), admin)
+	expectCode(t, "vmess protocol", code, http.StatusBadRequest, body)
+	// Trojan is supported since v0.2 (ADR-009): the same REALITY
+	// stream with an empty settings template creates fine.
+	code, body, _ = doReq(t, h, "POST", "/api/v1/admin/inbounds",
 		fmt.Sprintf(`{"server_id":1,"protocol":"trojan","port":8443,"settings":{},"stream_settings":%s}`, realitySettings), admin)
-	expectCode(t, "trojan protocol", code, http.StatusBadRequest, body)
+	expectCode(t, "trojan protocol", code, http.StatusCreated, body)
 	badReality := `{"network":"tcp","security":"reality","realitySettings":{"dest":"www.example.com:443","serverNames":["www.example.com"],"privateKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","shortId":"a1b2c3d4","fingerprint":"chrome"}}`
 	code, body, _ = doReq(t, h, "POST", "/api/v1/admin/inbounds",
 		fmt.Sprintf(`{"server_id":1,"protocol":"vless","port":8444,"settings":{},"stream_settings":%s}`, badReality), admin)

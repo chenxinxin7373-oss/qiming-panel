@@ -65,6 +65,9 @@ export interface Client {
   user_id: number
   inbound_id: number
   uuid: string
+  // Password credential for Trojan / Shadowsocks inbounds (v0.2,
+  // ADR-009): generated together with the uuid, one bundle per row.
+  password?: string
   enabled: boolean
   created_at: string
   updated_at: string

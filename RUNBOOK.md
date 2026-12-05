@@ -260,9 +260,11 @@ curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users \
   -H 'Content-Type: application/json' \
   -d '{"username":"alice","password":"AlicePass123","role":"user","plan_id":1,"expires_at":"2030-01-01T00:00:00Z","traffic_limit_bytes":107374182400}'
 
-# 入站：v0.1 只接受 VLESS + REALITY。面板简易模式自动生成 REALITY 密钥对
-# （`POST /api/v1/admin/inbounds/simple`，只给端口和域名）；专家模式的密钥对
-# 用 `xray x25519` 生成，下例的 AAAA…/AbCd… 只是占位。shortId 必填（Xray 要求非空 shortIds）。
+# 入站：v0.2 接受 vless / trojan / shadowsocks（Trojan 只做 + REALITY，
+# 不做 + TLS；SS 方法见 ADR-009）。面板简易模式自动生成 REALITY 密钥对
+# （`POST /api/v1/admin/inbounds/simple`，VLESS/Trojan 只给端口和域名，
+# SS 只给端口和方法）；专家模式的密钥对用 `xray x25519` 生成，下例的
+# AAAA…/AbCd… 只是占位。shortId 必填（Xray 要求非空 shortIds）。
 # 创建后 sync_status=pending——只记录期望配置，下发见下节“下发到真实 Xray”。
 curl -s -b cookies.txt -X POST $BASE/api/v1/admin/inbounds \
   -H 'Content-Type: application/json' \
@@ -295,7 +297,7 @@ curl -s -o /dev/null -w '%{http_code}\n' "$BASE/sub/$TOKEN?client=clash"  # 404
   `QIMING_SERVER_ADDRESS=example.com`（或兼容的 `QIMING_SERVER_NAME`）设成
   可拨号的域名/IP；`name` 只是展示名，不再当地址用。已有库在启动时会自动
   从环境变量回填空的 address。
-- 入站创建/修改时先由 `xrayconf` 生成期望配置并结构校验，校验失败返回 400 且不落库；端口冲突 409；非 VLESS 协议 400；缺 shortId 400。
+- 入站创建/修改时先由 `xrayconf` 生成期望配置并结构校验，校验失败返回 400 且不落库；端口冲突 409；vless / trojan / shadowsocks 以外的协议 400；缺 shortId 400；SS2022 用了 2022-blake3-chacha20-poly1305（Xray 多用户不支持）400。
 - 订阅 token 明文只在签发响应里出现一次，库里只存 SHA-256 哈希；用户停用时其订阅 token 会被吊销、clients 被禁用（`audit_logs` 可查）。
 - 节点没有创建接口：建入站时自动同步创建，改名/开关/排序走 `POST /admin/nodes/{id}/toggle` 与 `PATCH /admin/nodes/{id}`。
 

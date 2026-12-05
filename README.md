@@ -14,8 +14,8 @@
 - 订阅：Clash YAML、SingBox JSON、通用 `vless://` 链接
 - SQLite（默认）/ PostgreSQL（可选），Docker 一键部署
 
-v0.2 已交付：多服务器 Agent 传输（WebSocket 主通道 + HTTP 拉取兜底、Agent token 鉴权、心跳与离线判定，见 `docs/adr/ADR-005.md`）。
-v0.2 待做：ACME 证书管理、探针、更多协议（Trojan / Shadowsocks / VMess）与订阅格式。见 `docs/adr/ADR-001.md` 与架构文档。
+v0.2 已交付：多服务器 Agent 传输（WebSocket 主通道 + HTTP 拉取兜底、Agent token 鉴权、心跳与离线判定，见 `docs/adr/ADR-005.md`）；ACME 证书管理（见 `docs/adr/ADR-006.md`）；简易模式（见 `docs/adr/ADR-007.md`）；本地多入站合并下发（见 `docs/adr/ADR-008.md`）；**协议扩展 Trojan + Shadowsocks（见 `docs/adr/ADR-009.md`）**：入站协议新增 trojan（仅 + REALITY，不做 + TLS）与 shadowsocks（SS2022 默认 2022-blake3-aes-256-gcm，另支持 2022-blake3-aes-128-gcm 与 aes-128/256-gcm、chacha20-poly1305、xchacha20-poly1305）；简易模式可先选协议再建入站；订阅三种格式都出 trojan / ss 节点（SS2022 订阅密码是 `服务端密钥:用户密钥`，见 ADR-009 §3）。
+v0.2 待做：探针、更多协议（VMess 等）与订阅格式。见 `docs/adr/ADR-001.md` 与架构文档。
 
 ## 快速开始
 
@@ -54,7 +54,7 @@ Xray-core 版本：**v26.11.9**（XTLS/Xray-core，2026-11-09），见 `.tools/x
 打开 http://127.0.0.1:12889/ ，用初始管理员登录（首次启动见启动日志或 `QIMING_ADMIN_USER` / `QIMING_ADMIN_PASSWORD`），进入管理页：
 
 - **登录页**：用户名 / 密码，`POST /api/v1/login`，会话是 HttpOnly cookie（`qiming_session`）；未登录访问管理页自动回登录页；退出调用 `POST /api/v1/logout`，服务端会话真正删除。
-- **入站管理**：列表（协议、端口、客户端数、config_version、sync_status——pending 显示“待下发到 Xray”，syncing 显示“下发中…”，failed 显示失败原因 + “重试下发”按钮；每行“复制链接”“测延迟”）、新建默认**简易模式**（只填服务器、节点名、端口、REALITY 域名、指纹，密钥对与 shortId 由服务器自动生成；端口提交前预检占用、域名可探测延迟选最优）、**专家模式**保留手写 settings / stream_settings JSON、编辑（简易模板建的入站用简易表单改，换域名不换密钥；保存后 version+1、自动下发）、停用、节点开关、每行“立即下发”按钮（手动触发一次下发）。入站是节点的唯一事实来源，没有单独创建节点的入口。入站变 pending 后约 1 秒内自动下发，列表每 2 秒静默刷新直到状态落定（synced/failed），无需手动轮询。
+- **入站管理**：列表（协议、端口、客户端数、config_version、sync_status——pending 显示“待下发到 Xray”，syncing 显示“下发中…”，failed 显示失败原因 + “重试下发”按钮；每行“复制链接”“测延迟”）、新建默认**简易模式**（先选协议：VLESS+REALITY / Trojan+REALITY / Shadowsocks，再只填服务器、节点名、端口、REALITY 域名、指纹——SS 只选加密方法，默认 2022-blake3-aes-256-gcm；密钥对与 shortId 由服务器自动生成；端口提交前预检占用、域名可探测延迟选最优）、**专家模式**保留手写 settings / stream_settings JSON（协议下拉 vless / trojan / shadowsocks）、编辑（简易模板建的入站用简易表单改，换域名不换密钥，SS 编辑不丢服务端密钥；保存后 version+1、自动下发）、停用、节点开关、每行“立即下发”按钮（手动触发一次下发）。入站是节点的唯一事实来源，没有单独创建节点的入口。入站变 pending 后约 1 秒内自动下发，列表每 2 秒静默刷新直到状态落定（synced/failed），无需手动轮询。
 - **用户与套餐**：用户列表与创建（密码至少 8 位）、改状态/套餐/到期/流量、改密码、停用（级联禁用 clients、吊销订阅）；重新启用会恢复 grants（订阅 token 不恢复，需重新签发）。套餐列表与创建。列表里永远不出现 `password_hash`。
 - **用户详情 / 订阅**：开通入站（生成 UUID，重复开通 409）、签发订阅（token 明文**只显示一次**，带复制按钮和 Clash / SingBox / 通用链接三个地址）、吊销（吊销后订阅地址立即 404）。订阅列表只含元数据，明文与哈希都不展示。
 
@@ -81,10 +81,13 @@ curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users \
   -H 'Content-Type: application/json' \
   -d '{"username":"alice","password":"AlicePass123","role":"user","plan_id":1,"expires_at":"2030-01-01T00:00:00Z","traffic_limit_bytes":107374182400}'
 
-# 3. 创建入站：v0.1 只接受 VLESS + REALITY（含 Vision），其他协议 400
-#    面板里默认走简易模式：只填端口和 REALITY 域名，密钥对与 shortId
-#    由服务器自动生成（`POST /api/v1/admin/reality/keypair`，或简易创建
-#    时省略密钥字段自动生成）。下面是专家模式的等价 curl：密钥对用
+# 3. 创建入站：v0.2 接受 vless / trojan / shadowsocks，其他协议 400
+#    （Trojan 只做 + REALITY，不做 + TLS；SS 方法见 ADR-009）
+#    面板里默认走简易模式：先选协议（VLESS+REALITY / Trojan+REALITY /
+#    Shadowsocks），再只填端口和 REALITY 域名（SS 只选加密方法，默认
+#    2022-blake3-aes-256-gcm），密钥对与 shortId 由服务器自动生成
+#    （`POST /api/v1/admin/reality/keypair`，或简易创建时省略密钥字段
+#    自动生成）。下面是专家模式的等价 curl：密钥对用
 #    `xray x25519` 生成，下例的 AAAA…/AbCd… 只是占位；shortId 必填
 #    （Xray 要求非空 shortIds）
 #    创建后 config_version=1、sync_status=pending，并自动同步创建同名节点；

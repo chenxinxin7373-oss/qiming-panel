@@ -37,7 +37,23 @@ const DEST_PRESETS = [
 
 const FINGERPRINTS = ['chrome', 'firefox', 'safari', 'edge', 'ios', 'android']
 
+// Shadowsocks methods the simple form offers (ADR-009): the two
+// SS2022 methods first (256-bit default), then the legacy ciphers.
+// 2022-blake3-chacha20-poly1305 is deliberately absent — Xray
+// rejects it for multi-user inbounds.
+const SS_METHODS = [
+  '2022-blake3-aes-256-gcm',
+  '2022-blake3-aes-128-gcm',
+  'aes-256-gcm',
+  'aes-128-gcm',
+  'chacha20-poly1305',
+  'xchacha20-poly1305',
+]
+
+type SimpleProtocol = 'vless' | 'trojan' | 'shadowsocks'
+
 interface SimpleForm {
+  protocol: SimpleProtocol
   port: string
   name: string
   destPreset: string // a preset host, or 'custom'
@@ -46,9 +62,12 @@ interface SimpleForm {
   privateKey: string
   publicKey: string
   shortId: string
+  ssMethod: string
+  ssPassword: string // SS2022 server key, preserved across edits (not shown)
 }
 
 const emptySimpleForm: SimpleForm = {
+  protocol: 'vless',
   port: '443',
   name: '',
   destPreset: 'www.microsoft.com',
@@ -57,6 +76,8 @@ const emptySimpleForm: SimpleForm = {
   privateKey: '',
   publicKey: '',
   shortId: '',
+  ssMethod: '2022-blake3-aes-256-gcm',
+  ssPassword: '',
 }
 
 /** The REALITY target host the simple form currently points at. */
@@ -66,8 +87,13 @@ function simpleDestHost(f: SimpleForm): string {
 
 /** Build the stream_settings JSON for a simple form (used by simple
  * edit, which PATCHes through the expert endpoint — the server
- * re-validates it exactly like an expert submission). */
+ * re-validates it exactly like an expert submission). Shadowsocks is
+ * plain TCP with no security; VLESS / Trojan share the REALITY
+ * stream. */
 function buildSimpleStream(f: SimpleForm): string {
+  if (f.protocol === 'shadowsocks') {
+    return JSON.stringify({ network: 'tcp' }, null, 2)
+  }
   const host = simpleDestHost(f)
   return JSON.stringify(
     {
@@ -87,6 +113,23 @@ function buildSimpleStream(f: SimpleForm): string {
   )
 }
 
+/** Build the settings JSON for a simple form. Shadowsocks carries the
+ * method and (for SS2022) the server key; VLESS / Trojan carry only
+ * the empty clients template — membership is merged from the clients
+ * table at apply time. */
+function buildSimpleSettings(f: SimpleForm): string {
+  if (f.protocol === 'shadowsocks') {
+    const obj: { method: string; password?: string; clients: unknown[] } = {
+      method: f.ssMethod,
+      clients: [],
+    }
+    if (f.ssPassword) obj.password = f.ssPassword
+    return JSON.stringify(obj, null, 2)
+  }
+  if (f.protocol === 'trojan') return JSON.stringify({ clients: [] }, null, 2)
+  return JSON.stringify({ clients: [], decryption: 'none' }, null, 2)
+}
+
 /** Parse a stored inbound back into the simple form, or null when it
  * was not built from the simple template (expert JSON with extra
  * fields, baked-in clients, non-TCP network, ...). Those inbounds can
@@ -94,7 +137,12 @@ function buildSimpleStream(f: SimpleForm): string {
  * expert handiwork. */
 function parseSimpleInbound(ib: Inbound, nodeName: string): SimpleForm | null {
   try {
-    const settings = JSON.parse(ib.settings) as { clients?: unknown[] }
+    const settings = JSON.parse(ib.settings) as {
+      clients?: unknown[]
+      method?: string
+      password?: string
+      decryption?: string
+    }
     const stream = JSON.parse(ib.stream_settings) as {
       network?: string
       security?: string
@@ -107,15 +155,29 @@ function parseSimpleInbound(ib: Inbound, nodeName: string): SimpleForm | null {
         fingerprint?: string
       }
     }
-    if (stream?.network !== 'tcp' || stream?.security !== 'reality') return null
+    if (stream?.network !== 'tcp') return null
+    if (settings && typeof settings !== 'object') return null
+    if (settings?.clients && settings.clients.length > 0) return null
+    const base: SimpleForm = { ...emptySimpleForm, port: String(ib.port), name: nodeName }
+    if (ib.protocol === 'shadowsocks') {
+      // SS: settings carry method (+ server key for SS2022), the
+      // stream is plain TCP. The server key must survive the edit —
+      // it is kept in the form (never shown) and sent back verbatim.
+      if (typeof settings?.method !== 'string' || !SS_METHODS.includes(settings.method)) return null
+      if (stream?.security && stream.security !== 'none') return null
+      return { ...base, protocol: 'shadowsocks', ssMethod: settings.method, ssPassword: settings.password ?? '' }
+    }
+    if (ib.protocol !== 'vless' && ib.protocol !== 'trojan') return null
+    if (stream?.security !== 'reality') return null
     const r = stream.realitySettings
     if (!r || typeof r.dest !== 'string' || !Array.isArray(r.serverNames) || !r.privateKey || !r.publicKey || !r.shortId) return null
-    if (!settings || typeof settings !== 'object' || (settings.clients && settings.clients.length > 0)) return null
+    if (ib.protocol === 'vless' && settings?.decryption !== 'none') return null
+    if (ib.protocol === 'trojan' && settings?.decryption) return null
     const host = String(r.serverNames[0] ?? r.dest).split(':')[0]
     const preset = DEST_PRESETS.includes(host) ? host : 'custom'
     return {
-      port: String(ib.port),
-      name: nodeName,
+      ...base,
+      protocol: ib.protocol,
       destPreset: preset,
       destCustom: preset === 'custom' ? host : '',
       fingerprint: r.fingerprint || 'chrome',
@@ -150,13 +212,14 @@ async function copyText(text: string): Promise<boolean> {
 }
 
 interface InboundForm {
+  protocol: string
   port: string
   name: string
   settings: string
   stream: string
 }
 
-const emptyForm: InboundForm = { port: '443', name: '', settings: DEFAULT_SETTINGS, stream: DEFAULT_STREAM }
+const emptyForm: InboundForm = { protocol: 'vless', port: '443', name: '', settings: DEFAULT_SETTINGS, stream: DEFAULT_STREAM }
 
 function syncBadge(s: Inbound['sync_status'], detail?: string) {
   if (s === 'pending') return <span className="badge badge-warn">待下发到 Xray</span>
@@ -179,11 +242,20 @@ function isEmptyStopped(ib: Inbound) {
 }
 
 /** Validate the two JSON blobs the way the backend does (write.go
- * validateVLESSInbound), so the user gets the reason before submitting. */
+ * validateInbound), so the user gets the reason before submitting.
+ * The checks branch on the protocol: VLESS / Trojan need REALITY,
+ * Shadowsocks needs a supported method and plain TCP. */
 function validateForm(f: InboundForm): string | null {
   const port = Number(f.port)
   if (!Number.isInteger(port) || port < 1 || port > 65535) return '端口必须是 1–65535 的整数'
-  let settings: unknown
+  if (f.protocol !== 'vless' && f.protocol !== 'trojan' && f.protocol !== 'shadowsocks') {
+    return '协议只支持 vless / trojan / shadowsocks'
+  }
+  let settings: {
+    method?: string
+    password?: string
+    clients?: { password?: string; method?: string }[]
+  }
   try {
     settings = JSON.parse(f.settings)
   } catch {
@@ -191,6 +263,14 @@ function validateForm(f: InboundForm): string | null {
   }
   if (typeof settings !== 'object' || settings === null || Array.isArray(settings)) {
     return 'settings 必须是 JSON 对象'
+  }
+  if (f.protocol === 'shadowsocks') {
+    if (!settings.method) return 'Shadowsocks 的 settings.method 必填（如 2022-blake3-aes-256-gcm）'
+    if (!SS_METHODS.includes(settings.method)) return `不支持的 Shadowsocks 方法：${settings.method}`
+    if (settings.method.startsWith('2022-') && !settings.password) {
+      return 'SS2022 的 settings.password 必填（服务端密钥，定长 base64）'
+    }
+    return null
   }
   let stream: {
     security?: string
@@ -210,7 +290,7 @@ function validateForm(f: InboundForm): string | null {
   if (typeof stream !== 'object' || stream === null || Array.isArray(stream)) {
     return 'stream_settings 必须是 JSON 对象'
   }
-  if (stream.security !== 'reality') return 'v0.1 只支持 reality（stream_settings.security 必须是 "reality"）'
+  if (stream.security !== 'reality') return 'VLESS / Trojan 只支持 reality（stream_settings.security 必须是 "reality"，Trojan + TLS 暂不支持）'
   const r = stream.realitySettings
   if (!r) return 'stream_settings.realitySettings 必填'
   if (!r.dest) return 'realitySettings.dest 必填（回落目标，如 www.example.com:443）'
@@ -242,12 +322,24 @@ function SimpleInboundFields(props: {
   const { form: f, setForm: setF } = props
   const host = simpleDestHost(f)
   const probe = host ? props.probeResults[`${host}:443`] : undefined
+  const isSS = f.protocol === 'shadowsocks'
+  const isTrojan = f.protocol === 'trojan'
   return (
     <>
       <label className="field">
-        <span>协议</span>
-        <input value="VLESS + REALITY（TCP + Vision）" disabled />
-        <small>简易模式只建 VLESS + REALITY 入站；其他协议以后再加。</small>
+        <span>协议 *</span>
+        <select value={f.protocol} onChange={(e) => setF({ ...f, protocol: e.target.value as SimpleForm['protocol'] })}>
+          <option value="vless">VLESS + REALITY（TCP + Vision）</option>
+          <option value="trojan">Trojan + REALITY（TCP）</option>
+          <option value="shadowsocks">Shadowsocks（TCP）</option>
+        </select>
+        <small>
+          {isSS
+            ? 'Shadowsocks 不用域名和密钥：只选加密方法，服务器自动生成密钥。'
+            : isTrojan
+              ? 'Trojan + REALITY：和 VLESS 一样的 REALITY 配置，只是客户端凭据是密码而不是 UUID；Trojan + TLS（真实证书）暂不支持。'
+              : 'VLESS + REALITY：客户端凭据是 UUID，订阅里最常用。'}
+        </small>
       </label>
       <label className="field">
         <span>端口 *</span>
@@ -281,6 +373,23 @@ function SimpleInboundFields(props: {
         <span>节点展示名</span>
         <input value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="留空则自动生成，如 启明-443" />
       </label>
+      {isSS ? (
+        <label className="field">
+          <span>加密方法 *</span>
+          <select value={f.ssMethod} onChange={(e) => setF({ ...f, ssMethod: e.target.value })}>
+            {SS_METHODS.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </select>
+          <small>
+            默认 2022-blake3-aes-256-gcm（SS2022，最新客户端都支持）；传统方法 aes-256-gcm 等兼容老客户端。
+            密钥由服务器自动生成：SS2022 是定长密钥，每用户一把；传统方法是每用户一个随机密码。
+          </small>
+        </label>
+      ) : (
+        <>
       <label className="field">
         <span>REALITY 域名 *</span>
         <select value={f.destPreset} onChange={(e) => setF({ ...f, destPreset: e.target.value })}>
@@ -345,6 +454,8 @@ function SimpleInboundFields(props: {
           {props.showPrivate ? '隐藏私钥' : '显示私钥'}
         </button>
       </div>
+        </>
+      )}
     </>
   )
 }
@@ -573,7 +684,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
     try {
       await api.post<{ inbound: Inbound }>('/api/v1/admin/inbounds', {
         server_id: formServerId,
-        protocol: 'vless',
+        protocol: form.protocol,
         port: Number(form.port),
         name: form.name.trim() || undefined,
         settings: JSON.parse(form.settings),
@@ -593,27 +704,35 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
 
   async function submitSimpleCreate(e: React.FormEvent) {
     e.preventDefault()
-    const host = simpleDestHost(simpleForm)
     const port = Number(simpleForm.port)
     if (!Number.isInteger(port) || port < 1 || port > 65535) return setFormErr('端口必须是 1–65535 的整数')
-    if (!host) return setFormErr('REALITY 域名必填：选一个预设，或选自定义域名后填入')
-    if (!simpleForm.privateKey || !simpleForm.publicKey || !simpleForm.shortId) {
-      return setFormErr('密钥尚未生成：请稍等片刻，或点「重新生成密钥」')
+    if (simpleForm.protocol !== 'shadowsocks') {
+      const host = simpleDestHost(simpleForm)
+      if (!host) return setFormErr('REALITY 域名必填：选一个预设，或选自定义域名后填入')
+      if (!simpleForm.privateKey || !simpleForm.publicKey || !simpleForm.shortId) {
+        return setFormErr('密钥尚未生成：请稍等片刻，或点「重新生成密钥」')
+      }
     }
     if (formServerId === null) return setFormErr('请先选择服务器')
     setSaving(true)
     setFormErr('')
     try {
-      await api.post<{ inbound: Inbound }>('/api/v1/admin/inbounds/simple', {
+      const body: Record<string, unknown> = {
         server_id: formServerId,
+        protocol: simpleForm.protocol,
         port,
         name: simpleForm.name.trim() || undefined,
-        dest: host,
-        fingerprint: simpleForm.fingerprint,
-        private_key: simpleForm.privateKey,
-        public_key: simpleForm.publicKey,
-        short_id: simpleForm.shortId,
-      })
+      }
+      if (simpleForm.protocol === 'shadowsocks') {
+        body.method = simpleForm.ssMethod
+      } else {
+        body.dest = simpleDestHost(simpleForm)
+        body.fingerprint = simpleForm.fingerprint
+        body.private_key = simpleForm.privateKey
+        body.public_key = simpleForm.publicKey
+        body.short_id = simpleForm.shortId
+      }
+      await api.post<{ inbound: Inbound }>('/api/v1/admin/inbounds/simple', body)
       setShowCreate(false)
       setSimpleForm(emptySimpleForm)
       setPortCheck(null)
@@ -641,6 +760,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
       // cannot clobber hand-tuned JSON.
       setEditMode('expert')
       setEditForm({
+        protocol: ib.protocol,
         port: String(ib.port),
         name: nodeName,
         settings: JSON.stringify(JSON.parse(ib.settings), null, 2),
@@ -677,12 +797,14 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
   async function submitSimpleEdit(e: React.FormEvent) {
     e.preventDefault()
     if (!editing) return
-    const host = simpleDestHost(editSimpleForm)
     const port = Number(editSimpleForm.port)
     if (!Number.isInteger(port) || port < 1 || port > 65535) return setEditErr('端口必须是 1–65535 的整数')
-    if (!host) return setEditErr('REALITY 域名必填')
-    if (!editSimpleForm.privateKey || !editSimpleForm.publicKey || !editSimpleForm.shortId) {
-      return setEditErr('密钥缺失：请点「重新生成密钥」')
+    if (editSimpleForm.protocol !== 'shadowsocks') {
+      const host = simpleDestHost(editSimpleForm)
+      if (!host) return setEditErr('REALITY 域名必填')
+      if (!editSimpleForm.privateKey || !editSimpleForm.publicKey || !editSimpleForm.shortId) {
+        return setEditErr('密钥缺失：请点「重新生成密钥」')
+      }
     }
     setSaving(true)
     setEditErr('')
@@ -690,7 +812,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
       const updated = await api.patch<Inbound>(`/api/v1/admin/inbounds/${editing.id}`, {
         port,
         name: editSimpleForm.name.trim(),
-        settings: JSON.parse('{"clients":[],"decryption":"none"}'),
+        settings: JSON.parse(buildSimpleSettings(editSimpleForm)),
         stream_settings: JSON.parse(buildSimpleStream(editSimpleForm)),
       })
       setEditing(null)
@@ -767,9 +889,17 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
   const formFields = (f: InboundForm, setF: (v: InboundForm) => void) => (
     <>
       <label className="field">
-        <span>协议</span>
-        <input value="VLESS + REALITY（v0.1 唯一支持）" disabled />
-        <small>v0.1 只支持 VLESS + REALITY，Trojan / Shadowsocks 等 v0.2 再加。</small>
+        <span>协议 *</span>
+        <select value={f.protocol} onChange={(e) => setF({ ...f, protocol: e.target.value })}>
+          <option value="vless">vless（VLESS + REALITY）</option>
+          <option value="trojan">trojan（Trojan + REALITY）</option>
+          <option value="shadowsocks">shadowsocks</option>
+        </select>
+        <small>
+          {f.protocol === 'shadowsocks'
+            ? 'Shadowsocks：settings 里写 method（+ SS2022 的 password 服务端密钥），stream_settings 只要 {"network":"tcp"}。'
+            : 'VLESS / Trojan：stream_settings 必须是 REALITY；Trojan + TLS 暂不支持。'}
+        </small>
       </label>
       <label className="field">
         <span>端口 *</span>
@@ -933,7 +1063,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
       )}
 
       {inbounds.length === 0 ? (
-        <p className="muted">这台服务器上还没有入站。点右上角「新建入站」，先建一个 VLESS + REALITY 入站。</p>
+        <p className="muted">这台服务器上还没有入站。点右上角「新建入站」，先建一个入站（VLESS / Trojan + REALITY，或 Shadowsocks）。</p>
       ) : (
         <table className="table">
           <thead>

@@ -17,6 +17,7 @@ import (
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/store"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/sub"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 )
 
 // Server wires the store to HTTP handlers.
@@ -506,11 +507,18 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 			continue
 		}
 		in, err := s.Store.GetInboundByID(ctx, c.InboundID)
-		if err != nil || in == nil || in.Protocol != "vless" || !in.Enabled {
+		if err != nil || in == nil || !in.Enabled {
+			continue
+		}
+		switch in.Protocol {
+		case "vless", "trojan", "shadowsocks":
+		default:
 			continue
 		}
 		var settings struct {
-			Clients []struct {
+			Method   string `json:"method"`
+			Password string `json:"password"`
+			Clients  []struct {
 				ID   string `json:"id"`
 				Flow string `json:"flow"`
 			} `json:"clients"`
@@ -532,12 +540,6 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 		if err := json.Unmarshal([]byte(in.StreamSettings), &stream); err != nil {
 			continue
 		}
-		flow := "xtls-rprx-vision"
-		for _, cl := range settings.Clients {
-			if cl.ID == c.UUID && cl.Flow != "" {
-				flow = cl.Flow
-			}
-		}
 		sni := ""
 		if len(stream.Reality.ServerNames) > 0 {
 			sni = stream.Reality.ServerNames[0]
@@ -553,20 +555,63 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 		if sv, err := s.Store.GetServerByID(ctx, in.ServerID); err == nil && sv != nil {
 			address = sv.DialAddress()
 		}
-		out = append(out, sub.Node{
+		node := sub.Node{
 			Name:        name,
 			Address:     address,
 			Port:        in.Port,
-			UUID:        c.UUID,
-			Protocol:    "vless",
+			Protocol:    in.Protocol,
 			Network:     stream.Network,
-			Flow:        flow,
 			Security:    stream.Security,
 			SNI:         sni,
 			PublicKey:   stream.Reality.PublicKey,
 			ShortID:     stream.Reality.ShortID,
 			Fingerprint: stream.Reality.Fingerprint,
-		})
+		}
+		// The credential depends on the protocol (ADR-009): uuid for
+		// VLESS, password for Trojan / Shadowsocks. An SS2022 key is
+		// ensured (never regenerated when valid) so the subscription
+		// and the live config agree.
+		switch in.Protocol {
+		case "vless":
+			node.UUID = c.UUID
+			node.Flow = "xtls-rprx-vision"
+			for _, cl := range settings.Clients {
+				if cl.ID == c.UUID && cl.Flow != "" {
+					node.Flow = cl.Flow
+				}
+			}
+		case "trojan":
+			password, err := s.ensureClientPassword(ctx, &c)
+			if err != nil {
+				return nil, err
+			}
+			node.Password = password
+		case "shadowsocks":
+			node.Method = settings.Method
+			if xrayconf.IsSS2022Method(settings.Method) {
+				key, err := s.ensureSS2022ClientKey(ctx, &c, settings.Method)
+				if err != nil {
+					return nil, err
+				}
+				// SIP022 §3.1.4 / Xray shadowsocks_2022 (verified
+				// against 26.11.9 source): a multi-user client sends
+				// Salt + EIH + header, and the EIH is the user-key
+				// hash encrypted under the SERVER key — so the client
+				// needs both keys, colon-joined, master first and
+				// user last (WriteTCPRequest builds the EIH chain
+				// from pskList[:-1] and the session key from
+				// pskList[-1]). A bare user key makes the server
+				// reject the handshake ("invalid request").
+				node.Password = settings.Password + ":" + key
+			} else {
+				password, err := s.ensureClientPassword(ctx, &c)
+				if err != nil {
+					return nil, err
+				}
+				node.Password = password
+			}
+		}
+		out = append(out, node)
 	}
 	return out, nil
 }

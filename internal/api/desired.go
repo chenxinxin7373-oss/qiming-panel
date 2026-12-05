@@ -55,7 +55,50 @@ func (s *Server) activeClientsForInbound(ctx context.Context, inboundID int64) (
 	return out, nil
 }
 
-// desiredConfigForInbound builds the full Xray config JSON for one
+// ensureClientPassword returns the client's password credential,
+// generating and persisting one when the row has none (v0.2,
+// ADR-009). Rows created before migration 007 have an empty password;
+// the Master backfills them at startup, and this is the last line of
+// defence so a Trojan / Shadowsocks inbound never loses a client for
+// want of a credential. The uuid path never calls this.
+func (s *Server) ensureClientPassword(ctx context.Context, c *core.Client) (string, error) {
+	if c.Password != "" {
+		return c.Password, nil
+	}
+	password, err := xrayconf.GeneratePassword(22)
+	if err != nil {
+		return "", err
+	}
+	if err := s.Store.SetClientPassword(ctx, c.ID, password); err != nil {
+		return "", err
+	}
+	c.Password = password
+	return password, nil
+}
+
+// ensureSS2022ClientKey returns the client's SS2022 key for the
+// method, generating and persisting one when the row has none — or
+// when the stored password is not a valid key for the method (a
+// pre-007 row holds a generic random password, which is the wrong
+// shape for SS2022). A valid stored key is ALWAYS reused: regenerating
+// on every desired-config build would rotate the user's password on
+// every apply and break existing subscriptions. Client rows are per
+// (user, inbound), so the key stored here is only ever used by this
+// inbound's protocol.
+func (s *Server) ensureSS2022ClientKey(ctx context.Context, c *core.Client, method string) (string, error) {
+	if err := xrayconf.SS2022KeyLen(method, c.Password); err == nil {
+		return c.Password, nil
+	}
+	key, err := xrayconf.GenerateSS2022Key(method)
+	if err != nil {
+		return "", err
+	}
+	if err := s.Store.SetClientPassword(ctx, c.ID, key); err != nil {
+		return "", err
+	}
+	c.Password = key
+	return key, nil
+}
 // inbound, merging the active clients from the clients table into
 // settings.clients. It returns empty=true with the canonical empty
 // config (ADR-003) when the inbound is disabled or has no active
@@ -64,13 +107,21 @@ func (s *Server) activeClientsForInbound(ctx context.Context, inboundID int64) (
 // caller applies that instead of failing. Only a genuinely
 // unbuildable config errors: unknown inbound, unsupported protocol,
 // or unparseable settings / stream_settings.
+//
+// The credential merged in depends on the protocol (ADR-009): VLESS
+// takes the client's uuid (+ the flow template from stored settings),
+// Trojan and Shadowsocks take the client's password; Shadowsocks
+// additionally takes the method (+ the server key for SS2022) from
+// the inbound's stored settings.
 func (s *Server) desiredConfigForInbound(ctx context.Context, inboundID int64) ([]byte, *core.Inbound, bool, error) {
 	in, err := s.Store.GetInboundByID(ctx, inboundID)
 	if err != nil {
 		return nil, nil, false, err
 	}
-	if in.Protocol != "vless" {
-		return nil, nil, false, fmt.Errorf("unsupported protocol %q (v0.1 only supports vless)", in.Protocol)
+	switch in.Protocol {
+	case "vless", "trojan", "shadowsocks":
+	default:
+		return nil, nil, false, fmt.Errorf("unsupported protocol %q (only vless, trojan and shadowsocks are supported)", in.Protocol)
 	}
 	if !in.Enabled {
 		return xrayconf.EmptyConfig(), in, true, nil
@@ -83,12 +134,6 @@ func (s *Server) desiredConfigForInbound(ctx context.Context, inboundID int64) (
 	if err := json.Unmarshal([]byte(in.StreamSettings), &stream); err != nil {
 		return nil, nil, false, fmt.Errorf("stream_settings: %w", err)
 	}
-	flowByUUID := map[string]string{}
-	for _, c := range settings.Clients {
-		if c.Flow != "" {
-			flowByUUID[c.ID] = c.Flow
-		}
-	}
 	active, err := s.activeClientsForInbound(ctx, inboundID)
 	if err != nil {
 		return nil, nil, false, err
@@ -99,27 +144,86 @@ func (s *Server) desiredConfigForInbound(ctx context.Context, inboundID int64) (
 		// disabled/expired/over-limit last user is actually cut off.
 		return xrayconf.EmptyConfig(), in, true, nil
 	}
-	entries := make([]xrayconf.ClientEntry, 0, len(active))
-	for _, c := range active {
-		entries = append(entries, xrayconf.ClientEntry{ID: c.UUID, Flow: flowByUUID[c.UUID]})
-	}
 	r := stream.Reality
 	fingerprint := r.Fingerprint
 	if fingerprint == "" {
 		fingerprint = "chrome"
 	}
-	cfg, err := xrayconf.GenerateVLESSReality(xrayconf.InboundSpec{
-		Port:    in.Port,
-		Clients: entries,
-		Reality: xrayconf.RealityParams{
-			Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
-			PublicKey: r.PublicKey, ShortID: r.ShortID, Fingerprint: fingerprint,
-		},
-	})
-	if err != nil {
-		return nil, nil, false, err
+	switch in.Protocol {
+	case "vless":
+		flowByUUID := map[string]string{}
+		for _, c := range settings.Clients {
+			if c.Flow != "" {
+				flowByUUID[c.ID] = c.Flow
+			}
+		}
+		entries := make([]xrayconf.ClientEntry, 0, len(active))
+		for _, c := range active {
+			entries = append(entries, xrayconf.ClientEntry{ID: c.UUID, Flow: flowByUUID[c.UUID]})
+		}
+		cfg, err := xrayconf.GenerateVLESSReality(xrayconf.InboundSpec{
+			Port:    in.Port,
+			Clients: entries,
+			Reality: xrayconf.RealityParams{
+				Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
+				PublicKey: r.PublicKey, ShortID: r.ShortID, Fingerprint: fingerprint,
+			},
+		})
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return cfg, in, false, nil
+	case "trojan":
+		entries := make([]xrayconf.TrojanClientEntry, 0, len(active))
+		for i := range active {
+			password, err := s.ensureClientPassword(ctx, &active[i])
+			if err != nil {
+				return nil, nil, false, err
+			}
+			entries = append(entries, xrayconf.TrojanClientEntry{Password: password})
+		}
+		cfg, err := xrayconf.GenerateTrojanReality(xrayconf.TrojanSpec{
+			Port:    in.Port,
+			Clients: entries,
+			Reality: xrayconf.RealityParams{
+				Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
+				PublicKey: r.PublicKey, ShortID: r.ShortID, Fingerprint: fingerprint,
+			},
+		})
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return cfg, in, false, nil
+	default: // shadowsocks
+		if err := xrayconf.ValidateSSMethod(settings.Method); err != nil {
+			return nil, nil, false, fmt.Errorf("settings.method: %w", err)
+		}
+		entries := make([]xrayconf.SSClientEntry, 0, len(active))
+		for i := range active {
+			c := &active[i]
+			if xrayconf.IsSS2022Method(settings.Method) {
+				key, err := s.ensureSS2022ClientKey(ctx, c, settings.Method)
+				if err != nil {
+					return nil, nil, false, err
+				}
+				entries = append(entries, xrayconf.SSClientEntry{Password: key})
+			} else {
+				password, err := s.ensureClientPassword(ctx, c)
+				if err != nil {
+					return nil, nil, false, err
+				}
+				entries = append(entries, xrayconf.SSClientEntry{Password: password, Method: settings.Method})
+			}
+		}
+		cfg, err := xrayconf.GenerateShadowsocks(xrayconf.ShadowsocksSpec{
+			Port: in.Port, Method: settings.Method, Password: settings.Password,
+			Clients: entries,
+		})
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return cfg, in, false, nil
 	}
-	return cfg, in, false, nil
 }
 
 // markInboundsPending bumps config_version and resets sync_status for

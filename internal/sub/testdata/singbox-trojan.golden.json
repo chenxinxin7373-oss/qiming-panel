@@ -1,0 +1,26 @@
+{
+  "version": 3,
+  "outbounds": [
+    {
+      "type": "trojan",
+      "tag": "启明-香港-02",
+      "server": "example.com",
+      "server_port": 8443,
+      "password": "TestTrojanPassword22",
+      "network": "tcp",
+      "tls": {
+        "enabled": true,
+        "server_name": "www.example.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",
+          "short_id": "a1b2c3d4"
+        }
+      }
+    }
+  ]
+}

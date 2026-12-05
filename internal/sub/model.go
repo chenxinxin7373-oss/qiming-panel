@@ -7,6 +7,8 @@ package sub
 import (
 	"fmt"
 	"strings"
+
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 )
 
 // Node is the subscription intermediate model: protocol, address, port,
@@ -17,35 +19,65 @@ type Node struct {
 	Address     string // server address / domain
 	Port        int
 	UUID        string // client credential (vless uuid)
-	Protocol    string // v0.1: only "vless"
-	Network     string // v0.1: "tcp"
-	Flow        string // v0.1: "xtls-rprx-vision"
-	Security    string // v0.1: "reality"
+	Password    string // client credential (trojan / shadowsocks password)
+	Method      string // shadowsocks cipher, e.g. "2022-blake3-aes-256-gcm"
+	Protocol    string // v0.2: "vless", "trojan" or "shadowsocks"
+	Network     string // v0.2: "tcp"
+	Flow        string // vless: "xtls-rprx-vision"
+	Security    string // vless/trojan: "reality"; shadowsocks: "" / "none"
 	SNI         string // reality server name
 	PublicKey   string // reality public key (pbk)
 	ShortID     string // reality short id (sid)
 	Fingerprint string // e.g. "chrome"
 }
 
-// Validate checks the fields a renderer needs; v0.1 only supports
-// VLESS + REALITY over TCP with Vision.
+// Validate checks the fields a renderer needs, per protocol (v0.2,
+// ADR-009): VLESS needs uuid + reality, Trojan needs password +
+// reality, Shadowsocks needs password + a supported method.
 func (n Node) Validate() error {
-	if n.Protocol != "vless" {
-		return fmt.Errorf("sub: unsupported protocol %q (v0.1 only supports vless)", n.Protocol)
+	switch n.Protocol {
+	case "vless":
+		if n.Address == "" || n.Port <= 0 || n.Port > 65535 {
+			return fmt.Errorf("sub: invalid address/port %q:%d", n.Address, n.Port)
+		}
+		if n.UUID == "" {
+			return fmt.Errorf("sub: missing uuid")
+		}
+		if n.Security != "reality" {
+			return fmt.Errorf("sub: unsupported security %q (vless only supports reality)", n.Security)
+		}
+		if n.PublicKey == "" {
+			return fmt.Errorf("sub: missing reality public-key")
+		}
+		return nil
+	case "trojan":
+		if n.Address == "" || n.Port <= 0 || n.Port > 65535 {
+			return fmt.Errorf("sub: invalid address/port %q:%d", n.Address, n.Port)
+		}
+		if n.Password == "" {
+			return fmt.Errorf("sub: missing trojan password")
+		}
+		if n.Security != "reality" {
+			return fmt.Errorf("sub: unsupported security %q (trojan only supports reality)", n.Security)
+		}
+		if n.PublicKey == "" {
+			return fmt.Errorf("sub: missing reality public-key")
+		}
+		return nil
+	case "shadowsocks":
+		if n.Address == "" || n.Port <= 0 || n.Port > 65535 {
+			return fmt.Errorf("sub: invalid address/port %q:%d", n.Address, n.Port)
+		}
+		if n.Password == "" {
+			return fmt.Errorf("sub: missing shadowsocks password")
+		}
+		if err := xrayconf.ValidateSSMethod(n.Method); err != nil {
+			return fmt.Errorf("sub: %w", err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("sub: unsupported protocol %q (only vless, trojan and shadowsocks are supported)", n.Protocol)
 	}
-	if n.Address == "" || n.Port <= 0 || n.Port > 65535 {
-		return fmt.Errorf("sub: invalid address/port %q:%d", n.Address, n.Port)
-	}
-	if n.UUID == "" {
-		return fmt.Errorf("sub: missing uuid")
-	}
-	if n.Security != "reality" {
-		return fmt.Errorf("sub: unsupported security %q (v0.1 only supports reality)", n.Security)
-	}
-	if n.PublicKey == "" {
-		return fmt.Errorf("sub: missing reality public-key")
-	}
-	return nil
 }
 
 // yamlQuote quotes a scalar for the hand-rolled Clash YAML renderer.

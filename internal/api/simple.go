@@ -54,20 +54,26 @@ func (s *Server) handleGenerateRealityKeypair(w http.ResponseWriter, r *http.Req
 
 type createSimpleInboundRequest struct {
 	ServerID    int64  `json:"server_id"`
-	Port        int    `json:"port"` // 0 = default 443
+	Protocol    string `json:"protocol"` // vless (default), trojan, shadowsocks
+	Port        int    `json:"port"`     // 0 = default 443
 	Name        string `json:"name"`
-	Dest        string `json:"dest"` // host or host:port, e.g. www.microsoft.com
+	Dest        string `json:"dest"` // host or host:port, e.g. www.microsoft.com (vless/trojan)
 	Fingerprint string `json:"fingerprint"`
 	PrivateKey  string `json:"private_key"` // both or neither; neither = auto-generate
 	PublicKey   string `json:"public_key"`
 	ShortID     string `json:"short_id"` // empty = auto-generate
+	Method      string `json:"method"`   // shadowsocks method, empty = default
 }
 
-// POST /inbounds/simple — create a VLESS + REALITY inbound from plain
-// fields. Keys and shortId are auto-generated when omitted; the port
-// defaults to 443. The built settings/stream go through the exact
-// same validation and persistence as the expert form
-// (validateVLESSInbound + createInboundPersist), so a simple inbound
+// POST /inbounds/simple — create an inbound from plain fields, no
+// JSON and no command line. The protocol selects the template
+// (ADR-009): vless and trojan share the VLESS + REALITY + TCP +
+// Vision shape (trojan only swaps the credential from uuid to
+// password); shadowsocks takes a method and gets its server key
+// auto-generated for SS2022. Keys and shortId are auto-generated
+// when omitted; the port defaults to 443. The built settings/stream
+// go through the exact same validation and persistence as the expert
+// form (validateInbound + createInboundPersist), so a simple inbound
 // is byte-identical in kind to an expert one — only the input differs.
 func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Request) {
 	var req createSimpleInboundRequest
@@ -88,6 +94,36 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 	}
 	if port < 1 || port > 65535 {
 		http.Error(w, "port must be 1-65535", http.StatusBadRequest)
+		return
+	}
+	protocol := req.Protocol
+	if protocol == "" {
+		protocol = "vless"
+	}
+	if protocol != "vless" && protocol != "trojan" && protocol != "shadowsocks" {
+		http.Error(w, "unsupported protocol "+protocol+": only vless, trojan and shadowsocks are supported", http.StatusBadRequest)
+		return
+	}
+	if protocol == "shadowsocks" {
+		method := req.Method
+		if method == "" {
+			method = xrayconf.DefaultSSMethod
+		}
+		settings, stream, err := xrayconf.BuildSimpleShadowsocks(method)
+		if err != nil {
+			http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := validateInbound(protocol, port, settings, stream); err != nil {
+			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple")
+		if err != nil {
+			http.Error(w, err.Error(), code)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
 		return
 	}
 	if strings.TrimSpace(req.Dest) == "" {
@@ -111,16 +147,22 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 	if shortID == "" {
 		shortID = xrayconf.GenerateShortID(4)
 	}
-	settings, stream, err := xrayconf.BuildSimpleInbound(port, req.Dest, req.Fingerprint, keys, shortID)
+	var settings, stream json.RawMessage
+	var err error
+	if protocol == "trojan" {
+		settings, stream, err = xrayconf.BuildSimpleTrojan(port, req.Dest, req.Fingerprint, keys, shortID)
+	} else {
+		settings, stream, err = xrayconf.BuildSimpleInbound(port, req.Dest, req.Fingerprint, keys, shortID)
+	}
 	if err != nil {
 		http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := validateVLESSInbound(port, settings, stream); err != nil {
+	if err := validateInbound(protocol, port, settings, stream); err != nil {
 		http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	in, node, code, err := s.createInboundPersist(r, serverID, port, settings, stream, req.Name, nil, 0, "simple")
+	in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple")
 	if err != nil {
 		http.Error(w, err.Error(), code)
 		return
@@ -267,11 +309,18 @@ func (s *Server) handleRealityProbe(w http.ResponseWriter, r *http.Request) {
 
 // inboundLinkNode builds the sub.Node for one inbound + one client, so
 // the link endpoint renders exactly what subscriptions render — no
-// second link builder to drift.
+// second link builder to drift. The credential depends on the protocol
+// (ADR-009): uuid for VLESS, password for Trojan / Shadowsocks (an
+// SS2022 key is ensured here too, so the copied link and the live
+// config never disagree).
 func (s *Server) inboundLinkNode(ctx context.Context, in *core.Inbound, c *core.Client) (sub.Node, error) {
 	var stream inboundStreamJSON
 	if err := json.Unmarshal([]byte(in.StreamSettings), &stream); err != nil {
 		return sub.Node{}, fmt.Errorf("stream_settings: %w", err)
+	}
+	var settings inboundSettingsJSON
+	if err := json.Unmarshal([]byte(in.Settings), &settings); err != nil {
+		return sub.Node{}, fmt.Errorf("settings: %w", err)
 	}
 	name := fmt.Sprintf("启明-%d", in.Port)
 	if node, err := s.Store.GetNodeByInboundID(ctx, in.ID); err == nil && node != nil && node.Name != "" {
@@ -285,13 +334,49 @@ func (s *Server) inboundLinkNode(ctx context.Context, in *core.Inbound, c *core.
 	if len(stream.Reality.ServerNames) > 0 {
 		sni = stream.Reality.ServerNames[0]
 	}
-	return sub.Node{
-		Name: name, Address: address, Port: in.Port, UUID: c.UUID,
-		Protocol: "vless", Network: "tcp", Flow: "xtls-rprx-vision",
-		Security: "reality", SNI: sni,
+	node := sub.Node{
+		Name: name, Address: address, Port: in.Port,
+		Protocol: in.Protocol, Network: "tcp",
+		Security: stream.Security, SNI: sni,
 		PublicKey: stream.Reality.PublicKey, ShortID: stream.Reality.ShortID,
 		Fingerprint: stream.Reality.Fingerprint,
-	}, nil
+	}
+	switch in.Protocol {
+	case "vless":
+		node.UUID = c.UUID
+		node.Flow = "xtls-rprx-vision"
+		for _, cl := range settings.Clients {
+			if cl.ID == c.UUID && cl.Flow != "" {
+				node.Flow = cl.Flow
+			}
+		}
+	case "trojan":
+		password, err := s.ensureClientPassword(ctx, c)
+		if err != nil {
+			return sub.Node{}, err
+		}
+		node.Password = password
+	case "shadowsocks":
+		node.Method = settings.Method
+		if xrayconf.IsSS2022Method(settings.Method) {
+			key, err := s.ensureSS2022ClientKey(ctx, c, settings.Method)
+			if err != nil {
+				return sub.Node{}, err
+			}
+			// Combined serverKey:userKey — see buildSubNodes: the
+			// client needs both for the SIP022 EIH chain.
+			node.Password = settings.Password + ":" + key
+		} else {
+			password, err := s.ensureClientPassword(ctx, c)
+			if err != nil {
+				return sub.Node{}, err
+			}
+			node.Password = password
+		}
+	default:
+		return sub.Node{}, fmt.Errorf("unsupported protocol %q", in.Protocol)
+	}
+	return node, nil
 }
 
 // GET /inbounds/{id}/link — the vless:// link of the first enabled

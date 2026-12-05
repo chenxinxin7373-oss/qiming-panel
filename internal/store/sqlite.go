@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
@@ -83,6 +84,128 @@ func (s *SQLiteStore) Migrate(ctx context.Context) error {
 		if err := tx.Commit(); err != nil {
 			return err
 		}
+	}
+	// 008 is not a .sql file: widening the inbounds protocol CHECK
+	// needs a table rebuild, and a rebuild cannot run as a .sql
+	// migration here — the runner executes files inside a transaction
+	// on a pooled connection, PRAGMA foreign_keys is a no-op inside
+	// a transaction, and ALTER TABLE RENAME with foreign_keys ON
+	// rewrites the child tables' REFERENCES to the dropped name
+	// (the failure 004 deliberately avoided). The rebuild below runs
+	// on one dedicated connection with foreign_keys OFF, exactly the
+	// procedure SQLite documents for this change.
+	return s.migrateInboundProtocolCheck(ctx)
+}
+
+// migrateInboundProtocolCheck (008, v0.2, ADR-009) widens the
+// inbounds protocol CHECK from ('vless') to
+// ('vless','trojan','shadowsocks') via the documented table-rebuild
+// procedure: new table -> copy -> drop -> rename, on a single
+// connection with foreign_keys OFF (so the RENAME does not rewrite
+// nodes/clients REFERENCES), with PRAGMA foreign_key_check run
+// inside the transaction before commit. It is a no-op once the
+// version is recorded, and a no-op on a schema that already has the
+// wide CHECK. The version is recorded in schema_migrations like any
+// .sql migration.
+func (s *SQLiteStore) migrateInboundProtocolCheck(ctx context.Context) error {
+	const version = "008_inbound_protocol_check"
+	var applied int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version).Scan(&applied); err != nil {
+		return err
+	}
+	if applied > 0 {
+		return nil
+	}
+	var ddl string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT sql FROM sqlite_master WHERE type='table' AND name='inbounds'`).Scan(&ddl); err != nil {
+		return err
+	}
+	if !strings.Contains(ddl, "protocol IN ('vless')") {
+		if strings.Contains(ddl, "'trojan'") {
+			// Already widened by another path: record and move on.
+			_, err := s.db.ExecContext(ctx,
+				`INSERT INTO schema_migrations (version) VALUES (?)`, version)
+			return err
+		}
+		return fmt.Errorf("migration 008: unexpected inbounds schema: %s", ddl)
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	// The connection returns to the pool afterwards: always restore
+	// the DSN's foreign_keys=ON before giving it back.
+	defer conn.ExecContext(context.Background(), `PRAGMA foreign_keys=ON`)
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+		return err
+	}
+	rollback := func() { _, _ = conn.ExecContext(ctx, `ROLLBACK`) }
+	if _, err := conn.ExecContext(ctx, `BEGIN`); err != nil {
+		return err
+	}
+	// Column order matches the live schema (001 columns, then the
+	// ADD COLUMNs from 002/004 in order); only the protocol CHECK
+	// changes. The copy uses explicit column lists either way.
+	create := `CREATE TABLE inbounds_new (
+	    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+	    server_id       INTEGER NOT NULL REFERENCES servers(id),
+	    protocol        TEXT NOT NULL DEFAULT 'vless' CHECK (protocol IN ('vless','trojan','shadowsocks')),
+	    port            INTEGER NOT NULL,
+	    settings        TEXT NOT NULL DEFAULT '{}',
+	    stream_settings TEXT NOT NULL DEFAULT '{}',
+	    config_version  INTEGER NOT NULL DEFAULT 1,
+	    sync_status     TEXT NOT NULL DEFAULT 'pending' CHECK (sync_status IN ('pending','synced','failed')),
+	    created_at      DATETIME NOT NULL DEFAULT (datetime('now')),
+	    updated_at      DATETIME NOT NULL DEFAULT (datetime('now')),
+	    enabled         INTEGER NOT NULL DEFAULT 1,
+	    sync_detail     TEXT NOT NULL DEFAULT '',
+	    UNIQUE (server_id, port)
+	)`
+	cols := "id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,created_at,updated_at,enabled,sync_detail"
+	steps := []string{
+		create,
+		`INSERT INTO inbounds_new (` + cols + `) SELECT ` + cols + ` FROM inbounds`,
+		`DROP TABLE inbounds`,
+		`ALTER TABLE inbounds_new RENAME TO inbounds`,
+	}
+	for _, step := range steps {
+		if _, err := conn.ExecContext(ctx, step); err != nil {
+			rollback()
+			return fmt.Errorf("migration 008: %w", err)
+		}
+	}
+	// Verify referential integrity before committing: any violation
+	// rolls the whole rebuild back, leaving the old schema intact.
+	rows, err := conn.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		rollback()
+		return fmt.Errorf("migration 008: foreign_key_check: %w", err)
+	}
+	violations := 0
+	for rows.Next() {
+		violations++
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		rollback()
+		return fmt.Errorf("migration 008: foreign_key_check: %w", err)
+	}
+	if violations > 0 {
+		rollback()
+		return fmt.Errorf("migration 008: foreign_key_check found %d violations, rolled back", violations)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("migration 008: %w", err)
+	}
+	// Must use the same dedicated connection: the pool allows only
+	// one open connection and it is still checked out here, so
+	// s.db.ExecContext would block forever waiting for itself.
+	if _, err := conn.ExecContext(ctx,
+		`INSERT INTO schema_migrations (version) VALUES (?)`, version); err != nil {
+		return err
 	}
 	return nil
 }
@@ -575,8 +698,8 @@ func (s *SQLiteStore) ListNodesForUser(ctx context.Context, userID int64) ([]cor
 
 func (s *SQLiteStore) CreateClient(ctx context.Context, c *core.Client) error {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO clients (user_id,inbound_id,uuid,enabled) VALUES (?,?,?,?)`,
-		c.UserID, c.InboundID, c.UUID, boolToInt(c.Enabled))
+		`INSERT INTO clients (user_id,inbound_id,uuid,password,enabled) VALUES (?,?,?,?,?)`,
+		c.UserID, c.InboundID, c.UUID, c.Password, boolToInt(c.Enabled))
 	if err != nil {
 		return err
 	}
@@ -587,12 +710,45 @@ func (s *SQLiteStore) CreateClient(ctx context.Context, c *core.Client) error {
 	return nil
 }
 
+// SetClientPassword writes one client's password credential (v0.2,
+// ADR-009): the startup backfill for pre-007 rows and the lazy ensure
+// in the desired-config / subscription builders. The password is a
+// credential like the uuid — it is set, never read back by an API.
+func (s *SQLiteStore) SetClientPassword(ctx context.Context, id int64, password string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE clients SET password=?,updated_at=datetime('now') WHERE id=?`, password, id)
+	return err
+}
+
+// ListClientsWithEmptyPassword returns pre-007 rows (password IS NULL
+// or '') for the startup backfill (ADR-009). The uuid is never used
+// here — only the row id matters.
+func (s *SQLiteStore) ListClientsWithEmptyPassword(ctx context.Context) ([]core.Client, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,user_id,inbound_id,uuid,COALESCE(password,''),enabled,created_at,updated_at FROM clients WHERE password IS NULL OR password='' ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Client{}
+	for rows.Next() {
+		var c core.Client
+		var enabled int
+		if err := rows.Scan(&c.ID, &c.UserID, &c.InboundID, &c.UUID, &c.Password, &enabled, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		c.Enabled = enabled != 0
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
 func (s *SQLiteStore) GetClientByUUID(ctx context.Context, uuid string) (*core.Client, error) {
 	var c core.Client
 	var enabled int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id,user_id,inbound_id,uuid,enabled,created_at,updated_at FROM clients WHERE uuid=?`, uuid).
-		Scan(&c.ID, &c.UserID, &c.InboundID, &c.UUID, &enabled, &c.CreatedAt, &c.UpdatedAt)
+		`SELECT id,user_id,inbound_id,uuid,COALESCE(password,''),enabled,created_at,updated_at FROM clients WHERE uuid=?`, uuid).
+		Scan(&c.ID, &c.UserID, &c.InboundID, &c.UUID, &c.Password, &enabled, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -602,7 +758,7 @@ func (s *SQLiteStore) GetClientByUUID(ctx context.Context, uuid string) (*core.C
 
 func (s *SQLiteStore) ListClientsByUser(ctx context.Context, userID int64) ([]core.Client, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,user_id,inbound_id,uuid,enabled,created_at,updated_at FROM clients WHERE user_id=? ORDER BY id`, userID)
+		`SELECT id,user_id,inbound_id,uuid,COALESCE(password,''),enabled,created_at,updated_at FROM clients WHERE user_id=? ORDER BY id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -611,7 +767,7 @@ func (s *SQLiteStore) ListClientsByUser(ctx context.Context, userID int64) ([]co
 	for rows.Next() {
 		var c core.Client
 		var enabled int
-		if err := rows.Scan(&c.ID, &c.UserID, &c.InboundID, &c.UUID, &enabled, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.UserID, &c.InboundID, &c.UUID, &c.Password, &enabled, &c.CreatedAt, &c.UpdatedAt); err != nil {
 			return nil, err
 		}
 		c.Enabled = enabled != 0
@@ -622,7 +778,7 @@ func (s *SQLiteStore) ListClientsByUser(ctx context.Context, userID int64) ([]co
 
 func (s *SQLiteStore) ListClientsByInbound(ctx context.Context, inboundID int64) ([]core.Client, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,user_id,inbound_id,uuid,enabled,created_at,updated_at FROM clients WHERE inbound_id=? ORDER BY id`, inboundID)
+		`SELECT id,user_id,inbound_id,uuid,COALESCE(password,''),enabled,created_at,updated_at FROM clients WHERE inbound_id=? ORDER BY id`, inboundID)
 	if err != nil {
 		return nil, err
 	}
@@ -631,7 +787,7 @@ func (s *SQLiteStore) ListClientsByInbound(ctx context.Context, inboundID int64)
 	for rows.Next() {
 		var c core.Client
 		var enabled int
-		if err := rows.Scan(&c.ID, &c.UserID, &c.InboundID, &c.UUID, &enabled, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.UserID, &c.InboundID, &c.UUID, &c.Password, &enabled, &c.CreatedAt, &c.UpdatedAt); err != nil {
 			return nil, err
 		}
 		c.Enabled = enabled != 0
