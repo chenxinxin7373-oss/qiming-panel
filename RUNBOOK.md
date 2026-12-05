@@ -481,9 +481,11 @@ cd .. && make build-go                    # Go embed 嵌进新产物
 | 页面 | 主要接口 |
 |---|---|
 | 登录 | `POST /api/v1/login`（401 显示用户名或密码错误，429 提示限流）；`POST /api/v1/logout`（服务端删会话） |
-| 入站管理 | `GET /api/v1/admin/inbounds`、`GET /api/v1/admin/inbounds/{id}/nodes`、`POST /api/v1/admin/inbounds`、`PATCH /api/v1/admin/inbounds/{id}`、`DELETE /api/v1/admin/inbounds/{id}`、`POST /api/v1/admin/inbounds/{id}/apply`（立即下发 / 重试）、`POST /api/v1/admin/nodes/{id}/toggle` |
-| 用户与套餐 | `GET/POST /api/v1/admin/users`、`GET/POST /api/v1/admin/plans`、`PATCH /api/v1/admin/users/{id}`、`POST /api/v1/admin/users/{id}/password`、`DELETE /api/v1/admin/users/{id}` |
+| 入站管理 | `GET /api/v1/admin/inbounds`、`GET /api/v1/admin/inbounds/{id}/nodes`、`POST /api/v1/admin/inbounds`、`PATCH /api/v1/admin/inbounds/{id}`、`DELETE /api/v1/admin/inbounds/{id}`、`POST /api/v1/admin/inbounds/{id}/apply`（立即下发 / 重试）、`POST /api/v1/admin/inbounds/{id}/clone`（克隆，客户端不复制）、`POST /api/v1/admin/nodes/{id}/toggle` |
+| 用户与套餐 | `GET/POST /api/v1/admin/users`、`GET/POST /api/v1/admin/plans`、`GET/PATCH/DELETE /api/v1/admin/plans/{id}`、`PATCH /api/v1/admin/users/{id}`、`POST /api/v1/admin/users/{id}/password`、`DELETE /api/v1/admin/users/{id}` |
 | 用户详情 / 订阅 | `GET /api/v1/users/{id}`、`GET /api/v1/admin/users/{id}/clients`、`GET /api/v1/admin/users/{id}/subscriptions`、`POST /api/v1/admin/users/{id}/clients`、`POST /api/v1/admin/users/{id}/subscriptions`、`POST /api/v1/admin/subscriptions/{id}/revoke` |
+| 审计日志 | `GET /api/v1/admin/audit-logs`（`limit` / `offset` / `actor` / `action` / `resource_type` 筛选） |
+| 备份 / 恢复 | `POST /api/v1/admin/backup`（流式下载 SQLite）、`POST /api/v1/admin/restore`（multipart 字段 `file`，恢复后需重启 Master 生效） |
 
 管理页使用流程与上面 curl 流程完全一致：登录 → 建套餐 → 建用户 → 建入站 → 开通 → 签发订阅 → 在详情页看到 Clash / SingBox / 通用链接地址 → 吊销。订阅 token 明文只在签发当次的页面上显示一次，关闭或离开后无法再找回，只能吊销重签。
 
@@ -493,3 +495,54 @@ cd .. && make build-go                    # Go embed 嵌进新产物
 - Xray 配置：`./data/xray/config.json`，备份保留最近 5 份于 `./data/xray/backups/`
 - Agent 托管的 Xray 进程：`./data/xray/xray.pid`、`./data/xray/xray.log`
 - 备份整库：打包 `./data/` 即可迁移；升级前先备份，migration 失败自动中止。
+
+### 数据库备份 / 恢复（API）
+
+```bash
+# 备份：下载当前库（curl 带管理员会话 cookie；文件名含时间戳）
+curl -fsS -b cookies.txt -o qiming-backup-YYYYMMDD-HHMMSS.db \
+  http://127.0.0.1:12889/api/v1/admin/backup
+
+# 恢复：上传 .db 文件（multipart 字段 file）。接口先校验 SQLite 文件头与
+# schema_migrations 表，非法文件返回 400、原库不动；校验通过后把当前库备份
+# 到 ./data/backups/ 再替换库文件。恢复本身不重启 Master——运行中的 Master
+# 继续服务旧库，重启后新库才生效。
+curl -fsS -b cookies.txt -F file=@qiming-backup-YYYYMMDD-HHMMSS.db \
+  http://127.0.0.1:12889/api/v1/admin/restore
+# => {"restored":true,"backup":"./data/backups/qiming-....db","restart_required":true}
+# 然后重启 Master（docker restart / systemctl restart），再确认数据。
+```
+
+### 手动拷文件兜底（API 不可用时）
+
+Master 停机状态下，数据库就是一个普通文件，直接拷：
+
+```bash
+# 备份（Master 必须先停，否则拷到的文件可能含未落盘的 WAL 内容）
+docker stop qiming-master            # 或 systemctl stop qiming
+cp ./data/qiming.db ./qiming.db.bak-YYYYMMDD
+docker start qiming-master
+
+# 恢复：停 Master → 把备份拷回原位 → 删掉同目录的 -wal / -shm（它们属于
+# 旧库文件，残留会让 SQLite 在新库上重放旧帧）→ 启动 Master
+docker stop qiming-master
+cp ./qiming.db.bak-YYYYMMDD ./data/qiming.db
+rm -f ./data/qiming.db-wal ./data/qiming.db-shm
+docker start qiming-master
+# 启动日志无 migration 报错、健康检查正常、登录后数据是你恢复的那份，即成功。
+```
+
+注意：恢复的库若来自旧版本，Master 启动时会自动跑 migration（与正常
+升级一致）；若来自新版本（migration 已超前），启动会报错——此时只能用
+同版本或更早版本的备份恢复。
+
+### 定时扫描器
+
+Master 每 5 分钟复核用户有效状态（`QIMING_SCAN_INTERVAL` 可配，如
+`10m` / `30s`；启动时立即扫一次）。到期用户自动变 `expired` 并重新下发
+相关入站；到期延长后自动恢复 `active`；超限开始 / 恢复时重新下发（状态
+本身不写 `disabled`）。手动停用的用户扫描器不动；管理员账号不参与扫描。
+`QIMING_AUTO_APPLY=false` 时扫描只记录（状态 + 审计日志），不下发。
+扫描日志在启动日志里（`scanner: scanned N users, expired=…`，仅当有变化时
+打印）与审计日志页（`user.expired` / `user.restored` / `user.over_limit` /
+`user.under_limit`）。

@@ -886,6 +886,20 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
     }
   }
 
+  // Clone: same protocol / settings / stream_settings, node name +
+  // "-副本", a free port from the port-check suggestion. Clients are
+  // NOT copied — the clone starts empty, grant users to it afterwards.
+  async function cloneInbound(ib: Inbound) {
+    try {
+      const res = await api.post<{ inbound: Inbound }>(`/api/v1/admin/inbounds/${ib.id}/clone`, {})
+      setNotice(`已克隆为新入站 :${res.inbound.port}（客户端未复制，需重新开通用户），正在自动下发。`)
+      await load()
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    }
+  }
+
   const formFields = (f: InboundForm, setF: (v: InboundForm) => void) => (
     <>
       <label className="field">
@@ -1144,6 +1158,9 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
                     </button>
                     <button className="btn btn-ghost btn-sm" onClick={() => void pingInbound(ib)}>
                       测延迟
+                    </button>
+                    <button className="btn btn-ghost btn-sm" onClick={() => void cloneInbound(ib)}>
+                      克隆
                     </button>
                     {ib.enabled ? (
                       <button className="btn btn-danger btn-sm" onClick={() => disableInbound(ib)}>

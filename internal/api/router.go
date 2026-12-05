@@ -40,6 +40,14 @@ type Server struct {
 	agentMu          sync.Mutex
 	agentConns       map[int64]*agentConn
 	agentSweeperStop chan struct{}
+	// scannerMu guards scannerStop and overLimitCut; scannerStop
+	// stops the user-status scanner goroutine (internal/api/scanner.go,
+	// v0.2 P0). overLimitCut remembers which users the scanner
+	// currently has cut for over-limit, so the cut / recovery
+	// transition is applied exactly once.
+	scannerMu    sync.Mutex
+	scannerStop  chan struct{}
+	overLimitCut map[int64]bool
 	// certHolder is the live-swappable ACME Manager (internal/api/cert.go,
 	// v0.2). Nil when ACME is off. certFactory builds a Manager from a
 	// config (set by main, which owns the store recorder); the admin API
@@ -84,6 +92,7 @@ func NewServer(st store.Store, version string) *Server {
 		subLimiter:    newLimiter(60, time.Minute),
 		autoApplyNote: "disabled",
 		agentConns:    map[int64]*agentConn{},
+		overLimitCut:  map[int64]bool{},
 	}
 }
 
@@ -174,6 +183,13 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("GET /inbounds/{id}/nodes", s.handleListInboundNodes)
 	admin.HandleFunc("GET /plans", s.handleListPlans)
 	admin.HandleFunc("POST /plans", s.handleCreatePlan)
+	admin.HandleFunc("GET /plans/{id}", s.handleGetPlan)
+	admin.HandleFunc("PATCH /plans/{id}", s.handlePatchPlan)
+	admin.HandleFunc("DELETE /plans/{id}", s.handleDeletePlan)
+	admin.HandleFunc("GET /audit-logs", s.handleListAuditLogs)
+	admin.HandleFunc("POST /backup", s.handleBackup)
+	admin.HandleFunc("POST /restore", s.handleRestore)
+	admin.HandleFunc("POST /inbounds/{id}/clone", s.handleCloneInbound)
 	admin.HandleFunc("GET /inbounds", s.handleListInbounds)
 	admin.HandleFunc("POST /inbounds", s.handleCreateInbound)
 	admin.HandleFunc("POST /inbounds/simple", s.handleCreateSimpleInbound)

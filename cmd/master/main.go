@@ -105,6 +105,21 @@ func main() {
 	apiSrv.StartAgentSweeper(0) // v0.2: mark silent remote Agents offline.
 	defer apiSrv.StopAgentSweeper()
 
+	// User-status scanner (v0.2 P0, ADR-010): re-checks expiry /
+	// over-limit on a ticker so a user who expires overnight is cut
+	// without waiting for the next write. Default 5m; set
+	// QIMING_SCAN_INTERVAL to a Go duration (e.g. "10m", "30s").
+	scanInterval := 5 * time.Minute
+	if v := os.Getenv("QIMING_SCAN_INTERVAL"); v != "" {
+		if d, err := time.ParseDuration(v); err != nil || d <= 0 {
+			log.Printf("warning: invalid QIMING_SCAN_INTERVAL %q, using 5m", v)
+		} else {
+			scanInterval = d
+		}
+	}
+	apiSrv.StartScanner(scanInterval)
+	defer apiSrv.StopScanner()
+
 	// ACME automatic certificates (v0.2, ADR-006). Env vars are the
 	// defaults; DB settings (written by POST /api/v1/admin/cert/domain)
 	// override them. Enabling needs a restart — the listeners below

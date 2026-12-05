@@ -169,3 +169,21 @@ export interface InboundPing {
   error?: string
   target: string
 }
+
+// AuditLog mirrors internal/core/types.go AuditLog. Rows are
+// append-only; the API never deletes them.
+export interface AuditLog {
+  id: number
+  actor_user_id?: number | null
+  action: string
+  target?: string
+  detail?: string
+  created_at: string
+}
+
+export interface AuditListResponse {
+  logs: AuditLog[]
+  total: number
+  limit: number
+  offset: number
+}

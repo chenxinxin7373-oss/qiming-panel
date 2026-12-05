@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"io"
 	"time"
 
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
@@ -24,6 +25,7 @@ type Store interface {
 	CertificateStore
 	SettingStore
 	AuditStore
+	BackupStore
 	// Migrate applies versioned migrations; Close releases the handle.
 	Migrate(ctx context.Context) error
 	Close() error
@@ -42,6 +44,14 @@ type PlanStore interface {
 	CreatePlan(ctx context.Context, p *core.Plan) error
 	GetPlanByID(ctx context.Context, id int64) (*core.Plan, error)
 	ListPlans(ctx context.Context) ([]core.Plan, error)
+	// UpdatePlan writes the mutable plan fields (name, quota,
+	// duration, node group, price note). UpdatedAt is refreshed.
+	UpdatePlan(ctx context.Context, p *core.Plan) error
+	// DeletePlan removes a plan row. The API refuses it while any
+	// user still references the plan (409), so the implementation
+	// does not need to cascade; the FK on users.plan_id is the
+	// backstop.
+	DeletePlan(ctx context.Context, id int64) error
 }
 
 type ServerStore interface {
@@ -154,7 +164,43 @@ type SettingStore interface {
 	SetSetting(ctx context.Context, key, value string) error
 }
 
+// AuditFilter selects audit rows. Empty fields mean "no filter".
+// ResourceType matches the action's resource prefix — the part before
+// the first '.' (e.g. "inbound" matches "inbound.create" and
+// "inbound.auto_apply"; an action with no '.' is its own type).
+type AuditFilter struct {
+	Limit        int
+	Offset       int
+	Actor        *int64
+	Action       string
+	ResourceType string
+}
+
 type AuditStore interface {
 	AppendAudit(ctx context.Context, a *core.AuditLog) error
 	ListAudit(ctx context.Context, limit int) ([]core.AuditLog, error)
+	// ListAuditFiltered returns the newest-first page plus the total
+	// count of rows matching the filter (for pagination).
+	ListAuditFiltered(ctx context.Context, f AuditFilter) ([]core.AuditLog, int, error)
+}
+
+// BackupStore is the database backup / restore surface (v0.2 P0).
+// Backup snapshots the live database; ReplaceDatabase swaps the
+// database file for a validated upload. Both are implemented on the
+// SQLite file, never on an in-memory database.
+type BackupStore interface {
+	// Backup writes a consistent snapshot of the database to w
+	// (VACUUM INTO a temp file, then streamed — no partial output
+	// on failure).
+	Backup(ctx context.Context, w io.Writer) error
+	// DBPath returns the filesystem path of the database file, or
+	// "" when the database is not file-backed (":memory:").
+	DBPath() string
+	// ReplaceDatabase backs the current database up into
+	// <dbdir>/backups/ and then replaces the database file with
+	// srcPath (already validated by the caller). It returns the
+	// backup file path. The running process keeps serving the old
+	// file (its open handle) until restart — the caller must tell
+	// the operator to restart the Master.
+	ReplaceDatabase(ctx context.Context, srcPath string) (backupPath string, err error)
 }

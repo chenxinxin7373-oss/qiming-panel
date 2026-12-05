@@ -118,7 +118,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple")
+		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0)
 		if err != nil {
 			http.Error(w, err.Error(), code)
 			return
@@ -162,7 +162,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple")
+	in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0)
 	if err != nil {
 		http.Error(w, err.Error(), code)
 		return

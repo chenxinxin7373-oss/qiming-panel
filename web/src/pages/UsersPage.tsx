@@ -22,6 +22,7 @@ export default function UsersPage({
   const [userFormErr, setUserFormErr] = useState('')
   const [planForm, setPlanForm] = useState({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '' })
   const [planFormErr, setPlanFormErr] = useState('')
+  const [editingPlan, setEditingPlan] = useState<Plan | null>(null)
   const [editing, setEditing] = useState<User | null>(null)
   const [editForm, setEditForm] = useState({ status: 'active', planId: '', expires: '', trafficGB: '100' })
   const [editErr, setEditErr] = useState('')
@@ -79,20 +80,51 @@ export default function UsersPage({
   async function submitPlan(e: React.FormEvent) {
     e.preventDefault()
     if (!planForm.name.trim()) return setPlanFormErr('套餐名必填')
+    const body = {
+      name: planForm.name.trim(),
+      traffic_limit_bytes: Math.round(Number(planForm.trafficGB || 0) * GB),
+      duration_days: Number(planForm.durationDays || 30),
+      node_group_id: planForm.nodeGroupId ? Number(planForm.nodeGroupId) : null,
+    }
     try {
-      await api.post<Plan>('/api/v1/admin/plans', {
-        name: planForm.name.trim(),
-        traffic_limit_bytes: Math.round(Number(planForm.trafficGB || 0) * GB),
-        duration_days: Number(planForm.durationDays || 30),
-        node_group_id: planForm.nodeGroupId ? Number(planForm.nodeGroupId) : undefined,
-      })
+      if (editingPlan) {
+        await api.patch<Plan>(`/api/v1/admin/plans/${editingPlan.id}`, body)
+        setNotice('套餐已更新。已绑定该套餐的用户不受影响（配额与到期时间建用户时已写入用户行）。')
+      } else {
+        await api.post<Plan>('/api/v1/admin/plans', body)
+        setNotice('套餐已创建。')
+      }
       setShowPlanForm(false)
+      setEditingPlan(null)
       setPlanForm({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '' })
-      setNotice('套餐已创建。')
       await load()
     } catch (err) {
       if (err instanceof AuthError) return onAuthError()
       setPlanFormErr(errText(err))
+    }
+  }
+
+  function startEditPlan(p: Plan) {
+    setEditingPlan(p)
+    setPlanForm({
+      name: p.name,
+      trafficGB: String(Math.round((p.traffic_limit_bytes / GB) * 10) / 10),
+      durationDays: String(p.duration_days),
+      nodeGroupId: p.node_group_id ? String(p.node_group_id) : '',
+    })
+    setPlanFormErr('')
+    setShowPlanForm(true)
+  }
+
+  async function deletePlan(p: Plan) {
+    if (!window.confirm(`删除套餐 ${p.name}？仍有用户绑定该套餐时会被拒绝（需先把用户换到别的套餐或解绑）。`)) return
+    try {
+      await api.del(`/api/v1/admin/plans/${p.id}`)
+      setNotice('套餐已删除。')
+      await load()
+    } catch (err) {
+      if (err instanceof AuthError) return onAuthError()
+      setErr(errText(err))
     }
   }
 
@@ -178,7 +210,14 @@ export default function UsersPage({
           <button className="btn" onClick={() => setShowUserForm((v) => !v)}>
             {showUserForm ? '收起' : '新建用户'}
           </button>
-          <button className="btn" onClick={() => setShowPlanForm((v) => !v)}>
+          <button
+            className="btn"
+            onClick={() => {
+              setEditingPlan(null)
+              setPlanForm({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '' })
+              setShowPlanForm((v) => !v)
+            }}
+          >
             {showPlanForm ? '收起' : '新建套餐'}
           </button>
         </div>
@@ -251,7 +290,7 @@ export default function UsersPage({
 
       {showPlanForm && (
         <form className="card" onSubmit={submitPlan}>
-          <h3>新建套餐</h3>
+          <h3>{editingPlan ? `编辑套餐 ${editingPlan.name}` : '新建套餐'}</h3>
           <div className="form-grid">
             <label className="field">
               <span>套餐名 *</span>
@@ -287,7 +326,23 @@ export default function UsersPage({
             </label>
           </div>
           <ErrorBox msg={planFormErr} />
-          <button className="btn" type="submit">创建套餐</button>
+          <div className="row">
+            <button className="btn" type="submit">
+              {editingPlan ? '保存修改' : '创建套餐'}
+            </button>
+            {editingPlan && (
+              <button
+                className="btn btn-ghost"
+                type="button"
+                onClick={() => {
+                  setEditingPlan(null)
+                  setShowPlanForm(false)
+                }}
+              >
+                取消
+              </button>
+            )}
+          </div>
         </form>
       )}
 
@@ -302,6 +357,7 @@ export default function UsersPage({
               <th>流量上限</th>
               <th>时长</th>
               <th>节点组</th>
+              <th>操作</th>
             </tr>
           </thead>
           <tbody>
@@ -311,6 +367,14 @@ export default function UsersPage({
                 <td>{fmtGB(p.traffic_limit_bytes)}</td>
                 <td>{p.duration_days} 天</td>
                 <td>{p.node_group_id ?? '—'}</td>
+                <td className="row">
+                  <button className="btn btn-ghost btn-sm" onClick={() => startEditPlan(p)}>
+                    编辑
+                  </button>
+                  <button className="btn btn-danger btn-sm" onClick={() => deletePlan(p)}>
+                    删除
+                  </button>
+                </td>
               </tr>
             ))}
           </tbody>

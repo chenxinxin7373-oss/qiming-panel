@@ -6,6 +6,9 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -20,7 +23,8 @@ var migrationsFS embed.FS
 // PostgreSQL is a future Store implementation behind the same interface;
 // no business code may import this package's concrete type.
 type SQLiteStore struct {
-	db *sql.DB
+	db  *sql.DB
+	dsn string // file path passed to OpenSQLite ("" for :memory:)
 }
 
 // OpenSQLite opens (creating if needed) the SQLite file at dsn and runs
@@ -32,6 +36,9 @@ func OpenSQLite(dsn string) (*SQLiteStore, error) {
 	}
 	db.SetMaxOpenConns(1) // SQLite WAL + single writer keeps this simple.
 	s := &SQLiteStore{db: db}
+	if dsn != ":memory:" {
+		s.dsn = dsn
+	}
 	if err := s.Migrate(context.Background()); err != nil {
 		db.Close()
 		return nil, err
@@ -375,6 +382,18 @@ func (s *SQLiteStore) ListPlans(ctx context.Context) ([]core.Plan, error) {
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+func (s *SQLiteStore) UpdatePlan(ctx context.Context, p *core.Plan) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE plans SET name=?,traffic_limit_bytes=?,duration_days=?,node_group_id=?,price_note=?,updated_at=datetime('now') WHERE id=?`,
+		p.Name, p.TrafficLimitBytes, p.DurationDays, nullInt64(p.NodeGroupID), p.PriceNote, p.ID)
+	return err
+}
+
+func (s *SQLiteStore) DeletePlan(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM plans WHERE id=?`, id)
+	return err
 }
 
 // --- servers ---
@@ -974,23 +993,180 @@ func (s *SQLiteStore) AppendAudit(ctx context.Context, a *core.AuditLog) error {
 }
 
 func (s *SQLiteStore) ListAudit(ctx context.Context, limit int) ([]core.AuditLog, error) {
+	logs, _, err := s.ListAuditFiltered(ctx, AuditFilter{Limit: limit})
+	return logs, err
+}
+
+// auditWhere builds the WHERE clause (and args) shared by the list
+// and the count query. ResourceType matches the action's prefix
+// before the first '.'; an action without '.' is its own type.
+func auditWhere(f AuditFilter) (string, []any) {
+	var conds []string
+	var args []any
+	if f.Actor != nil {
+		conds = append(conds, "actor_user_id = ?")
+		args = append(args, *f.Actor)
+	}
+	if f.Action != "" {
+		conds = append(conds, "action = ?")
+		args = append(args, f.Action)
+	}
+	if f.ResourceType != "" {
+		conds = append(conds, "(action = ? OR action LIKE ? || '.%')")
+		args = append(args, f.ResourceType, f.ResourceType)
+	}
+	if len(conds) == 0 {
+		return "", nil
+	}
+	return "WHERE " + strings.Join(conds, " AND "), args
+}
+
+func scanAuditLog(rows *sql.Rows) (core.AuditLog, error) {
+	var a core.AuditLog
+	var actor sql.NullInt64
+	if err := rows.Scan(&a.ID, &actor, &a.Action, &a.Target, &a.Detail, &a.CreatedAt); err != nil {
+		return a, err
+	}
+	a.ActorUserID = ptrInt64(actor)
+	return a, nil
+}
+
+func (s *SQLiteStore) ListAuditFiltered(ctx context.Context, f AuditFilter) ([]core.AuditLog, int, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	where, args := auditWhere(f)
+	var total int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM audit_logs `+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,actor_user_id,action,target,detail,created_at FROM audit_logs ORDER BY id DESC LIMIT ?`, limit)
+		`SELECT id,actor_user_id,action,target,detail,created_at FROM audit_logs `+where+` ORDER BY id DESC LIMIT ? OFFSET ?`,
+		append(args, limit, offset)...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	out := []core.AuditLog{}
 	for rows.Next() {
-		var a core.AuditLog
-		var actor sql.NullInt64
-		if err := rows.Scan(&a.ID, &actor, &a.Action, &a.Target, &a.Detail, &a.CreatedAt); err != nil {
-			return nil, err
+		a, err := scanAuditLog(rows)
+		if err != nil {
+			return nil, 0, err
 		}
-		a.ActorUserID = ptrInt64(actor)
 		out = append(out, a)
 	}
-	return out, rows.Err()
+	return out, total, rows.Err()
+}
+
+// --- database backup / restore (v0.2 P0) ---
+
+// DBPath returns the filesystem path of the database file, or ""
+// when the database is in-memory (restore is file-based only).
+func (s *SQLiteStore) DBPath() string { return s.dsn }
+
+// Backup writes a consistent snapshot of the database to w. VACUUM
+// INTO builds the snapshot in a temp file first, so a failure leaves
+// nothing half-written on the wire; the snapshot is a standalone
+// SQLite file (no WAL sidecar) that opens on its own.
+func (s *SQLiteStore) Backup(ctx context.Context, w io.Writer) error {
+	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("qiming-backup-%d.db", time.Now().UnixNano()))
+	defer os.Remove(tmp)
+	if _, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, tmp); err != nil {
+		return fmt.Errorf("backup: %w", err)
+	}
+	f, err := os.Open(tmp)
+	if err != nil {
+		return fmt.Errorf("backup: %w", err)
+	}
+	defer f.Close()
+	if _, err := io.Copy(w, f); err != nil {
+		return fmt.Errorf("backup: %w", err)
+	}
+	return nil
+}
+
+// ValidateSQLiteFile checks that path is a SQLite database file for
+// this application: the 16-byte "SQLite format 3" header, and a
+// schema_migrations table (every Qiming database has one, from the
+// first migration on). It opens the file read-only and never writes
+// to it. It does not check that the schema is current — the Master
+// runs migrations on the restored file at startup, like any upgrade.
+func ValidateSQLiteFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	header := make([]byte, 16)
+	if _, err := io.ReadFull(f, header); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("not a SQLite file: %w", err)
+	}
+	_ = f.Close()
+	if string(header) != "SQLite format 3\x00" {
+		return fmt.Errorf("not a SQLite file: bad header")
+	}
+	db, err := sql.Open("sqlite3", path+"?mode=ro")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'`).Scan(&n); err != nil {
+		return fmt.Errorf("not a Qiming database: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("not a Qiming database: schema_migrations table missing")
+	}
+	return nil
+}
+
+// ReplaceDatabase backs the current database up into
+// <dbdir>/backups/ (via VACUUM INTO, a consistent snapshot) and then
+// replaces the database file with srcPath. The caller must have
+// validated srcPath with ValidateSQLiteFile. The running process
+// keeps serving the old file — its connection holds the old inode
+// open — so the restore only takes effect after a Master restart;
+// the stale -wal / -shm sidecars are unlinked here so the next start
+// sees a clean file. srcPath must be on the same filesystem as the
+// database file (the restore handler writes the upload into the
+// database directory) so the swap is one atomic rename.
+func (s *SQLiteStore) ReplaceDatabase(ctx context.Context, srcPath string) (string, error) {
+	if s.dsn == "" {
+		return "", fmt.Errorf("restore requires a file-backed database")
+	}
+	backupDir := filepath.Join(filepath.Dir(s.dsn), "backups")
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		return "", fmt.Errorf("create backup dir: %w", err)
+	}
+	stamp := time.Now().Format("20060102-150405")
+	backupPath := filepath.Join(backupDir, "qiming-"+stamp+".db")
+	if _, err := os.Stat(backupPath); err == nil {
+		backupPath = filepath.Join(backupDir,
+			fmt.Sprintf("qiming-%s-%d.db", stamp, time.Now().UnixNano()%1000000))
+	}
+	if _, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, backupPath); err != nil {
+		return "", fmt.Errorf("backup current database: %w", err)
+	}
+	if err := os.Rename(srcPath, s.dsn); err != nil {
+		return "", fmt.Errorf("replace database file: %w", err)
+	}
+	// The old -wal / -shm belong to the replaced file: unlink them
+	// so the next start does not replay stale frames onto the new
+	// file. The live connection keeps the old inode alive, so the
+	// running process is unaffected.
+	_ = os.Remove(s.dsn + "-wal")
+	_ = os.Remove(s.dsn + "-shm")
+	return backupPath, nil
 }
 
 // Compile-time check: SQLiteStore implements Store.

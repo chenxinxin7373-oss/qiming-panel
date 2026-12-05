@@ -495,6 +495,143 @@ func (s *Server) handleCreatePlan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, p)
 }
 
+// GET /api/v1/admin/plans/{id} — one plan.
+func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {
+	planID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	p, err := s.Store.GetPlanByID(r.Context(), planID)
+	if err != nil {
+		http.Error(w, "plan not found", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+// PATCH /api/v1/admin/plans/{id} — name / traffic_limit_bytes /
+// duration_days / node_group_id (null clears) / price_note. Changing
+// a plan does not touch the users on it: their quota and expiry were
+// copied onto the user row at creation, so a plan edit only affects
+// users bound afterwards.
+func (s *Server) handlePatchPlan(w http.ResponseWriter, r *http.Request) {
+	planID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	p, err := s.Store.GetPlanByID(r.Context(), planID)
+	if err != nil {
+		http.Error(w, "plan not found", http.StatusNotFound)
+		return
+	}
+	fields, ok := decodePatchFields(w, r)
+	if !ok {
+		return
+	}
+	var changed []string
+	for k, raw := range fields {
+		switch k {
+		case "name":
+			var v string
+			if err := json.Unmarshal(raw, &v); err != nil || strings.TrimSpace(v) == "" {
+				http.Error(w, "name must be a non-empty string", http.StatusBadRequest)
+				return
+			}
+			p.Name = strings.TrimSpace(v)
+			changed = append(changed, "name")
+		case "traffic_limit_bytes":
+			var v int64
+			if err := json.Unmarshal(raw, &v); err != nil || v < 0 {
+				http.Error(w, "traffic_limit_bytes must be >= 0", http.StatusBadRequest)
+				return
+			}
+			p.TrafficLimitBytes = v
+			changed = append(changed, "traffic_limit_bytes")
+		case "duration_days":
+			var v int
+			if err := json.Unmarshal(raw, &v); err != nil || v < 0 {
+				http.Error(w, "duration_days must be >= 0", http.StatusBadRequest)
+				return
+			}
+			p.DurationDays = v
+			changed = append(changed, "duration_days")
+		case "node_group_id":
+			if string(raw) == "null" {
+				p.NodeGroupID = nil
+			} else {
+				var v int64
+				if err := json.Unmarshal(raw, &v); err != nil || v < 0 {
+					http.Error(w, "node_group_id must be a non-negative integer or null", http.StatusBadRequest)
+					return
+				}
+				if v == 0 {
+					p.NodeGroupID = nil
+				} else {
+					p.NodeGroupID = &v
+				}
+			}
+			changed = append(changed, "node_group_id")
+		case "price_note":
+			var v string
+			if err := json.Unmarshal(raw, &v); err != nil {
+				http.Error(w, "price_note must be a string", http.StatusBadRequest)
+				return
+			}
+			p.PriceNote = v
+			changed = append(changed, "price_note")
+		default:
+			http.Error(w, "unknown field "+k, http.StatusBadRequest)
+			return
+		}
+	}
+	if len(changed) == 0 {
+		writeJSON(w, http.StatusOK, p)
+		return
+	}
+	if err := s.Store.UpdatePlan(r.Context(), p); err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.audit(r, "plan.update", p.Name, "changed: "+strings.Join(changed, ","))
+	writeJSON(w, http.StatusOK, p)
+}
+
+// DELETE /api/v1/admin/plans/{id} — physical delete, but only when
+// no user still references the plan (otherwise 409: rebind or delete
+// those users first). Unlike users and inbounds, a plan has no
+// soft-delete — it is a template, not a serving resource.
+func (s *Server) handleDeletePlan(w http.ResponseWriter, r *http.Request) {
+	planID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	p, err := s.Store.GetPlanByID(r.Context(), planID)
+	if err != nil {
+		http.Error(w, "plan not found", http.StatusNotFound)
+		return
+	}
+	users, err := s.Store.ListUsers(r.Context())
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	for _, u := range users {
+		if u.PlanID != nil && *u.PlanID == planID {
+			http.Error(w, fmt.Sprintf("plan is still used by user %s", u.Username), http.StatusConflict)
+			return
+		}
+	}
+	if err := s.Store.DeletePlan(r.Context(), planID); err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.audit(r, "plan.delete", p.Name, fmt.Sprintf("plan:%d", planID))
+	writeJSON(w, http.StatusOK, map[string]any{"id": planID, "deleted": true})
+}
+
 // --- inbounds ---
 
 type createInboundRequest struct {
@@ -559,7 +696,58 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	in, node, code, err := s.createInboundPersist(r, serverID, protocol, req.Port, req.Settings, req.StreamSettings, req.Name, req.GroupID, req.Sort, "expert")
+	in, node, code, err := s.createInboundPersist(r, serverID, protocol, req.Port, req.Settings, req.StreamSettings, req.Name, req.GroupID, req.Sort, "expert", 0)
+	if err != nil {
+		http.Error(w, err.Error(), code)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
+}
+
+// POST /api/v1/admin/inbounds/{id}/clone — copy an inbound: protocol,
+// settings and stream_settings verbatim, node name + "-副本", and a
+// free port from the port-check suggestion (the source port is taken
+// by the source itself, so the suggestion is always a different
+// port). Clients are NOT copied — the clone starts with no grants,
+// config_version=1, sync_status=pending, and goes through the normal
+// apply flow. Audited as inbound.clone, not inbound.create.
+func (s *Server) handleCloneInbound(w http.ResponseWriter, r *http.Request) {
+	srcID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	src, err := s.Store.GetInboundByID(r.Context(), srcID)
+	if err != nil {
+		http.Error(w, "inbound not found", http.StatusNotFound)
+		return
+	}
+	port, err := s.suggestPort(r.Context(), src.ServerID, src.Port)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if port == 0 {
+		http.Error(w, "no free port available on this server", http.StatusConflict)
+		return
+	}
+	// Re-validate the copied config before persisting: the source
+	// was valid when written, but a clone must never land an
+	// unvalidated config either.
+	if err := validateInbound(src.Protocol, port, json.RawMessage(src.Settings), json.RawMessage(src.StreamSettings)); err != nil {
+		http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	name := fmt.Sprintf("启明-%d-副本", src.Port)
+	var groupID *int64
+	if node, err := s.Store.GetNodeByInboundID(r.Context(), src.ID); err == nil && node != nil {
+		if node.Name != "" {
+			name = node.Name + "-副本"
+		}
+		groupID = node.GroupID
+	}
+	in, node, code, err := s.createInboundPersist(r, src.ServerID, src.Protocol, port,
+		json.RawMessage(src.Settings), json.RawMessage(src.StreamSettings), name, groupID, 0, "clone", src.ID)
 	if err != nil {
 		http.Error(w, err.Error(), code)
 		return
@@ -568,13 +756,15 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 }
 
 // createInboundPersist is the shared tail of inbound creation (expert
-// JSON form and the simple form — internal/api/simple.go): port
-// conflict check, default name, the transactional
+// JSON form and the simple form — internal/api/simple.go — and clone):
+// port conflict check, default name, the transactional
 // CreateInboundWithNode, auto-apply notification and the audit log.
 // The caller must already have validated the desired config
 // (validateInbound) — a bad config never reaches here. mode is
-// "expert" or "simple" and is recorded in the audit detail only.
-func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol string, port int, settingsRaw, streamRaw json.RawMessage, name string, groupID *int64, sort int, mode string) (*core.Inbound, *core.Node, int, error) {
+// "expert", "simple" or "clone" and is recorded in the audit detail;
+// a clone is audited as inbound.clone with its source, and sourceID
+// is 0 for non-clones.
+func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol string, port int, settingsRaw, streamRaw json.RawMessage, name string, groupID *int64, sort int, mode string, sourceID int64) (*core.Inbound, *core.Node, int, error) {
 	ctx := r.Context()
 	inUse, err := s.portInUse(ctx, serverID, port, 0)
 	if err != nil {
@@ -604,8 +794,13 @@ func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol 
 		return nil, nil, http.StatusInternalServerError, fmt.Errorf("internal error")
 	}
 	s.notifyApply(in.ID)
-	s.audit(r, "inbound.create", fmt.Sprintf("inbound:%d", in.ID),
-		fmt.Sprintf("protocol=%s port=%d mode=%s sync_status=pending", in.Protocol, in.Port, mode))
+	action := "inbound.create"
+	detail := fmt.Sprintf("protocol=%s port=%d mode=%s sync_status=pending", in.Protocol, in.Port, mode)
+	if mode == "clone" {
+		action = "inbound.clone"
+		detail += fmt.Sprintf(" source=inbound:%d", sourceID)
+	}
+	s.audit(r, action, fmt.Sprintf("inbound:%d", in.ID), detail)
 	return in, node, 0, nil
 }
 

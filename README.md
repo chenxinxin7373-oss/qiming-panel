@@ -54,8 +54,9 @@ Xray-core 版本：**v26.11.9**（XTLS/Xray-core，2026-11-09），见 `.tools/x
 打开 http://127.0.0.1:12889/ ，用初始管理员登录（首次启动见启动日志或 `QIMING_ADMIN_USER` / `QIMING_ADMIN_PASSWORD`），进入管理页：
 
 - **登录页**：用户名 / 密码，`POST /api/v1/login`，会话是 HttpOnly cookie（`qiming_session`）；未登录访问管理页自动回登录页；退出调用 `POST /api/v1/logout`，服务端会话真正删除。
-- **入站管理**：列表（协议、端口、客户端数、config_version、sync_status——pending 显示“待下发到 Xray”，syncing 显示“下发中…”，failed 显示失败原因 + “重试下发”按钮；每行“复制链接”“测延迟”）、新建默认**简易模式**（先选协议：VLESS+REALITY / Trojan+REALITY / Shadowsocks，再只填服务器、节点名、端口、REALITY 域名、指纹——SS 只选加密方法，默认 2022-blake3-aes-256-gcm；密钥对与 shortId 由服务器自动生成；端口提交前预检占用、域名可探测延迟选最优）、**专家模式**保留手写 settings / stream_settings JSON（协议下拉 vless / trojan / shadowsocks）、编辑（简易模板建的入站用简易表单改，换域名不换密钥，SS 编辑不丢服务端密钥；保存后 version+1、自动下发）、停用、节点开关、每行“立即下发”按钮（手动触发一次下发）。入站是节点的唯一事实来源，没有单独创建节点的入口。入站变 pending 后约 1 秒内自动下发，列表每 2 秒静默刷新直到状态落定（synced/failed），无需手动轮询。
-- **用户与套餐**：用户列表与创建（密码至少 8 位）、改状态/套餐/到期/流量、改密码、停用（级联禁用 clients、吊销订阅）；重新启用会恢复 grants（订阅 token 不恢复，需重新签发）。套餐列表与创建。列表里永远不出现 `password_hash`。
+- **入站管理**：列表（协议、端口、客户端数、config_version、sync_status——pending 显示“待下发到 Xray”，syncing 显示“下发中…”，failed 显示失败原因 + “重试下发”按钮；每行“复制链接”“测延迟”“克隆”）、新建默认**简易模式**（先选协议：VLESS+REALITY / Trojan+REALITY / Shadowsocks，再只填服务器、节点名、端口、REALITY 域名、指纹——SS 只选加密方法，默认 2022-blake3-aes-256-gcm；密钥对与 shortId 由服务器自动生成；端口提交前预检占用、域名可探测延迟选最优）、**专家模式**保留手写 settings / stream_settings JSON（协议下拉 vless / trojan / shadowsocks）、编辑（简易模板建的入站用简易表单改，换域名不换密钥，SS 编辑不丢服务端密钥；保存后 version+1、自动下发）、停用、节点开关、每行“立即下发”按钮（手动触发一次下发）。入站是节点的唯一事实来源，没有单独创建节点的入口。入站变 pending 后约 1 秒内自动下发，列表每 2 秒静默刷新直到状态落定（synced/failed），无需手动轮询。
+- **用户与套餐**：用户列表与创建（密码至少 8 位）、改状态/套餐/到期/流量、改密码、停用（级联禁用 clients、吊销订阅）；重新启用会恢复 grants（订阅 token 不恢复，需重新签发）。套餐列表与创建、编辑、删除（仍有用户引用时拒绝删除）。列表里永远不出现 `password_hash`。
+- **审计日志**：全部写操作与扫描器状态变更的列表，按操作者（用户 ID）/ 操作 / 对象类型筛选，分页查看；只追加、不删除。
 - **用户详情 / 订阅**：开通入站（生成 UUID，重复开通 409）、签发订阅（token 明文**只显示一次**，带复制按钮和 Clash / SingBox / 通用链接三个地址）、吊销（吊销后订阅地址立即 404）。订阅列表只含元数据，明文与哈希都不展示。
 
 前端是 React 18 + Vite 5 + TypeScript，不用重型组件库（原生 CSS + system-ui），构建产物由 Go embed 进 `qiming` 二进制。
@@ -188,6 +189,56 @@ grants（与停用时禁用 grants 对称），但停用时已吊销的订阅 to
 - 启动时若 Xray 二进制缺失，启动日志会明确警告，`GET /api/v1/health` 返回
   `{"status":"degraded","auto_apply":"error: xray binary ... not found"}`，不会
   静默堆积 pending。
+
+### 定时扫描器：过期 / 超限自动下发（v0.2，ADR-010）
+
+过期与超限是时间型判定：没有写操作时，半夜到期的用户要到下一次写操作才
+会被踢出 live 配置（ADR-003 §6 的已知缺口）。Master 内定时扫描器每 5
+分钟复核全部非管理员用户的有效状态（`QIMING_SCAN_INTERVAL` 可配，如
+`10m` / `30s`；启动时立即扫一次）：
+
+- 到期：`active` → `expired`（状态落库），相关入站走正常自动下发流程
+  （版本守卫 + 防抖 + 重试，与写操作触发的下发完全一致）；到期日被延长
+  或清空后，扫描器把用户恢复为 `active` 并重新下发——停用与恢复对称。
+- 超限：状态不写 `disabled`（那会和管理员手动停用混淆、无法恢复），只在
+  超限开始 / 恢复（30 天流量窗口滑出）时重新下发相关入站；真正截断靠
+  期望配置生成时的过滤（ADR-003）。
+- 手动停用的用户扫描器不动（停用是粘性的，只能由管理员 PATCH 恢复）；
+  管理员账号不参与扫描（管理员状态是登录门禁，定时器误伤会把操作员锁
+  在面板外）。
+- 每次扫描只在状态真的变化时写审计日志（`user.expired` / `user.restored` /
+  `user.over_limit` / `user.under_limit`，操作者为空表示系统任务），无变化
+  的扫描不写日志、不下发。
+- `QIMING_AUTO_APPLY=false` 时扫描只记录（状态 + 审计），不下发——入站
+  保持原状，直到管理员手动下发（与关闭自动触发时的其余行为一致）。
+
+### 审计日志查看（v0.2，ADR-010）
+
+`audit_logs` 自 v0.1 起只写不查；现补读接口与前端页：`GET /api/v1/admin/audit-logs?limit=&offset=&actor=&action=&resource_type=`
+（默认 limit 50、上限 200，按 id 倒序，返回 `logs` + `total`）。`actor`
+是用户 ID；`action` 精确匹配（如 `inbound.create`）；`resource_type` 是
+操作的前缀（如 `inbound` 匹配 `inbound.create` / `inbound.auto_apply` /
+`inbound.clone`）。审计行只追加、不删除、不修改。前端导航新增「审计日志」
+页（列表 + 筛选 + 分页）。
+
+### 数据库备份 / 恢复（v0.2，ADR-010）
+
+- 备份：`POST /api/v1/admin/backup` 流式下载当前 SQLite 文件（`Content-Disposition: attachment`，
+  文件名含时间戳）。快照用 `VACUUM INTO` 生成，与 live 库逻辑内容一致、可直接打开。
+- 恢复：`POST /api/v1/admin/restore`（multipart 字段 `file`，上限 256 MiB）。
+  先校验 SQLite 文件头与 `schema_migrations` 表存在（非法文件 400、不动
+  原库），再把当前库备份到 `data/backups/`，然后替换库文件。**恢复本身不
+  重启 Master**：运行中的 Master 继续服务旧库（打开的文件句柄），重启后
+  新库才生效；响应里 `restart_required: true`，并记审计日志
+  （`backup.restore`）。手动拷文件兜底见 RUNBOOK「数据与备份」。
+- 入站克隆：`POST /api/v1/admin/inbounds/{id}/clone` 复制协议 / settings /
+  stream_settings，节点名 + `-副本`，端口取端口预检的空闲建议端口；客户端
+  不复制，新入站 `config_version=1`、`sync_status=pending`，走正常下发流程，
+  审计为 `inbound.clone`。入站列表每行有「克隆」按钮。
+- 套餐补齐 CRUD：`GET /api/v1/admin/plans/{id}`、`PATCH /api/v1/admin/plans/{id}`
+  （改名额 / 流量 / 时长 / 节点组 / 备注）、`DELETE /api/v1/admin/plans/{id}`
+  （仍有用户引用时 409）。改套餐不影响已绑定的用户（配额与到期时间建用户
+  时已写入用户行）。用户与套餐页的套餐表有编辑 / 删除按钮。
 
 ### 重启后恢复服务（ADR-004）
 
