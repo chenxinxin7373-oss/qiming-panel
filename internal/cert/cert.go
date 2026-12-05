@@ -214,6 +214,19 @@ func NewManager(cfg Config, record func(cert core.Certificate)) (*Manager, error
 		Cache:      autocert.DirCache(cfg.CacheDir),
 		Client:     client,
 	}
+	// Prime http-01 support. autocert only tries the "http-01" challenge
+	// if HTTPHandler was called at least once ("If HTTPHandler is never
+	// called, the Manager will only use the tls-alpn-01 challenge").
+	// Qiming's :80 listener calls HTTPHandler per incoming request,
+	// which is too late for the first issuance: when the panel TLS port
+	// is not :443 (e.g. an Xray inbound owns 443), LE validates
+	// tls-alpn-01 against :443, so that challenge can never succeed;
+	// autocert then retries with a fresh order, but its per-flow
+	// challenge-type index is already exhausted, and the issuance
+	// fails with "no viable challenge type found" without http-01
+	// ever being tried. Calling HTTPHandler once here marks http-01
+	// as available from the start; the returned handler is discarded.
+	_ = m.HTTPHandler(nil)
 	return &Manager{cfg: cfg, m: m, record: record}, nil
 }
 

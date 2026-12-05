@@ -5,6 +5,8 @@
 #      → 首次 HTTPS 握手触发签发 → 面板走 https://qiming.test/，证书由 Pebble 签发
 #      → /cert/status、手动续期检查（未到期）、域名热切换（qiming2.test 再签发）
 #      → Agent 以 -master https://… -insecure-tls 连上（wss://），远程入站同步
+#      → 回归步骤 12：面板 TLS 不在 :443 时（Xray 入站占了 443 的真机布局），
+#        全新数据目录重新签发必须经 http-01 成功（见 ADR-006 “tryHTTP01” 一节）
 #
 # 用法：./scripts/e2e-acme.sh
 # 要求：本机 root（要绑 :80/:443）、pebble 二进制在 PATH
@@ -234,11 +236,59 @@ done
 [ "$got" = "synced" ] || fail "remote inbound sync_status stayed $got, want synced"
 echo "remote inbound synced over wss://"
 
-step "11. 收尾：证书已记录进 certificates 表"
-curl -kfsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/cert/status" | python3 -c '
+step "12. 回归：面板 TLS 不在 :443 时（入站占了 443 的真机布局），签发必须经 http-01 成功"
+# 复现 2026-12-06 真机 staging 失败：autocert 只在 HTTPHandler 被调用过
+# 时才尝试 http-01；:80 监听只在收到请求时才调它，首次签发前 tryHTTP01
+# 为 false，于是只试 tls-alpn-01——而 LE 到 :443 验证时撞上的是 Xray
+# 入站，验证失败后重试新订单，挑战类型索引已耗尽，报错
+# "no viable challenge type found"，http-01 从没被试过。
+# 修复是 NewManager 里先调一次 HTTPHandler 做 priming；这里用全新数据目录
+# （缓存里没有证书，必须重新签发）验证 :8443 布局能走通。
+kill ${MASTER_PID:-} 2>/dev/null || true
+# 等旧 Master 彻底退出并释放 :80（新 Master 要绑 :80 做 http-01；
+# 2026-12-06 首次跑步骤 12 失败就是因为 :80 被沙箱里一个残留的
+# python3 -m http.server 占着，http-01 验证打到了它身上）。
+OLD_PID=${MASTER_PID:-}
+for i in $(seq 1 20); do
+  [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null || break
+  sleep 0.5
+done
+[ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null && fail "old master (pid $OLD_PID) did not exit"
+for i in $(seq 1 20); do
+  ss -tln 2>/dev/null | grep -q ':80 ' || break
+  sleep 0.5
+done
+ss -tln 2>/dev/null | grep -q ':80 ' && fail "port 80 still in use by another process; http-01 cannot work"
+DATA2=$E2E/data2
+mkdir -p "$DATA2"
+QIMING_ADMIN_USER=admin QIMING_ADMIN_PASSWORD='AdminPass123' \
+QIMING_SERVER_ADDRESS=127.0.0.1 QIMING_XRAY_BIN="$XRAY" \
+QIMING_ACME_ENABLED=true QIMING_DOMAIN="$DOMAIN" QIMING_ACME_EMAIL="test@example.com" \
+QIMING_ACME_STAGING=false QIMING_ACME_DIRECTORY_URL="https://127.0.0.1:14000/dir" \
+QIMING_ACME_INSECURE_DIRECTORY=true QIMING_TLS_ADDR=":8443" QIMING_ACME_HTTP_ADDR=":80" \
+"$BIN/qiming" -data-dir "$DATA2" >"$E2E/master2.log" 2>&1 &
+MASTER_PID=$!
+for i in $(seq 1 60); do
+  curl -kfsS -o /dev/null "https://$DOMAIN:8443/api/v1/health" 2>/dev/null && break
+  sleep 1
+done
+curl -kfsS "https://$DOMAIN:8443/api/v1/health" | python3 -c 'import sys,json;d=json.load(sys.stdin);assert d["tls"]=="acme",d;print("health over :8443, tls:",d["tls"])' || fail "master on :8443 did not come up over HTTPS (http-01 fallback failed?)"
+echo | openssl s_client -connect 127.0.0.1:8443 -servername "$DOMAIN" 2>/dev/null \
+  | openssl x509 -noout -subject | grep -q "CN *= *$DOMAIN" || fail "leaf CN is not $DOMAIN on :8443"
+echo | openssl s_client -connect 127.0.0.1:8443 -servername "$DOMAIN" 2>/dev/null \
+  | openssl x509 -noout -issuer | grep -qi "pebble" || fail "leaf issuer is not Pebble on :8443"
+grep -q "no viable challenge" "$E2E/master2.log" && fail "master2 log contains the tryHTTP01 failure"
+echo "non-:443 TLS issuance OK via http-01 fallback (CN=$DOMAIN, issuer Pebble)"
+
+step "13. 收尾：证书已记录进 certificates 表"
+# 注意：步骤 12 换了全新数据目录的新 Master，旧 session 已失效，先重新登录。
+curl -kfsS -c "$E2E/cookies.txt" -X POST "https://$DOMAIN:8443/api/v1/login" \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"AdminPass123"}' >/dev/null
+curl -kfsS -b "$E2E/cookies.txt" "https://$DOMAIN:8443/api/v1/admin/cert/status" | python3 -c '
 import sys,json
 d=json.load(sys.stdin)
 assert d["has_cert"] and d["domain"]=="qiming.test", d
 print("final status:", d["domain"], d["issuer"], "days_left:", d["days_left"])'
 echo
-echo "ALL GREEN: ACME issuance (Pebble) + HTTPS panel + wss:// Agent + live domain swap"
+echo "ALL GREEN: ACME issuance (Pebble) + HTTPS panel + wss:// Agent + live domain swap + non-:443 TLS via http-01"
