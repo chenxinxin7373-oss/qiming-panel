@@ -39,4 +39,17 @@ export const api = {
   patch: <T>(path: string, body: unknown) =>
     request<T>(path, { method: 'PATCH', body: JSON.stringify(body) }),
   del: <T>(path: string) => request<T>(path, { method: 'DELETE' }),
+  // Multipart upload (Agent release binary): the browser sets the
+  // multipart boundary itself, so no Content-Type header here — the
+  // JSON default in request() would break the form parsing.
+  upload: async <T>(path: string, form: FormData): Promise<T> => {
+    const r = await fetch(path, { method: 'POST', credentials: 'include', body: form })
+    if (r.status === 401) throw new AuthError()
+    if (!r.ok) {
+      const text = (await r.text()).trim()
+      throw new ApiError(r.status, text || `请求失败（${r.status}）`)
+    }
+    const text = await r.text()
+    return (text ? JSON.parse(text) : undefined) as T
+  },
 }

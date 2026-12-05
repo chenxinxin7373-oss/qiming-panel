@@ -61,6 +61,11 @@ type Plan struct {
 // Agent, is served by the same-machine auto-applier, and the offline
 // sweeper never touches it. XrayRunning is the Agent's last reported
 // Xray process state, refreshed by every heartbeat.
+// AgentPlatform (migration 014, ADR-017) is the GOOS/GOARCH the Agent
+// last reported (e.g. linux/amd64). UpgradeStatus /
+// UpgradeTargetVersion / UpgradeError are the Master-side state
+// machine for a one-click Agent upgrade (ADR-017): idle | pending |
+// upgrading | failed | done.
 type Server struct {
 	ID             int64      `json:"id"`
 	Name           string     `json:"name"`
@@ -71,6 +76,10 @@ type Server struct {
 	Status         string     `json:"status"`
 	IsLocal        bool       `json:"is_local"`
 	XrayRunning    bool       `json:"xray_running"`
+	AgentPlatform  string     `json:"agent_platform,omitempty"`
+	UpgradeStatus  string     `json:"upgrade_status,omitempty"`
+	UpgradeTargetVersion string `json:"upgrade_target_version,omitempty"`
+	UpgradeError   string     `json:"upgrade_error,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
 }

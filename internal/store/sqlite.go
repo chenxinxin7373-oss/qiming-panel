@@ -425,8 +425,9 @@ func (s *SQLiteStore) DeletePlan(ctx context.Context, id int64) error {
 
 func (s *SQLiteStore) CreateServer(ctx context.Context, sv *core.Server) error {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO servers (name,address,agent_token_hash,agent_version,status,is_local,xray_running) VALUES (?,?,?,?,?,?,?)`,
-		sv.Name, sv.Address, sv.AgentTokenHash, sv.AgentVersion, sv.Status, boolToInt(sv.IsLocal), boolToInt(sv.XrayRunning))
+		`INSERT INTO servers (name,address,agent_token_hash,agent_version,status,is_local,xray_running,agent_platform,upgrade_status,upgrade_target_version,upgrade_error) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		sv.Name, sv.Address, sv.AgentTokenHash, sv.AgentVersion, sv.Status, boolToInt(sv.IsLocal), boolToInt(sv.XrayRunning),
+		sv.AgentPlatform, sv.UpgradeStatus, sv.UpgradeTargetVersion, sv.UpgradeError)
 	if err != nil {
 		return err
 	}
@@ -458,7 +459,8 @@ func scanServer(row *sql.Row) (*core.Server, error) {
 	var lastSeen sql.NullTime
 	var address sql.NullString
 	var isLocal, xrayRunning int
-	err := row.Scan(&sv.ID, &sv.Name, &address, &sv.AgentTokenHash, &sv.AgentVersion, &lastSeen, &sv.Status, &isLocal, &xrayRunning, &sv.CreatedAt, &sv.UpdatedAt)
+	err := row.Scan(&sv.ID, &sv.Name, &address, &sv.AgentTokenHash, &sv.AgentVersion, &lastSeen, &sv.Status, &isLocal, &xrayRunning,
+		&sv.AgentPlatform, &sv.UpgradeStatus, &sv.UpgradeTargetVersion, &sv.UpgradeError, &sv.CreatedAt, &sv.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -473,12 +475,12 @@ func scanServer(row *sql.Row) (*core.Server, error) {
 
 func (s *SQLiteStore) GetServerByID(ctx context.Context, id int64) (*core.Server, error) {
 	return scanServer(s.db.QueryRowContext(ctx,
-		`SELECT id,name,address,agent_token_hash,agent_version,last_seen_at,status,is_local,xray_running,created_at,updated_at FROM servers WHERE id=?`, id))
+		`SELECT id,name,address,agent_token_hash,agent_version,last_seen_at,status,is_local,xray_running,agent_platform,upgrade_status,upgrade_target_version,upgrade_error,created_at,updated_at FROM servers WHERE id=?`, id))
 }
 
 func (s *SQLiteStore) ListServers(ctx context.Context) ([]core.Server, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,name,address,agent_token_hash,agent_version,last_seen_at,status,is_local,xray_running,created_at,updated_at FROM servers ORDER BY id`)
+		`SELECT id,name,address,agent_token_hash,agent_version,last_seen_at,status,is_local,xray_running,agent_platform,upgrade_status,upgrade_target_version,upgrade_error,created_at,updated_at FROM servers ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -489,7 +491,8 @@ func (s *SQLiteStore) ListServers(ctx context.Context) ([]core.Server, error) {
 		var lastSeen sql.NullTime
 		var address sql.NullString
 		var isLocal, xrayRunning int
-		if err := rows.Scan(&sv.ID, &sv.Name, &address, &sv.AgentTokenHash, &sv.AgentVersion, &lastSeen, &sv.Status, &isLocal, &xrayRunning, &sv.CreatedAt, &sv.UpdatedAt); err != nil {
+		if err := rows.Scan(&sv.ID, &sv.Name, &address, &sv.AgentTokenHash, &sv.AgentVersion, &lastSeen, &sv.Status, &isLocal, &xrayRunning,
+			&sv.AgentPlatform, &sv.UpgradeStatus, &sv.UpgradeTargetVersion, &sv.UpgradeError, &sv.CreatedAt, &sv.UpdatedAt); err != nil {
 			return nil, err
 		}
 		if address.Valid {
@@ -505,8 +508,9 @@ func (s *SQLiteStore) ListServers(ctx context.Context) ([]core.Server, error) {
 
 func (s *SQLiteStore) UpdateServer(ctx context.Context, sv *core.Server) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE servers SET name=?,address=?,agent_token_hash=?,agent_version=?,last_seen_at=?,status=?,is_local=?,xray_running=?,updated_at=datetime('now') WHERE id=?`,
-		sv.Name, sv.Address, sv.AgentTokenHash, sv.AgentVersion, nullTime(sv.LastSeenAt), sv.Status, boolToInt(sv.IsLocal), boolToInt(sv.XrayRunning), sv.ID)
+		`UPDATE servers SET name=?,address=?,agent_token_hash=?,agent_version=?,last_seen_at=?,status=?,is_local=?,xray_running=?,agent_platform=?,upgrade_status=?,upgrade_target_version=?,upgrade_error=?,updated_at=datetime('now') WHERE id=?`,
+		sv.Name, sv.Address, sv.AgentTokenHash, sv.AgentVersion, nullTime(sv.LastSeenAt), sv.Status, boolToInt(sv.IsLocal), boolToInt(sv.XrayRunning),
+		sv.AgentPlatform, sv.UpgradeStatus, sv.UpgradeTargetVersion, sv.UpgradeError, sv.ID)
 	return err
 }
 
@@ -850,6 +854,21 @@ func (s *SQLiteStore) EnableClientsByUser(ctx context.Context, userID int64) err
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE clients SET enabled=1,updated_at=datetime('now') WHERE user_id=?`, userID)
 	return err
+}
+
+// MoveClientsToInbound re-points every grant on fromInboundID to
+// toInboundID (v0.2 P2, ADR-017): the cross-server move. One UPDATE,
+// so the move is atomic at the grant level — either every grant
+// follows the inbound or none does. Credentials (UUID / password)
+// are untouched: the same user keeps the same credential bundle on
+// the new node.
+func (s *SQLiteStore) MoveClientsToInbound(ctx context.Context, fromInboundID, toInboundID int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE clients SET inbound_id=?,updated_at=datetime('now') WHERE inbound_id=?`, toInboundID, fromInboundID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // --- traffic ---

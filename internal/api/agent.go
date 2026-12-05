@@ -162,12 +162,29 @@ func (s *Server) authenticateAgent(r *http.Request) (*core.Server, bool) {
 // goes through here, so liveness does not depend on one channel.
 // xrayRunning is a pointer: nil means "this message carries no Xray
 // state" (results and pulls) and the stored value is left alone.
-func (s *Server) touchAgent(ctx context.Context, sv *core.Server, agentVersion string, xrayRunning *bool) {
+// platform is the GOOS/GOARCH the Agent reported (ADR-017); empty
+// means "this message carries no platform" and the stored value is
+// left alone. A version change is also the upgrade reconciliation
+// point: see maybeMarkUpgradeDone.
+//
+// The row is re-read before writing: the WebSocket read loop holds
+// one server struct for the whole connection, and a whole-row write
+// from that stale copy would clobber concurrent admin changes —
+// e.g. an upgrade request's pending state, set after the Agent
+// connected (ADR-017). The reload also refreshes the caller's struct,
+// so maybeMarkUpgradeDone sees the current target.
+func (s *Server) touchAgent(ctx context.Context, sv *core.Server, agentVersion string, xrayRunning *bool, platform string) {
+	if fresh, err := s.Store.GetServerByID(ctx, sv.ID); err == nil && fresh != nil {
+		*sv = *fresh
+	}
 	now := time.Now()
 	sv.LastSeenAt = &now
 	sv.Status = "online"
 	if agentVersion != "" {
 		sv.AgentVersion = agentVersion
+	}
+	if platform != "" {
+		sv.AgentPlatform = platform
 	}
 	if xrayRunning != nil {
 		sv.XrayRunning = *xrayRunning
@@ -249,8 +266,12 @@ func (s *Server) StopAgentSweeper() {
 // is behind on: one per inbound whose current config_version the
 // Agent has not applied yet (final versions only — history is never
 // replayed). applied is what the Agent reported in its hello or
-// heartbeat; an empty list means "send everything".
-func (s *Server) agentCommandsForServer(ctx context.Context, serverID int64, applied []agentproto.AppliedVersion) ([]agentproto.Command, error) {
+// heartbeat; an empty list means "send everything". A pending
+// one-click upgrade (ADR-017) is appended last — after the config
+// commands, so the Agent applies its config first and only then
+// re-execs itself; a re-exec mid-batch would drop the rest of the
+// batch (the new process re-syncs via its hello diff anyway).
+func (s *Server) agentCommandsForServer(ctx context.Context, serverID int64, applied []agentproto.AppliedVersion, platform, agentVersion string) ([]agentproto.Command, error) {
 	have := map[int64]int64{}
 	for _, a := range applied {
 		have[a.InboundID] = a.ConfigVersion
@@ -292,6 +313,15 @@ func (s *Server) agentCommandsForServer(ctx context.Context, serverID int64, app
 			continue
 		}
 		cmds = append(cmds, cmd)
+	}
+	// One-click upgrade (ADR-017): appended after the config
+	// commands, so the Agent applies its config first.
+	if sv, err := s.Store.GetServerByID(ctx, serverID); err == nil && sv != nil {
+		if up, err := s.upgradeCommandForServer(ctx, sv, platform, agentVersion); err == nil && up != nil {
+			cmds = append(cmds, *up)
+		} else if err != nil {
+			log.Printf("agent: server %d upgrade command: %v", serverID, err)
+		}
 	}
 	return cmds, nil
 }
@@ -463,8 +493,9 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 					websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "protocol version mismatch"))
 				return
 			}
-			s.touchAgent(r.Context(), sv, hello.AgentVersion, &hello.XrayRunning)
-			if err := s.agentSendMissing(r.Context(), sv.ID, hello.Applied); err != nil {
+			s.touchAgent(r.Context(), sv, hello.AgentVersion, &hello.XrayRunning, hello.Platform)
+			s.maybeMarkUpgradeDone(r.Context(), sv)
+			if err := s.agentSendMissing(r.Context(), sv.ID, hello.Applied, hello.Platform, hello.AgentVersion); err != nil {
 				log.Printf("agent: server %d hello diff: %v", sv.ID, err)
 			}
 		case "result":
@@ -473,9 +504,27 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 				log.Printf("agent: server %d sent a bad result: %v", sv.ID, err)
 				continue
 			}
-			s.touchAgent(r.Context(), sv, res.AgentVersion, nil)
+			s.touchAgent(r.Context(), sv, res.AgentVersion, nil, res.Platform)
+			s.maybeMarkUpgradeDone(r.Context(), sv)
 			if err := s.applyAgentResult(r.Context(), sv.ID, res); err != nil {
 				log.Printf("agent: server %d result: %v", sv.ID, err)
+			}
+		case "upgrade_result":
+			// One-click upgrade outcome (ADR-017): started /
+			// succeeded / failed. A successful binary swap never
+			// arrives here — the new process's hello carries the
+			// new version instead (maybeMarkUpgradeDone above).
+			var ures agentproto.UpgradeResult
+			if err := json.Unmarshal(payload, &ures); err != nil {
+				log.Printf("agent: server %d sent a bad upgrade_result: %v", sv.ID, err)
+				continue
+			}
+			if ures.AgentVersion != "" {
+				s.touchAgent(r.Context(), sv, ures.AgentVersion, nil, "")
+				s.maybeMarkUpgradeDone(r.Context(), sv)
+			}
+			if err := s.applyUpgradeResult(r.Context(), sv.ID, ures); err != nil {
+				log.Printf("agent: server %d upgrade result: %v", sv.ID, err)
 			}
 		case "heartbeat":
 			var hb agentproto.Heartbeat
@@ -483,14 +532,15 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 				log.Printf("agent: server %d sent a bad heartbeat: %v", sv.ID, err)
 				continue
 			}
-			s.touchAgent(r.Context(), sv, hb.AgentVersion, &hb.XrayRunning)
+			s.touchAgent(r.Context(), sv, hb.AgentVersion, &hb.XrayRunning, hb.Platform)
+			s.maybeMarkUpgradeDone(r.Context(), sv)
 			// Traffic rides on the heartbeat (ADR-012): the Agent
 			// collected its local Xray's deltas just before
 			// sending. Recording never fails the heartbeat — the
 			// recorder logs and moves on.
 			s.recordTrafficSamples(r.Context(), sv.ID, hb.Traffic)
 			s.recordInboundSamples(r.Context(), sv.ID, hb.InboundTraffic)
-			if err := s.agentSendMissing(r.Context(), sv.ID, hb.Applied); err != nil {
+			if err := s.agentSendMissing(r.Context(), sv.ID, hb.Applied, hb.Platform, hb.AgentVersion); err != nil {
 				log.Printf("agent: server %d heartbeat diff: %v", sv.ID, err)
 			}
 		default:
@@ -502,8 +552,10 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 // agentSendMissing diffs the Agent's applied versions against the
 // Master's desired state and sends the missing Commands (if any) as
 // one "commands" envelope. Shared by the hello and heartbeat paths.
-func (s *Server) agentSendMissing(ctx context.Context, serverID int64, applied []agentproto.AppliedVersion) error {
-	cmds, err := s.agentCommandsForServer(ctx, serverID, applied)
+// platform / agentVersion are the Agent's reported platform and
+// version: they decide whether a pending upgrade command is due.
+func (s *Server) agentSendMissing(ctx context.Context, serverID int64, applied []agentproto.AppliedVersion, platform, agentVersion string) error {
+	cmds, err := s.agentCommandsForServer(ctx, serverID, applied, platform, agentVersion)
 	if err != nil {
 		return err
 	}
@@ -545,14 +597,17 @@ func (s *Server) agentWriteLoop(ac *agentConn) {
 
 // GET /api/v1/agent/pull — the fallback channel. Returns the full
 // final desired state of every inbound on the Agent's server; the
-// Agent applies any entry newer than what it has applied.
+// Agent applies any entry newer than what it has applied. The Agent
+// reports its platform as ?platform=GOOS/GOARCH (ADR-017) so a
+// pending upgrade can ride the pull response too.
 func (s *Server) handleAgentPull(w http.ResponseWriter, r *http.Request) {
 	sv, ok := s.authenticateAgent(r)
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	s.touchAgent(r.Context(), sv, "", nil)
+	platform := strings.TrimSpace(r.URL.Query().Get("platform"))
+	s.touchAgent(r.Context(), sv, "", nil, platform)
 	inbounds, err := s.Store.ListInboundsByServer(r.Context(), sv.ID)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -583,6 +638,11 @@ func (s *Server) handleAgentPull(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// One-click upgrade (ADR-017): a pending upgrade rides the
+	// pull response, so a WS-down Agent still upgrades.
+	if up, err := s.upgradeCommandForServer(r.Context(), sv, platform, sv.AgentVersion); err == nil && up != nil {
+		state.Upgrade = up.Upgrade
+	}
 	writeJSON(w, http.StatusOK, state)
 }
 
@@ -599,10 +659,11 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &hb) {
 		return
 	}
-	s.touchAgent(r.Context(), sv, hb.AgentVersion, &hb.XrayRunning)
+	s.touchAgent(r.Context(), sv, hb.AgentVersion, &hb.XrayRunning, hb.Platform)
+	s.maybeMarkUpgradeDone(r.Context(), sv)
 	s.recordTrafficSamples(r.Context(), sv.ID, hb.Traffic)
 	s.recordInboundSamples(r.Context(), sv.ID, hb.InboundTraffic)
-	cmds, err := s.agentCommandsForServer(r.Context(), sv.ID, hb.Applied)
+	cmds, err := s.agentCommandsForServer(r.Context(), sv.ID, hb.Applied, hb.Platform, hb.AgentVersion)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
@@ -626,7 +687,8 @@ func (s *Server) handleAgentResult(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &res) {
 		return
 	}
-	s.touchAgent(r.Context(), sv, res.AgentVersion, nil)
+	s.touchAgent(r.Context(), sv, res.AgentVersion, nil, res.Platform)
+	s.maybeMarkUpgradeDone(r.Context(), sv)
 	if err := s.applyAgentResult(r.Context(), sv.ID, res); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return

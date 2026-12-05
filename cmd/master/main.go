@@ -35,6 +35,7 @@ func main() {
 	dbDSN := flag.String("db", "", "SQLite DSN (default: <data-dir>/qiming.db)")
 	xrayBin := flag.String("xray-bin", "xray", "path to the xray-core binary")
 	xrayConfigDir := flag.String("xray-config-dir", "", "directory holding the live xray config.json (default: <data-dir>/xray)")
+	agentReleasesDir := flag.String("agent-releases-dir", "", "directory holding uploaded Agent release binaries (default: <data-dir>/agent-releases)")
 	flag.Parse()
 
 	if v := os.Getenv("QIMING_ADDR"); v != "" && *addr == ":12889" {
@@ -45,6 +46,16 @@ func main() {
 	}
 	if v := os.Getenv("QIMING_XRAY_BIN"); v != "" && *xrayBin == "xray" {
 		*xrayBin = v
+	}
+	// Agent releases (v0.2 P2, ADR-017): QIMING_AGENT_RELEASES_DIR
+	// overrides the flag; the default is <data-dir>/agent-releases.
+	releasesDir := *agentReleasesDir
+	if releasesDir == "" {
+		if v := os.Getenv("QIMING_AGENT_RELEASES_DIR"); v != "" {
+			releasesDir = v
+		} else {
+			releasesDir = filepath.Join(*dataDir, "agent-releases")
+		}
 	}
 	configDir := *xrayConfigDir
 	if configDir == "" {
@@ -101,6 +112,7 @@ func main() {
 
 	apiSrv := api.NewServer(st, version)
 	apiSrv.SetXrayBin(*xrayBin)
+	apiSrv.SetAgentReleasesDir(releasesDir)
 	// The directory Xray's live config lives in — the api server
 	// needs it to write the exported panel-domain certificate files
 	// (certs/<domain>.crt/.key, ADR-014 §4) that local TLS inbounds

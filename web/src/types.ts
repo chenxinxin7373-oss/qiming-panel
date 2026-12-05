@@ -109,10 +109,23 @@ export interface Server {
   status: 'online' | 'offline'
   is_local: boolean
   xray_running: boolean
+  // Agent platform (GOOS/GOARCH, ADR-017) and the one-click upgrade
+  // state machine (idle | pending | upgrading | failed | done).
+  agent_platform?: string
+  upgrade_status?: string
+  upgrade_target_version?: string
+  upgrade_error?: string
   inbound_count: number
   pending_count: number
   created_at: string
   updated_at: string
+}
+
+// AgentRelease mirrors internal/api.AgentRelease: one uploaded Agent
+// version and its per-platform binaries (with SHA-256).
+export interface AgentRelease {
+  version: string
+  binaries: { platform: string; size_bytes: number; sha256: string }[]
 }
 
 export interface RegisteredServer {

@@ -162,7 +162,50 @@ Agent 启动后立即连 Master：hello 上报已应用版本 → Master 下发�
 之后开通 client、签发订阅、改入站、停用用户都由 Agent 下发；本机自动
 下发器永远不会碰远端入站。订阅里的节点地址取该服务器的 `address` 字段。
 
-### 4. 看状态与排障
+### 5. 跨节点克隆 / 移动入站（ADR-017）
+
+面板入站列表每行有「跨节点克隆」「移动」按钮（有其他服务器时才显示），
+或调 API：
+
+```bash
+# 克隆入站 1 到服务器 3（端口不指定时取目标服务器的空闲建议端口）
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/inbounds/1/clone \
+  -H 'Content-Type: application/json' \
+  -d '{"target_server_id":3}'
+# 移动入站 1 到服务器 3（客户端跟随，源入站停用）
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/inbounds/1/move \
+  -H 'Content-Type: application/json' \
+  -d '{"target_server_id":3,"port":24454}'
+```
+
+跨节点时 REALITY 密钥对与 SS2022 服务端密钥在目标服务器重新生成，
+私钥不跨服务器传输；其余字段（dest、指纹、加密方法）保留。克隆不复制
+客户端，节点名 + `-副本`；移动时客户端跟随新入站（UUID/密码不变，
+订阅自动指向新节点），源入站停用（软删除，流量历史保留）。入站中转链
+与路由规则不随移动走。目标服务器必填且 ≠ 源服务器，源入站必须已启用。
+
+### 6. Agent 一键升级（ADR-017）
+
+```bash
+# 1. 上传发布（版本 + 平台 + 二进制；单个文件上限 100MB）
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/agent/releases \
+  -F version=v0.2.1 -F platform=linux/amd64 \
+  -F binary=@./bin/qiming-agent
+# 2. 触发某台服务器升级
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/servers/3/upgrade \
+  -H 'Content-Type: application/json' -d '{"version":"v0.2.1"}'
+# 3. 看状态：upgrade_status idle/pending/upgrading/failed/done
+curl -s -b cookies.txt $BASE/api/v1/admin/servers | python3 -m json.tool
+```
+
+发布文件存在 `<data-dir>/agent-releases/<版本>/qiming-agent-<os>-<arch>`
+（`-agent-releases-dir` / `QIMING_AGENT_RELEASES_DIR` 可改）。Agent 下载后
+校验 SHA-256、预检新二进制（`<新二进制> -version` 必须退出 0 且打印目标
+版本），再替换二进制并 `exec` 重启；失败则旧版本继续运行、配置不动，
+状态记 `failed`（看 `upgrade_error`）。发布必须由管理员显式上传——
+Master 不从任何远端仓库自动拉取二进制。本地服务器没有 Agent，升级拒绝。
+
+### 7. 看状态与排障
 
 ```bash
 # 服务器列表：在线/离线、Agent 版本、Xray 运行状态、最后心跳、入站数/待同步数
@@ -537,7 +580,8 @@ cd .. && make build-go                    # Go embed 嵌进新产物
 | 页面 | 主要接口 |
 |---|---|
 | 登录 | `POST /api/v1/login`（401 显示用户名或密码错误，429 提示限流）；`POST /api/v1/logout`（服务端删会话） |
-| 入站管理 | `GET /api/v1/admin/inbounds`、`GET /api/v1/admin/inbounds/{id}/nodes`、`POST /api/v1/admin/inbounds`、`PATCH /api/v1/admin/inbounds/{id}`、`DELETE /api/v1/admin/inbounds/{id}`、`POST /api/v1/admin/inbounds/{id}/apply`（立即下发 / 重试）、`POST /api/v1/admin/inbounds/{id}/clone`（克隆，客户端不复制）、`POST /api/v1/admin/nodes/{id}/toggle` |
+| 入站管理 | `GET /api/v1/admin/inbounds`、`GET /api/v1/admin/inbounds/{id}/nodes`、`POST /api/v1/admin/inbounds`、`PATCH /api/v1/admin/inbounds/{id}`、`DELETE /api/v1/admin/inbounds/{id}`、`POST /api/v1/admin/inbounds/{id}/apply`（立即下发 / 重试）、`POST /api/v1/admin/inbounds/{id}/clone`（克隆，客户端不复制；带 `target_server_id` 为跨节点克隆）、`POST /api/v1/admin/inbounds/{id}/move`（跨节点移动，客户端跟随）、`POST /api/v1/admin/nodes/{id}/toggle` |
+| 服务器与 Agent 升级 | `GET /api/v1/admin/servers`、`POST /api/v1/admin/servers`、`POST /api/v1/admin/servers/{id}/revoke`、`DELETE /api/v1/admin/servers/{id}`、`GET/POST /api/v1/admin/agent/releases`（上传/列出 Agent 发布）、`POST /api/v1/admin/servers/{id}/upgrade`（一键升级 Agent） |
 | 用户与套餐 | `GET/POST /api/v1/admin/users`、`GET/POST /api/v1/admin/plans`、`GET/PATCH/DELETE /api/v1/admin/plans/{id}`、`PATCH /api/v1/admin/users/{id}`、`POST /api/v1/admin/users/{id}/password`、`DELETE /api/v1/admin/users/{id}` |
 | 用户详情 / 订阅 | `GET /api/v1/users/{id}`、`GET /api/v1/admin/users/{id}/clients`、`GET /api/v1/admin/users/{id}/subscriptions`、`POST /api/v1/admin/users/{id}/clients`、`POST /api/v1/admin/users/{id}/subscriptions`、`POST /api/v1/admin/subscriptions/{id}/revoke` |
 | 审计日志 | `GET /api/v1/admin/audit-logs`（`limit` / `offset` / `actor` / `action` / `resource_type` 筛选） |

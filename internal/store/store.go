@@ -126,6 +126,12 @@ type ClientStore interface {
 	// disabled and handleCreateClient 409s on the existing grant
 	// (ADR-003). Re-enabling a user therefore re-enables its grants.
 	EnableClientsByUser(ctx context.Context, userID int64) error
+	// MoveClientsToInbound re-points every grant on one inbound to
+	// another (v0.2 P2, ADR-017): a cross-server move. The grants
+	// keep their user, UUID and password — only the inbound changes,
+	// so the users' subscriptions pick the new node up automatically.
+	// Returns the number of grants moved.
+	MoveClientsToInbound(ctx context.Context, fromInboundID, toInboundID int64) (int64, error)
 }
 
 type TrafficStore interface {

@@ -16,6 +16,8 @@
 
 v0.2 已交付：多服务器 Agent 传输（WebSocket 主通道 + HTTP 拉取兜底、Agent token 鉴权、心跳与离线判定，见 `docs/adr/ADR-005.md`）；ACME 证书管理（见 `docs/adr/ADR-006.md`）；简易模式（见 `docs/adr/ADR-007.md`）；本地多入站合并下发（见 `docs/adr/ADR-008.md`）；**协议扩展 Trojan + Shadowsocks（见 `docs/adr/ADR-009.md`）**：入站协议新增 trojan（仅 + REALITY，不做 + TLS）与 shadowsocks（SS2022 默认 2022-blake3-aes-256-gcm，另支持 2022-blake3-aes-128-gcm 与 aes-128/256-gcm、chacha20-poly1305、xchacha20-poly1305）；简易模式可先选协议再建入站；订阅三种格式都出 trojan / ss 节点（SS2022 订阅密码是 `服务端密钥:用户密钥`，见 ADR-009 §3）。**订阅格式扩展 Surge / Loon 与临时订阅（见 `docs/adr/ADR-013.md`）**：订阅新增 `?client=surge|loon`（Surge 出 VLESS+REALITY 与 SS，Trojan+REALITY 因 Surge 不支持而省略并注释；Loon 三种协议都出），不带 `client` 参数时按 User-Agent 自动识别（认不出返回通用链接）；临时订阅支持 `max_uses` / `expires_at`，用完或过期返回 410，计数原子防超用。**协议扩展 VMess / Hysteria2 / Trojan+TLS（见 `docs/adr/ADR-014.md`）**：入站协议新增 vmess（TCP / WS，alterId 0，默认 aes-128-gcm）与 hysteria2（UDP + TLS，密码凭据），Trojan 新增 + TLS（面板域名 ACME 证书，证书分发见 ADR-014 §4：本地落盘 `<config-dir>/certs/<域名>.crt/.key`，远程随 Agent 命令下发，续期自动重下发）；TUIC 服务端被 Xray-core 阻塞（无 TUIC 入站），订阅渲染已就绪、待 sidecar。
 **探针页与节点分组（见 `docs/adr/ADR-015.md`）**：前端「探针监控」页展示每台服务器的在线状态（Agent 心跳）与每个入站的最近延迟（Master 拨测端口；Hysteria2 本机看 UDP 绑定表，远端暂不支持探测）；后台探测器默认每 5 分钟跑一轮（`QIMING_PROBE_INTERVAL` 可配），结果写进 `probe_history`（保留最近 24 小时、每目标最多 100 条），探测只观测、永不触发下发；入站加自由文本分组（`group`），列表可按分组筛选，改分组不 bump 版本。
+**路由/出站可视化与中转组（见 `docs/adr/ADR-016.md`）**：路由规则、出站、DNS、嗅探的可视化编辑与转发链编排。
+**跨节点克隆/移动与 Agent 一键升级（见 `docs/adr/ADR-017.md`）**：入站可克隆/移动到另一台服务器（REALITY 密钥对与 SS2022 服务端密钥在目标服务器重新生成、私钥不跨服务器传输；移动时客户端跟随、订阅自动指向新节点，源入站停用）；Master 托管 Agent 发布二进制（管理员上传），一键触发 Agent 升级（SHA-256 校验 + 预检，失败旧版本继续运行、配置不动）。
 v0.2 待做：见 `docs/comparison-3x-ui-mmw.md`（P1 剩余：TUIC 服务端被 Xray-core 阻塞、主机指标未做）。见 `docs/adr/ADR-001.md` 与架构文档。
 
 ## 快速开始
@@ -305,6 +307,14 @@ Agent 收到的每条命令自带当前 spec，旧条目会被重写（restamp�
   stream_settings，节点名 + `-副本`，端口取端口预检的空闲建议端口；客户端
   不复制，新入站 `config_version=1`、`sync_status=pending`，走正常下发流程，
   审计为 `inbound.clone`。入站列表每行有「克隆」按钮。
+  **跨节点克隆/移动（见 `docs/adr/ADR-017.md`）**：`POST /api/v1/admin/inbounds/{id}/clone`
+  带 `{"target_server_id": N}` 时把入站克隆到另一台服务器；`POST /api/v1/admin/inbounds/{id}/move`
+  带 `{"target_server_id": N}` 时把入站移到另一台服务器（等价于克隆 + 停用源入站，
+  客户端跟随新入站、订阅自动指向新节点）。跨节点时 REALITY 密钥对与 SS2022
+  服务端密钥在目标服务器重新生成，私钥不跨服务器传输；其余字段（dest、
+  指纹、加密方法）保留。目标端口可显式指定（被占返回 409），不指定取目标
+  服务器的空闲建议端口。入站列表每行有「跨节点克隆」「移动」按钮（有其他
+  服务器时才显示）。
 - 套餐补齐 CRUD：`GET /api/v1/admin/plans/{id}`、`PATCH /api/v1/admin/plans/{id}`
   （改名额 / 流量 / 时长 / 节点组 / 备注）、`DELETE /api/v1/admin/plans/{id}`
   （仍有用户引用时 409）。改套餐不影响已绑定的用户（配额与到期时间建用户
@@ -365,6 +375,28 @@ hello 差集对齐最终状态，不重放历史。下发是版本守卫的幂�
 `DELETE /api/v1/admin/servers/{id}`（仅当该服务器上没有任何入站时可删；
 要切断一台 Agent，吊销 token 即可）。本地服务器（`is_local`）不参与
 Agent 流程，拒绝 Agent 连接与吊销/删除；单机模式行为不变。
+
+### Agent 一键升级（ADR-017）
+
+Master 托管 Agent 发布二进制，目录 `<data-dir>/agent-releases/<版本>/qiming-agent-<os>-<arch>`
+（`-agent-releases-dir` / `QIMING_AGENT_RELEASES_DIR` 可改，默认
+`<data-dir>/agent-releases`）。服务器页有「发布」卡片：上传新版本
+（multipart，字段 `version`、`platform`、`binary`，单个文件上限 100MB；
+版本名白名单，禁止路径穿越），再点某台服务器的「升级」选版本触发。
+升级是 Master–Agent 协议里的 `upgrade` 命令（WS 推送 / 心跳应答 /
+HTTP 拉取下发，与 apply-config 同通道）；Agent 下载后校验 SHA-256、
+预检新二进制（`<新二进制> -version` 必须退出 0 且打印目标版本），
+再把运行中的二进制换成 `.bak`、新二进制就位、`exec` 同参数重启；
+新进程的 hello 带新版本，Master 把升级状态记为 `done`。预检前的任何
+失败都不碰运行中的二进制并上报 `failed`，旧版本继续运行、配置不动。
+服务器列表显示每台 Agent 的平台（`linux/amd64`）与升级状态
+（`idle/pending/upgrading/failed/done`）。本地服务器没有 Agent，升级拒绝。
+发布必须由管理员显式上传——Master 不从任何远端仓库自动拉取二进制
+（供应链安全，见 ADR-017「不做」）。
+
+验证：`scripts/e2e-crossnode.sh`（双 Agent 拓扑）：跨节点克隆 →
+目标 live 配置含克隆入站 → 跨节点移动 → 真实握手 → 升级到新版本
+（重连、新版本上报、仍在服务）→ 损坏发布升级失败（旧版继续运行）。
 
 > **安全提醒**：ACME 未开启时 Master 是明文 HTTP，Agent token 以
 > Bearer 头明文传输——只应在可信网络（内网/VPC）内使用，或放在反向

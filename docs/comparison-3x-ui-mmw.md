@@ -25,7 +25,7 @@
 | 订阅格式 | 原始 URI、JSON、Clash、Mihomo、Clash-Legacy、Loon、Shadowrocket、Happ、Incy、WireGuard 设备配置；按 User-Agent 自动识别；可配备注模板/规则/远程 DNS；自定义模板；订阅负载均衡 | 10–12+ 种：Clash/ClashMeta、Surge、Loon、QX、Shadowrocket、SingBox、Stash、Surfboard、V2Ray、Egern；订阅生成页（选节点→规则模板→预览→保存）；临时订阅（限次限时）；导入外部节点/订阅（定时同步）、聚合订阅 | 5 种：Clash / SingBox / 通用链接 / Surge / Loon（含 VMess、Hysteria2、TUIC、Trojan+TLS；Surge 省 Trojan+REALITY，Loon 省 TUIC）；临时订阅已做 |
 | 节点监控与测速 | 服务器状态（CPU/内存/Swap/磁盘/IO/Xray 版本）、Xray 日志查看、节点心跳/流量同步、入站实时速率、出站探测、Balancer Observatory、隧道健康监控、REALITY 专项监控 | 节点行 TCPing、测速工作台（PRO，mihomo 实测下行+延迟，可回看历史）、家用测速端（反向 WSS）、外部节点每 5 分钟真连探测、流量信息页 KPI | 健康检查 + 入站 ping + dest 探测；探针页未做（probe.go 仅接口）；无延迟采集、无测速页 |
 | 安全 | 会话+CSRF、登录限流、TOTP 2FA、API Token（SHA-256 存储、scope 分级）、节点 mTLS、Fail2ban、请求体上限、安全响应头 | 账号密码 + 2FA（TOTP）+ Cloudflare Turnstile、登录限流（60 分钟 5 次锁 60 分钟）、加密客户端通道（/api/secure/*）、三种令牌（会话/API/订阅）、安全日志 | bcrypt + 会话 cookie、登录限流、订阅/Agent token 哈希存储、审计日志**只写不查**（无查看接口与页面）；无 2FA、无 IP 白名单 |
-| 多服务器 | 多节点：克隆/移动入站到其他节点、节点心跳/流量同步、节点间 mTLS、SQLite 或 PostgreSQL | Master-Agent：WS（推荐）/HTTP/Pull/Auto 四种连接模式；一键安装脚本、Agent 一键升级、内联/外置 Xray 两种模式、分享服务器 | Master-Agent：WS 主 + HTTP 拉取兜底；服务器注册/吊销/删除、在线/离线 90s 判定；无克隆/移动入站到其他节点、无 Agent 一键升级 |
+| 多服务器 | 多节点：克隆/移动入站到其他节点、节点心跳/流量同步、节点间 mTLS、SQLite 或 PostgreSQL | Master-Agent：WS（推荐）/HTTP/Pull/Auto 四种连接模式；一键安装脚本、Agent 一键升级、内联/外置 Xray 两种模式、分享服务器 | Master-Agent：WS 主 + HTTP 拉取兜底；服务器注册/吊销/删除、在线/离线 90s 判定；跨节点克隆/移动入站与 Agent 一键升级已交付（ADR-017）；PostgreSQL 未做 |
 | 部署 | 安装脚本 / Docker（面板端口 2053）、systemd、PostgreSQL 可选、多平台多架构 | Docker（host 网络，面板 12889）或二进制；SQLite 或 PostgreSQL 18；ACME 支持 4 家 DNS-01 提供商 + 通配符 | Docker / systemd / 直接运行；面板 12889 或 HTTPS :8443；ACME 仅 HTTP-01/TLS-ALPN-01；SQLite 单文件 |
 | 备份恢复 | 备份 SQLite（文件名含主机名与时间戳）、导入恢复、Telegram 发送备份 | 备份 ZIP 下载/上传恢复、定时同步备份到 WebDAV/S3/Google Drive | 仅 Xray live 配置备份/回滚；**无数据库备份/恢复接口** |
 | 其他亮点 | Telegram/Discord 机器人、微信通知、定时任务 40+、PWA、多语言 14 种、OpenAPI 文档、Hosts 页、外部订阅导入 | 拼车市场、兑换码、Telegram Bot 与 Mini App、内置 MCP 服务、探针页可伪装公开监控页、新手教程 12 步 | 6 个前端页面；无机器人、无 PWA、无 OpenAPI 文档 |
@@ -54,7 +54,7 @@
 12. **路由/出站可视化管理**：路由规则、出站、DNS、负载均衡、嗅探的可视化编辑。约 1–2 周。
 13. **转发链/中转组**：入口→中转→出口编排、按用户路由出站。约 1–2 周。
 14. **WARP / 出站代理链**。约 1 周。
-15. **多服务器高级能力**：克隆/移动入站到其他节点、Agent 一键升级、PostgreSQL。约 1–2 周。
+15. **多服务器高级能力**：克隆/移动入站到其他节点、Agent 一键升级——已交付（见 ADR-017）：跨节点克隆（REALITY 密钥对与 SS2022 服务端密钥在目标服务器重新生成，客户端不复制）、跨节点移动（客户端跟随、源入站停用）、Agent 一键升级（Master 托管发布、SHA-256 + 预检、失败旧版继续运行）；PostgreSQL 未做。
 16. **Telegram 机器人 / 通知**。约 1 周。
 
 ### 明确不做

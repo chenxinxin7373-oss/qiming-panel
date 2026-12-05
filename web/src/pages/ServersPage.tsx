@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, AuthError } from '../api'
-import type { RegisteredServer, Server } from '../types'
+import type { AgentRelease, RegisteredServer, Server } from '../types'
 import { ErrorBox, Loading, errText } from '../ui'
 import { copyText, fmtDate } from '../lib'
 
@@ -8,6 +8,29 @@ function statusBadge(sv: Server) {
   if (sv.is_local) return <span className="badge badge-ok">本机</span>
   if (sv.status === 'online') return <span className="badge badge-ok">在线</span>
   return <span className="badge badge-bad">离线</span>
+}
+
+// One-click upgrade status (ADR-017): idle means "never upgraded /
+// no upgrade in flight". The target version is shown while the
+// upgrade is in flight or failed, so the admin sees what was asked
+// for even before the Agent reports the new version.
+function upgradeBadge(sv: Server) {
+  const st = sv.upgrade_status ?? 'idle'
+  if (st === 'idle' || st === '') return <span className="muted">—</span>
+  if (st === 'done')
+    return (
+      <span className="badge badge-ok" title={`已升级到 ${sv.upgrade_target_version ?? ''}`}>
+        已升级到 {sv.upgrade_target_version ?? ''}
+      </span>
+    )
+  if (st === 'failed')
+    return (
+      <span className="badge badge-bad" title={sv.upgrade_error ?? '升级失败'}>
+        升级失败：{sv.upgrade_error ?? '原因未知'}
+      </span>
+    )
+  if (st === 'upgrading') return <span className="badge">升级中…（{sv.upgrade_target_version ?? ''}）</span>
+  return <span className="badge">待下发（{sv.upgrade_target_version ?? ''}）</span>
 }
 
 export default function ServersPage({ onAuthError }: { onAuthError: () => void }) {
@@ -27,6 +50,25 @@ export default function ServersPage({ onAuthError }: { onAuthError: () => void }
   const [onceToken, setOnceToken] = useState<{ serverName: string; token: string } | null>(null)
   const [copied, setCopied] = useState('')
   const [busyId, setBusyId] = useState<number | null>(null)
+  // Agent releases (ADR-017): uploaded versions + the upload form.
+  const [releases, setReleases] = useState<AgentRelease[]>([])
+  const [showUpload, setShowUpload] = useState(false)
+  const [relVersion, setRelVersion] = useState('')
+  const [relPlatform, setRelPlatform] = useState('linux/amd64')
+  const [relFile, setRelFile] = useState<File | null>(null)
+  const [uploadErr, setUploadErr] = useState('')
+  const [uploading, setUploading] = useState(false)
+  // Per-server upgrade form: which server + which release version.
+  const [upgradeServerId, setUpgradeServerId] = useState<number | null>(null)
+  const [upgradeVersion, setUpgradeVersion] = useState('')
+
+  const loadReleases = useCallback(async () => {
+    try {
+      setReleases(await api.get<AgentRelease[]>('/api/v1/admin/agent/releases'))
+    } catch (e) {
+      if (e instanceof AuthError) onAuthError()
+    }
+  }, [onAuthError])
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -43,17 +85,20 @@ export default function ServersPage({ onAuthError }: { onAuthError: () => void }
 
   useEffect(() => {
     void load()
-  }, [load])
+    void loadReleases()
+  }, [load, loadReleases])
 
   // Silent refresh: online/offline and pending counts change on their
   // own (heartbeats, Agent applies), so poll every 5s. No 2s poll like
   // InboundsPage — server status moves on a 30s heartbeat, not on a
-  // 1s auto-apply.
+  // 1s auto-apply. Releases are reloaded on the same tick so an
+  // upgrade status transition shows without a manual refresh.
   useEffect(() => {
     const t = setInterval(() => {
       void (async () => {
         try {
           setServers(await api.get<Server[]>('/api/v1/admin/servers'))
+          setReleases(await api.get<AgentRelease[]>('/api/v1/admin/agent/releases'))
         } catch (e) {
           if (e instanceof AuthError) onAuthError()
         }
@@ -130,6 +175,62 @@ export default function ServersPage({ onAuthError }: { onAuthError: () => void }
     }
   }
 
+  // Upload one Agent release binary (ADR-017): the version label must
+  // match the version the binary itself reports (`qiming-agent
+  // -version`) — the Agent's pre-flight check refuses a mismatch.
+  // The file is the `go build` output for the chosen platform.
+  async function submitUpload(e: React.FormEvent) {
+    e.preventDefault()
+    if (!relVersion.trim()) return setUploadErr('版本号必填，如 v0.2.1')
+    if (!relFile) return setUploadErr('请选择要上传的 qiming-agent 二进制文件')
+    setUploading(true)
+    setUploadErr('')
+    try {
+      const form = new FormData()
+      form.append('version', relVersion.trim())
+      form.append('platform', relPlatform)
+      form.append('binary', relFile)
+      const res = await api.upload<{ version: string; platform: string }>(
+        '/api/v1/admin/agent/releases',
+        form,
+      )
+      setNotice(`已上传 Agent 发布 ${res.version}（${res.platform}），现在可以在下面给服务器点「升级 Agent」。`)
+      setRelVersion('')
+      setRelFile(null)
+      setShowUpload(false)
+      await loadReleases()
+    } catch (err) {
+      if (err instanceof AuthError) return onAuthError()
+      setUploadErr(errText(err))
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  // One-click upgrade (ADR-017): the Master pushes an upgrade command
+  // over the Agent's WebSocket (or its next heartbeat / pull), the
+  // Agent downloads the release, verifies the SHA-256, pre-flights
+  // the new binary and re-execs itself. The status column updates on
+  // the 5s poll (待下发 → 升级中 → 已升级到…，失败显示原因）。
+  async function upgradeAgent(sv: Server) {
+    if (!upgradeVersion) return
+    if (!window.confirm(`把服务器「${sv.name}」的 Agent 升级到 ${upgradeVersion}？Agent 会下载新版本、校验后自行重启，配置不受影响；升级失败时旧版本继续运行。`)) return
+    setBusyId(sv.id)
+    setErr('')
+    try {
+      await api.post(`/api/v1/admin/servers/${sv.id}/upgrade`, { version: upgradeVersion })
+      setNotice(`已向服务器「${sv.name}」下发升级到 ${upgradeVersion} 的命令，状态会每 5 秒刷新。`)
+      setUpgradeServerId(null)
+      setUpgradeVersion('')
+      await load()
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    } finally {
+      setBusyId(null)
+    }
+  }
+
   if (loading) return <Loading />
 
   return (
@@ -152,6 +253,73 @@ export default function ServersPage({ onAuthError }: { onAuthError: () => void }
         Agent 超过 90 秒（3 个心跳周期）无心跳记为离线；离线期间入站只停留在 pending，
         Agent 上线后自动追上。建入站时选服务器，入站就归那台服务器管。
       </p>
+
+      <div className="card">
+        <div className="page-head">
+          <h3>Agent 发布版本（一键升级）</h3>
+          <button className="btn btn-sm" onClick={() => setShowUpload((v) => !v)}>
+            {showUpload ? '收起上传表单' : '上传新版本'}
+          </button>
+        </div>
+        <p className="muted">
+          先上传新版 qiming-agent 二进制（本机或 CI 里 `go build ./cmd/agent` 的产物），
+          再在下面给服务器点「升级 Agent」。Agent 从 Master 下载对应平台的版本、
+          校验 SHA-256、预检新二进制后自行重启；失败时旧版本继续运行、配置不受影响。
+          版本号必须与二进制自身报告的一致（`qiming-agent -version`），否则预检拒绝。
+        </p>
+        {releases.length === 0 ? (
+          <p className="muted">还没有上传任何发布版本。</p>
+        ) : (
+          <ul>
+            {releases.map((rel) => (
+              <li key={rel.version}>
+                <strong>{rel.version}</strong>
+                {rel.binaries.map((b) => (
+                  <span key={b.platform} className="muted">
+                    {' '}
+                    · {b.platform}（{(b.size_bytes / 1024 / 1024).toFixed(1)} MB，sha256 {b.sha256.slice(0, 12)}…）
+                  </span>
+                ))}
+              </li>
+            ))}
+          </ul>
+        )}
+        {showUpload && (
+          <form onSubmit={submitUpload}>
+            <label className="field">
+              <span>版本号 *</span>
+              <input
+                value={relVersion}
+                onChange={(e) => setRelVersion(e.target.value)}
+                placeholder="如 v0.2.1"
+                required
+              />
+            </label>
+            <label className="field">
+              <span>平台 *</span>
+              <select value={relPlatform} onChange={(e) => setRelPlatform(e.target.value)}>
+                <option value="linux/amd64">linux/amd64</option>
+                <option value="linux/arm64">linux/arm64</option>
+                <option value="darwin/amd64">darwin/amd64</option>
+                <option value="darwin/arm64">darwin/arm64</option>
+              </select>
+              <small>必须与二进制实际构建的平台一致；Agent 只下载自己平台的版本。</small>
+            </label>
+            <label className="field">
+              <span>二进制文件 *</span>
+              <input
+                type="file"
+                onChange={(e) => setRelFile(e.target.files?.[0] ?? null)}
+                required
+              />
+            </label>
+            <ErrorBox msg={uploadErr} />
+            <button className="btn" type="submit" disabled={uploading}>
+              {uploading ? '上传中…' : '上传发布版本'}
+            </button>
+          </form>
+        )}
+      </div>
 
       {onceToken && (
         <div className="card">
@@ -216,9 +384,11 @@ export default function ServersPage({ onAuthError }: { onAuthError: () => void }
               <th>服务器</th>
               <th>状态</th>
               <th>Agent 版本</th>
+              <th>平台</th>
               <th>Xray</th>
               <th>最后心跳</th>
               <th>入站 / 待同步</th>
+              <th>升级状态</th>
               <th>操作</th>
             </tr>
           </thead>
@@ -238,16 +408,78 @@ export default function ServersPage({ onAuthError }: { onAuthError: () => void }
                 </td>
                 <td>{statusBadge(sv)}</td>
                 <td>{sv.is_local ? '—' : sv.agent_version || '—'}</td>
+                <td>{sv.is_local ? '—' : sv.agent_platform || '—'}</td>
                 <td>{sv.xray_running ? '运行中' : '未运行'}</td>
                 <td>{sv.is_local ? '—' : sv.last_seen_at ? fmtDate(sv.last_seen_at) : '从未上报'}</td>
                 <td>
                   {sv.inbound_count} / {sv.pending_count}
                 </td>
+                <td>{sv.is_local ? <span className="muted">—</span> : upgradeBadge(sv)}</td>
                 <td className="row">
                   {sv.is_local ? (
-                    <span className="muted">本地服务器不可吊销、删除</span>
+                    <span className="muted">本地服务器不可吊销、删除、升级</span>
                   ) : (
                     <>
+                      {upgradeServerId === sv.id ? (
+                        <>
+                          <select
+                            value={upgradeVersion}
+                            onChange={(e) => setUpgradeVersion(e.target.value)}
+                          >
+                            <option value="">选版本…</option>
+                            {releases
+                              .filter((rel) =>
+                                rel.binaries.some((b) => b.platform === (sv.agent_platform || 'linux/amd64')),
+                              )
+                              .map((rel) => (
+                                <option key={rel.version} value={rel.version}>
+                                  {rel.version}
+                                </option>
+                              ))}
+                          </select>
+                          <button
+                            className="btn btn-sm"
+                            onClick={() => void upgradeAgent(sv)}
+                            disabled={!upgradeVersion || busyId === sv.id}
+                          >
+                            {busyId === sv.id ? '下发中…' : '确认升级'}
+                          </button>
+                          <button
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => {
+                              setUpgradeServerId(null)
+                              setUpgradeVersion('')
+                            }}
+                          >
+                            取消
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          className="btn btn-sm"
+                          onClick={() => {
+                            setUpgradeServerId(sv.id)
+                            setUpgradeVersion('')
+                          }}
+                          disabled={
+                            busyId === sv.id ||
+                            sv.upgrade_status === 'pending' ||
+                            sv.upgrade_status === 'upgrading' ||
+                            releases.length === 0
+                          }
+                          title={
+                            releases.length === 0
+                              ? '先在上方上传一个 Agent 发布版本'
+                              : sv.upgrade_status === 'pending' || sv.upgrade_status === 'upgrading'
+                                ? '已有升级在进行中'
+                                : !sv.agent_platform
+                                  ? 'Agent 从未连过 Master，平台未知，无法选版本'
+                                  : '一键升级 Agent'
+                          }
+                        >
+                          升级 Agent
+                        </button>
+                      )}
                       <button
                         className="btn btn-sm"
                         onClick={() => revoke(sv)}

@@ -19,15 +19,20 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -41,6 +46,20 @@ import (
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xraystats"
 )
+
+// osExecutable and execSelf are indirection points for the upgrade
+// path (ADR-017): tests stub them so an upgrade test never renames
+// or re-execs the test binary itself. Production always uses the
+// real os.Executable / syscall.Exec.
+var osExecutable = os.Executable
+var execSelf = syscall.Exec
+
+// agentPlatform is this Agent's GOOS/GOARCH, reported in every
+// hello / heartbeat so the Master knows which release binary an
+// upgrade needs (ADR-017).
+func agentPlatform() string {
+	return runtime.GOOS + "/" + runtime.GOARCH
+}
 
 // remoteConfig wires the remote Agent. MasterURL is the Master's
 // HTTP(S) base URL; the WS URL is derived from it (http->ws,
@@ -82,6 +101,14 @@ type remoteAgent struct {
 
 	mu      sync.Mutex
 	entries map[int64]stateEntry
+	// upgradeMu guards upgradeInProgress: the target version of an
+	// upgrade currently being downloaded / swapped, "" when idle.
+	// A duplicate upgrade command for the same version is ignored
+	// (the Master re-sends a pending command on every heartbeat
+	// until the Agent reports "started"); an upgrade to a different
+	// version while one is in progress is refused.
+	upgradeMu        sync.Mutex
+	upgradeInProgress string
 	// trafficPoller polls this Agent's Xray stats API (ADR-012).
 	// Nil when StatsAPIPort is 0 (no stats API, no collection).
 	// trafficMu serializes polls: the WS heartbeat ticker and the
@@ -136,7 +163,7 @@ func newTrafficPoller(cfg remoteConfig) *xraystats.Poller {
 func (a *remoteAgent) heartbeat() agentproto.Heartbeat {
 	traffic, inbound := a.collectTraffic()
 	return agentproto.Heartbeat{
-		AgentVersion: version, XrayRunning: a.pm.IsRunning(),
+		AgentVersion: version, Platform: agentPlatform(), XrayRunning: a.pm.IsRunning(),
 		Applied: a.appliedVersions(), Traffic: traffic, InboundTraffic: inbound,
 		ReportedAt: time.Now().UTC(),
 	}
@@ -309,6 +336,7 @@ func (a *remoteAgent) applyCommand(cmd agentproto.Command) agentproto.Result {
 		CommandID: cmd.ID, InboundID: cmd.InboundID,
 		ConfigVersion: cmd.ConfigVersion, Empty: cmd.Empty,
 		AppliedAt: time.Now().UTC(), AgentVersion: version,
+		Platform: agentPlatform(),
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -407,6 +435,203 @@ func (a *remoteAgent) applyMerged(merged []byte) error {
 	return nil
 }
 
+// --- one-click upgrade (v0.2 P2, ADR-017) ---
+//
+// The Master triggers an upgrade by sending a Command with Kind
+// "upgrade" (over the WebSocket, or as part of a heartbeat answer /
+// pull response). The flow, in order:
+//   1. Already on the target version -> report "succeeded", no
+//      download.
+//   2. Report "started" so the Master moves the server to upgrading.
+//   3. Download the release binary for this platform from the
+//      Master (agent-token auth), streaming a SHA-256 over the
+//      bytes; a mismatch with the command's checksum aborts before
+//      anything is written over the running binary.
+//   4. Pre-flight the downloaded file (`<new> -version`): it must
+//      exit 0 and print the target version — a corrupt binary, a
+//      wrong-architecture binary, or a binary whose embedded version
+//      differs from the release label all fail here, while the old
+//      binary still runs.
+//   5. Swap: rename the running binary aside, rename the new one
+//      into place, and re-exec it with the same argv (so flags,
+//      token and config dir survive). If the exec fails, the backup
+//      is restored and the failure is reported — the old version
+//      keeps running.
+// A successful swap is reported by the NEW process's hello (it
+// carries the new version), not by this function: the old process
+// cannot report its own replacement. The applied config is never
+// touched — agent-state.json and the live config survive the swap
+// untouched, so the new process resumes serving the same state.
+
+// handleCommand routes one incoming Command: upgrade commands go to
+// the upgrader (in a goroutine — a download must not stall the
+// WebSocket read loop or the pull loop), everything else to the
+// config applier. reportResult / reportUpgrade are the channel's
+// reply paths (WS frames or HTTP posts).
+func (a *remoteAgent) handleCommand(cmd agentproto.Command, reportResult func(agentproto.Result), reportUpgrade func(agentproto.UpgradeResult)) {
+	if cmd.Kind == "upgrade" {
+		go a.handleUpgrade(cmd, reportUpgrade)
+		return
+	}
+	reportResult(a.applyCommand(cmd))
+}
+
+// handleUpgrade runs one upgrade command (see the section doc above).
+// A duplicate command for the version already in progress is
+// ignored — the Master re-sends a pending command on every heartbeat
+// until the Agent reports "started".
+func (a *remoteAgent) handleUpgrade(cmd agentproto.Command, report func(agentproto.UpgradeResult)) {
+	target := ""
+	if cmd.Upgrade != nil {
+		target = cmd.Upgrade.Version
+	}
+	fail := func(err error) {
+		log.Printf("agent: upgrade to %s failed: %v", target, err)
+		report(agentproto.UpgradeResult{CommandID: cmd.ID, TargetVersion: target, Status: "failed", Error: err.Error(), AgentVersion: version})
+	}
+	if cmd.Upgrade == nil || target == "" {
+		fail(fmt.Errorf("upgrade command carries no target version"))
+		return
+	}
+	if target == version {
+		// Already there: nothing to download, nothing to swap.
+		report(agentproto.UpgradeResult{CommandID: cmd.ID, TargetVersion: target, Status: "succeeded", AgentVersion: version})
+		return
+	}
+	a.upgradeMu.Lock()
+	if a.upgradeInProgress == target {
+		a.upgradeMu.Unlock()
+		return
+	}
+	if a.upgradeInProgress != "" {
+		inProgress := a.upgradeInProgress
+		a.upgradeMu.Unlock()
+		fail(fmt.Errorf("upgrade to %s already in progress", inProgress))
+		return
+	}
+	a.upgradeInProgress = target
+	a.upgradeMu.Unlock()
+	defer func() {
+		a.upgradeMu.Lock()
+		a.upgradeInProgress = ""
+		a.upgradeMu.Unlock()
+	}()
+	report(agentproto.UpgradeResult{CommandID: cmd.ID, TargetVersion: target, Status: "started", AgentVersion: version})
+	if err := a.upgradeTo(cmd); err != nil {
+		fail(err)
+		return
+	}
+	// upgradeTo execs the new binary on success and never returns.
+	// Reaching here means the exec failed and the backup was restored.
+	fail(fmt.Errorf("upgrade exec failed (old version restored)"))
+}
+
+// upgradeTo downloads, verifies, pre-flights and swaps in the new
+// binary, then re-execs it. On success it never returns; on any
+// failure it returns an error with the old binary still in place
+// and the old process still running.
+func (a *remoteAgent) upgradeTo(cmd agentproto.Command) error {
+	target := cmd.Upgrade.Version
+	wantSHA := cmd.Upgrade.SHA256
+	if wantSHA == "" {
+		return fmt.Errorf("upgrade command carries no SHA-256 — refusing to run an unverified binary")
+	}
+	// Download (streamed, with a running SHA-256 over the bytes).
+	downloadPath := "/api/v1/agent/download?version=" + url.QueryEscape(target) +
+		"&os=" + url.QueryEscape(runtime.GOOS) + "&arch=" + url.QueryEscape(runtime.GOARCH)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	req, err := a.authReq(ctx, http.MethodGet, downloadPath, nil)
+	if err != nil {
+		return fmt.Errorf("upgrade download: %w", err)
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("upgrade download: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("upgrade download: master returned %s", resp.Status)
+	}
+	dir := filepath.Join(a.cfg.ConfigDir, "agent-upgrade")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("upgrade staging dir: %w", err)
+	}
+	tmpPath := filepath.Join(dir, "qiming-agent.new")
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	if err != nil {
+		return fmt.Errorf("upgrade staging file: %w", err)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(f, h), resp.Body); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("upgrade download: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("upgrade staging file: %w", err)
+	}
+	gotSHA := hex.EncodeToString(h.Sum(nil))
+	if gotSHA != wantSHA {
+		return fmt.Errorf("upgrade checksum mismatch: downloaded sha256 %s, want %s — refusing to run it", gotSHA, wantSHA)
+	}
+	// Pre-flight: the new binary must run and report the target
+	// version. A corrupt file, a wrong-architecture binary, or a
+	// binary built with a different embedded version all fail here,
+	// while the old binary still runs.
+	pctx, pcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer pcancel()
+	out, err := exec.CommandContext(pctx, tmpPath, "-version").Output()
+	if err != nil {
+		return fmt.Errorf("new binary pre-flight failed: %v", err)
+	}
+	if !strings.Contains(string(out), target) {
+		return fmt.Errorf("new binary reports %q, want version %q", strings.TrimSpace(string(out)), target)
+	}
+	// Swap: the running binary aside, the new one into place, then
+	// re-exec with the same argv. Renaming a running executable is
+	// allowed on Linux; the .bak stays behind so a failed exec can
+	// restore it (and so an operator can roll back by hand).
+	exe, err := osExecutable()
+	if err != nil {
+		return fmt.Errorf("locate running binary: %w", err)
+	}
+	backup := exe + ".bak"
+	if err := os.Rename(exe, backup); err != nil {
+		return fmt.Errorf("move running binary aside: %w", err)
+	}
+	if err := os.Rename(tmpPath, exe); err != nil {
+		_ = os.Rename(backup, exe)
+		return fmt.Errorf("install new binary: %w", err)
+	}
+	log.Printf("agent: upgrading to %s, re-executing", target)
+	if err := execSelf(exe, os.Args, os.Environ()); err != nil {
+		_ = os.Remove(exe)
+		_ = os.Rename(backup, exe)
+		return fmt.Errorf("re-exec new binary: %w", err)
+	}
+	return nil // unreachable: a successful exec never returns
+}
+
+// reportUpgradeResult posts one upgrade outcome (HTTP pull path; the
+// WS path sends upgrade results as frames instead).
+func (a *remoteAgent) reportUpgradeResult(ctx context.Context, res agentproto.UpgradeResult) {
+	body, _ := json.Marshal(res)
+	req, err := a.authReq(ctx, http.MethodPost, "/api/v1/agent/upgrade-result", body)
+	if err != nil {
+		log.Printf("agent: report upgrade result: %v", err)
+		return
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		log.Printf("agent: report upgrade result: %v", err)
+		return
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("agent: report upgrade result: master returned %s", resp.Status)
+	}
+}
+
 // --- HTTP helpers ---
 
 func (a *remoteAgent) masterURL(path string) string {
@@ -453,9 +678,10 @@ func (a *remoteAgent) reportResult(ctx context.Context, res agentproto.Result) {
 
 // pullOnce fetches the full desired state over HTTP, applies anything
 // newer, and reports each outcome. It then sends a heartbeat and
-// applies anything the heartbeat answer carries.
+// applies anything the heartbeat answer carries. A pending upgrade
+// rides the pull response (ADR-017) — a WS-down Agent still upgrades.
 func (a *remoteAgent) pullOnce(ctx context.Context) {
-	req, err := a.authReq(ctx, http.MethodGet, "/api/v1/agent/pull", nil)
+	req, err := a.authReq(ctx, http.MethodGet, "/api/v1/agent/pull?platform="+url.QueryEscape(agentPlatform()), nil)
 	if err != nil {
 		log.Printf("agent: pull: %v", err)
 		return
@@ -481,14 +707,21 @@ func (a *remoteAgent) pullOnce(ctx context.Context) {
 		log.Printf("agent: pull: %v", err)
 		return
 	}
+	reportResult := func(res agentproto.Result) { a.reportResult(ctx, res) }
+	reportUpgrade := func(res agentproto.UpgradeResult) { a.reportUpgradeResult(ctx, res) }
 	for _, in := range state.Inbounds {
-		res := a.applyCommand(agentproto.Command{
+		a.handleCommand(agentproto.Command{
 			ID: fmt.Sprintf("pull-%d-v%d", in.InboundID, in.ConfigVersion),
 			InboundID: in.InboundID, ConfigVersion: in.ConfigVersion,
 			Kind: "apply_config", DesiredConfig: in.DesiredConfig,
 			Empty: in.Empty, IssuedAt: state.IssuedAt,
-		})
-		a.reportResult(ctx, res)
+		}, reportResult, reportUpgrade)
+	}
+	if state.Upgrade != nil {
+		a.handleCommand(agentproto.Command{
+			ID: fmt.Sprintf("upgrade-pull-%s", state.Upgrade.Version),
+			Kind: "upgrade", Upgrade: state.Upgrade, IssuedAt: state.IssuedAt,
+		}, reportResult, reportUpgrade)
 	}
 	a.sendHeartbeatHTTP(ctx)
 }
@@ -518,9 +751,10 @@ func (a *remoteAgent) sendHeartbeatHTTP(ctx context.Context) {
 		log.Printf("agent: heartbeat: decode: %v", err)
 		return
 	}
+	reportResult := func(res agentproto.Result) { a.reportResult(ctx, res) }
+	reportUpgrade := func(res agentproto.UpgradeResult) { a.reportUpgradeResult(ctx, res) }
 	for _, cmd := range cmds.Commands {
-		res := a.applyCommand(cmd)
-		a.reportResult(ctx, res)
+		a.handleCommand(cmd, reportResult, reportUpgrade)
 	}
 }
 
@@ -573,6 +807,7 @@ func (a *remoteAgent) runWS(ctx context.Context) error {
 	hello := agentproto.Hello{
 		ProtocolVersion: agentproto.ProtocolVersion,
 		AgentVersion:    version, Hostname: hostname,
+		Platform: agentPlatform(),
 		XrayRunning: a.pm.IsRunning(), Applied: a.appliedVersions(),
 	}
 	if err := a.wsSend(conn, "hello", hello); err != nil {
@@ -654,8 +889,9 @@ func (a *remoteAgent) runWS(ctx context.Context) error {
 				log.Printf("agent: bad command: %v", err)
 				continue
 			}
-			res := a.applyCommand(cmd)
-			_ = wsSend("result", res)
+			a.handleCommand(cmd,
+				func(res agentproto.Result) { _ = wsSend("result", res) },
+				func(res agentproto.UpgradeResult) { _ = wsSend("upgrade_result", res) })
 		case "commands":
 			var cmds agentproto.Commands
 			if err := json.Unmarshal(payload, &cmds); err != nil {
@@ -663,8 +899,9 @@ func (a *remoteAgent) runWS(ctx context.Context) error {
 				continue
 			}
 			for _, cmd := range cmds.Commands {
-				res := a.applyCommand(cmd)
-				_ = wsSend("result", res)
+				a.handleCommand(cmd,
+					func(res agentproto.Result) { _ = wsSend("result", res) },
+					func(res agentproto.UpgradeResult) { _ = wsSend("upgrade_result", res) })
 			}
 		default:
 			log.Printf("agent: unknown message type %q", msgType)

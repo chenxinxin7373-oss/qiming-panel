@@ -691,6 +691,13 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
   const [probing, setProbing] = useState(false)
   const [pings, setPings] = useState<Record<number, InboundPing>>({})
   const [copiedId, setCopiedId] = useState<number | null>(null)
+  // Cross-server clone / move (ADR-017): the inbound + kind being
+  // moved/copied, and the target server picked in the inline panel.
+  // The panel only offers other servers — same-server clone is the
+  // existing「克隆」button.
+  const [crossOp, setCrossOp] = useState<{ ib: Inbound; kind: 'clone' | 'move' } | null>(null)
+  const [crossTarget, setCrossTarget] = useState<number | null>(null)
+  const [crossBusy, setCrossBusy] = useState(false)
 
   const loadServers = async () => {
     try {
@@ -1108,6 +1115,43 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
     }
   }
 
+  // Cross-server clone / move (ADR-017). The target port is suggested
+  // on the target server (preferring the source port); the REALITY
+  // keypair + shortId (and the SS2022 server key) are regenerated on
+  // the target — a private key is never copied to another server.
+  // Clone: clients stay behind (grant users to the new node
+  // afterwards). Move: clients follow the inbound to the target —
+  // their subscriptions render the new node automatically — and the
+  // source inbound is disabled.
+  async function submitCrossOp() {
+    if (!crossOp || crossTarget === null) return
+    const { ib, kind } = crossOp
+    if (kind === 'move' && !window.confirm(
+      `把入站 :${ib.port} 移动到另一台服务器？${ib.client_count ?? 0} 个客户端会跟随到新入站（订阅自动更新），源入站随即停用。`,
+    )) return
+    setCrossBusy(true)
+    setErr('')
+    try {
+      const res = await api.post<{ inbound: Inbound; clients_moved?: number }>(
+        `/api/v1/admin/inbounds/${ib.id}/${kind}`,
+        { target_server_id: crossTarget },
+      )
+      if (kind === 'clone') {
+        setNotice(`已跨节点克隆到 :${res.inbound.port}（REALITY 密钥对已在目标服务器重新生成，客户端未复制，需重新开通用户），正在自动下发。`)
+      } else {
+        setNotice(`已移动到 :${res.inbound.port}，${res.clients_moved ?? 0} 个客户端已跟随（订阅自动更新），源入站已停用。`)
+      }
+      setCrossOp(null)
+      setCrossTarget(null)
+      await load()
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    } finally {
+      setCrossBusy(false)
+    }
+  }
+
   const formFields = (f: InboundForm, setF: (v: InboundForm) => void) => (
     <>
       <label className="field">
@@ -1217,6 +1261,58 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         入站没有有效用户时下发空配置，状态显示「无有效用户，已停服」——这是正常停服，
         不是失败；重新开通用户后自动恢复服务。
       </p>
+
+      {crossOp && (
+        <form
+          className="card"
+          onSubmit={(e) => {
+            e.preventDefault()
+            void submitCrossOp()
+          }}
+        >
+          <h3>
+            {crossOp.kind === 'clone' ? '跨节点克隆' : '移动入站'} :{crossOp.ib.port}
+            （{crossOp.ib.protocol}）
+          </h3>
+          <label className="field">
+            <span>目标服务器 *</span>
+            <select
+              value={crossTarget ?? ''}
+              onChange={(e) => setCrossTarget(Number(e.target.value))}
+              required
+            >
+              {servers
+                .filter((s) => s.id !== crossOp.ib.server_id)
+                .map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}（{s.address}）{s.is_local ? ' · 本机' : s.status === 'online' ? ' · 在线' : ' · 离线'}
+                  </option>
+                ))}
+            </select>
+            <small>
+              端口自动取目标服务器上的空闲端口（优先用源端口）。
+              {crossOp.kind === 'clone'
+                ? 'REALITY 密钥对与 SS2022 服务端密钥在目标服务器重新生成（私钥不跨服务器复制），客户端不复制，需重新开通用户。'
+                : '客户端会跟随到新入站（凭据不变，订阅自动更新），源入站随即停用；中转链不跟随，需在目标服务器上重建。'}
+            </small>
+          </label>
+          <div className="row">
+            <button className="btn" type="submit" disabled={crossBusy || crossTarget === null}>
+              {crossBusy ? '提交中…' : crossOp.kind === 'clone' ? '确认克隆' : '确认移动'}
+            </button>
+            <button
+              className="btn btn-ghost"
+              type="button"
+              onClick={() => {
+                setCrossOp(null)
+                setCrossTarget(null)
+              }}
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      )}
 
       {showCreate && (
         <form className="card" onSubmit={mode === 'simple' ? submitSimpleCreate : submitCreate}>
@@ -1418,6 +1514,30 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
                     <button className="btn btn-ghost btn-sm" onClick={() => void cloneInbound(ib)}>
                       克隆
                     </button>
+                    {servers.filter((s) => s.id !== ib.server_id).length > 0 && (
+                      <>
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => {
+                            setCrossOp({ ib, kind: 'clone' })
+                            setCrossTarget(servers.find((s) => s.id !== ib.server_id)?.id ?? null)
+                          }}
+                        >
+                          跨节点克隆
+                        </button>
+                        {ib.enabled && (
+                          <button
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => {
+                              setCrossOp({ ib, kind: 'move' })
+                              setCrossTarget(servers.find((s) => s.id !== ib.server_id)?.id ?? null)
+                            }}
+                          >
+                            移动
+                          </button>
+                        )}
+                      </>
+                    )}
                     {ib.enabled ? (
                       <button className="btn btn-danger btn-sm" onClick={() => disableInbound(ib)}>
                         停用

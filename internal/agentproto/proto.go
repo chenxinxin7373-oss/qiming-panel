@@ -29,11 +29,15 @@ type CertBundle struct {
 // Command is one instruction from Master to Agent. It carries a unique ID
 // and the target config version so re-delivery is idempotent: receiving
 // the same version twice must report success without re-applying.
+// Kind "upgrade" (v0.2 P2, ADR-017) is the one-click Agent upgrade:
+// InboundID / ConfigVersion / DesiredConfig are meaningless for it —
+// the Upgrade field carries the target version + the SHA-256 of the
+// release binary the Agent must download and verify before swapping.
 type Command struct {
 	ID            string `json:"id"`             // unique per command
 	InboundID     int64  `json:"inbound_id"`     // the inbound this command applies to
 	ConfigVersion int64  `json:"config_version"` // target desired-state version
-	Kind          string `json:"kind"`           // "apply_config" | "reload" | "report"
+	Kind          string `json:"kind"`           // "apply_config" | "reload" | "report" | "upgrade"
 	// DesiredConfig is the full Xray config JSON for "apply_config".
 	DesiredConfig json.RawMessage `json:"desired_config,omitempty"`
 	// Empty marks the desired state as the canonical empty config
@@ -46,6 +50,34 @@ type Command struct {
 	// (ADR-014 §4): the Agent writes them to its certs dir before
 	// applying. Empty for inbounds that do not terminate TLS.
 	Certs []CertBundle `json:"certs,omitempty"`
+	// Upgrade is the upgrade spec for Kind "upgrade" (ADR-017).
+	Upgrade *UpgradeSpec `json:"upgrade,omitempty"`
+}
+
+// UpgradeSpec is the target of a one-click Agent upgrade (ADR-017):
+// the version the Agent must end up running, and the SHA-256 of the
+// release binary for the Agent's platform. The Agent downloads the
+// binary from the Master, verifies this checksum, pre-flights the
+// new binary (`-version`), and only then swaps it in — an upgrade
+// with a wrong or missing checksum never touches the running binary.
+type UpgradeSpec struct {
+	Version string `json:"version"`
+	SHA256  string `json:"sha256"`
+}
+
+// UpgradeResult is the Agent's reply to an upgrade command
+// (ADR-017). Status is "started" (download begun — the Master moves
+// the server to upgrading), "succeeded" (already running the target
+// version — no download needed), or "failed" (with Error). A
+// successful swap is NOT reported this way: the old process execs
+// the new binary, and the new process's hello — carrying the new
+// AgentVersion — is what marks the upgrade done on the Master.
+type UpgradeResult struct {
+	CommandID     string `json:"command_id"`
+	TargetVersion string `json:"target_version"`
+	Status        string `json:"status"` // started | succeeded | failed
+	Error         string `json:"error,omitempty"`
+	AgentVersion  string `json:"agent_version"`
 }
 
 // Result is the Agent's reply to a Command.
@@ -60,6 +92,10 @@ type Result struct {
 	Empty         bool      `json:"empty,omitempty"`
 	AppliedAt     time.Time `json:"applied_at"`
 	AgentVersion  string    `json:"agent_version"`
+	// Platform is the GOOS/GOARCH this Agent runs on (ADR-017):
+	// the Master records it on the server row so the admin knows
+	// which release binary an upgrade needs.
+	Platform      string    `json:"platform,omitempty"`
 }
 
 // Report is the Agent's periodic status + traffic push.
@@ -128,6 +164,11 @@ type Registration struct {
 //     works as a lightweight pull.
 //   - "commands":  Master -> Agent. A batch of Commands (reply to a
 //     hello or a heartbeat).
+//   - "upgrade_result": Agent -> Master. Wraps an UpgradeResult
+//     (ADR-017): the outcome of an upgrade command — started,
+//     succeeded (already on the target version) or failed. A
+//     successful binary swap is reported by the new process's hello
+//     instead, not by this message.
 //
 // HeartbeatInterval is how often the Agent reports in; OfflineAfter is
 // how long without any authenticated agent contact before the Master
@@ -180,6 +221,8 @@ type Hello struct {
 	ProtocolVersion int64            `json:"protocol_version"`
 	AgentVersion    string           `json:"agent_version"`
 	Hostname        string           `json:"hostname,omitempty"`
+	// Platform is the GOOS/GOARCH this Agent runs on (ADR-017).
+	Platform        string           `json:"platform,omitempty"`
 	XrayRunning     bool             `json:"xray_running"`
 	Applied         []AppliedVersion `json:"applied,omitempty"`
 }
@@ -193,6 +236,8 @@ type Hello struct {
 // simply has empty lists — the absence is normal, not a gap.
 type Heartbeat struct {
 	AgentVersion string           `json:"agent_version"`
+	// Platform is the GOOS/GOARCH this Agent runs on (ADR-017).
+	Platform     string           `json:"platform,omitempty"`
 	XrayRunning  bool             `json:"xray_running"`
 	Applied      []AppliedVersion `json:"applied,omitempty"`
 	Traffic      []TrafficSample        `json:"traffic,omitempty"`
@@ -226,6 +271,10 @@ type PullState struct {
 	// (ADR-014 §4): the Agent writes them before applying. Empty
 	// when no inbound on this server terminates TLS.
 	Certs []CertBundle `json:"certs,omitempty"`
+	// Upgrade is a pending one-click upgrade (ADR-017): the Agent
+	// downloads the release binary for its platform and swaps it
+	// in. Nil when no upgrade is pending for this server.
+	Upgrade *UpgradeSpec `json:"upgrade,omitempty"`
 }
 
 // IsStale reports whether a server whose last authenticated contact

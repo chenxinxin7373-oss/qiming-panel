@@ -930,56 +930,15 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
 }
 
-// POST /api/v1/admin/inbounds/{id}/clone — copy an inbound: protocol,
+// POST /api/v1/admin/inbounds/{id}/clone — see
+// internal/api/cross_server.go (same-server clone and cross-server
+// clone share the handler there). Same-server clone copies protocol,
 // settings and stream_settings verbatim, node name + "-副本", and a
 // free port from the port-check suggestion (the source port is taken
 // by the source itself, so the suggestion is always a different
 // port). Clients are NOT copied — the clone starts with no grants,
 // config_version=1, sync_status=pending, and goes through the normal
 // apply flow. Audited as inbound.clone, not inbound.create.
-func (s *Server) handleCloneInbound(w http.ResponseWriter, r *http.Request) {
-	srcID, err := parsePathID(r, "id")
-	if err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-	src, err := s.Store.GetInboundByID(r.Context(), srcID)
-	if err != nil {
-		http.Error(w, "inbound not found", http.StatusNotFound)
-		return
-	}
-	port, err := s.suggestPort(r.Context(), src.ServerID, src.Port)
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	if port == 0 {
-		http.Error(w, "no free port available on this server", http.StatusConflict)
-		return
-	}
-	// Re-validate the copied config before persisting: the source
-	// was valid when written, but a clone must never land an
-	// unvalidated config either.
-	if err := validateInbound(src.Protocol, port, json.RawMessage(src.Settings), json.RawMessage(src.StreamSettings), s.panelTLSDomain()); err != nil {
-		http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	name := fmt.Sprintf("启明-%d-副本", src.Port)
-	var groupID *int64
-	if node, err := s.Store.GetNodeByInboundID(r.Context(), src.ID); err == nil && node != nil {
-		if node.Name != "" {
-			name = node.Name + "-副本"
-		}
-		groupID = node.GroupID
-	}
-	in, node, code, err := s.createInboundPersist(r, src.ServerID, src.Protocol, port,
-		json.RawMessage(src.Settings), json.RawMessage(src.StreamSettings), name, groupID, 0, "clone", src.ID, src.Group)
-	if err != nil {
-		http.Error(w, err.Error(), code)
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
-}
 
 // validateGroupName normalises a group label: surrounding spaces
 // are trimmed, "" means ungrouped, and a label longer than 64
@@ -993,15 +952,17 @@ func validateGroupName(group string) (string, error) {
 }
 
 // createInboundPersist is the shared tail of inbound creation (expert
-// JSON form and the simple form — internal/api/simple.go — and clone):
+// JSON form and the simple form — internal/api/simple.go — and clone /
+// move, internal/api/cross_server.go):
 // port conflict check, default name, the transactional
 // CreateInboundWithNode, auto-apply notification and the audit log.
 // The caller must already have validated the desired config
 // (validateInbound) — a bad config never reaches here. mode is
-// "expert", "simple" or "clone" and is recorded in the audit detail;
-// a clone is audited as inbound.clone with its source, and sourceID
+// "expert", "simple", "clone" or "move" and is recorded in the audit
+// detail; a clone is audited as inbound.clone with its source, a move
+// as inbound.move with its source and target server, and sourceID
 // is 0 for non-clones. group is the free-text group label (ADR-015);
-// a clone inherits its source's group.
+// a clone/move inherits its source's group.
 func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol string, port int, settingsRaw, streamRaw json.RawMessage, name string, groupID *int64, sort int, mode string, sourceID int64, group string) (*core.Inbound, *core.Node, int, error) {
 	ctx := r.Context()
 	inUse, err := s.portInUse(ctx, serverID, port, 0)
@@ -1034,9 +995,9 @@ func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol 
 	s.notifyApply(in.ID)
 	action := "inbound.create"
 	detail := fmt.Sprintf("protocol=%s port=%d mode=%s sync_status=pending", in.Protocol, in.Port, mode)
-	if mode == "clone" {
-		action = "inbound.clone"
-		detail += fmt.Sprintf(" source=inbound:%d", sourceID)
+	if mode == "clone" || mode == "move" {
+		action = "inbound." + mode
+		detail += fmt.Sprintf(" source=inbound:%d target_server=%d", sourceID, serverID)
 	}
 	s.audit(r, action, fmt.Sprintf("inbound:%d", in.ID), detail)
 	return in, node, 0, nil
@@ -1607,18 +1568,9 @@ func (s *Server) handleDeleteInbound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.Enabled {
-		in.Enabled = false
-		in.SyncStatus = "pending"
-		in.ConfigVersion++
-		if err := s.Store.UpdateInbound(r.Context(), in); err != nil {
+		if err := s.disableInbound(r.Context(), in); err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
-		}
-		if nodes, err := s.Store.ListNodesByInbound(r.Context(), in.ID); err == nil {
-			for _, n := range nodes {
-				n.Enabled = false
-				_ = s.Store.UpdateNode(r.Context(), &n)
-			}
 		}
 		s.notifyApply(in.ID)
 		s.audit(r, "inbound.disable", fmt.Sprintf("inbound:%d", in.ID), fmt.Sprintf("port=%d", in.Port))

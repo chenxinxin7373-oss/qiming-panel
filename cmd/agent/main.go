@@ -50,7 +50,13 @@ func main() {
 	statsAPIPort := flag.Int("stats-api-port", xrayconf.DefaultStatsAPIPort, "localhost port of this Agent's Xray stats API (0 disables traffic collection)")
 	disableWS := flag.Bool("disable-websocket", false, "force HTTP-pull mode (no WebSocket; mainly for testing the fallback)")
 	insecureTLS := flag.Bool("insecure-tls", false, "TEST ONLY: skip TLS verification of the Master (local Pebble / self-signed masters); never use in production")
+	showVersion := flag.Bool("version", false, "print the agent version and exit (used by the one-click upgrade pre-flight, ADR-017)")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("qiming-agent %s\n", version)
+		os.Exit(0)
+	}
 
 	if *masterURL != "" || *token != "" {
 		// Remote mode takes precedence: -apply is the v0.1

@@ -68,6 +68,12 @@ type Server struct {
 	// (internal/api/tls.go, ADR-014 §4); "" means "not configured"
 	// and a TLS desired build fails instead of writing nowhere.
 	xrayConfigDir string
+	// agentReleasesDir is where uploaded Agent release binaries live
+	// (<dir>/<version>/qiming-agent-<os>-<arch>, v0.2 P2, ADR-017).
+	// Set by main from -agent-releases-dir / QIMING_AGENT_RELEASES_DIR,
+	// default <data-dir>/agent-releases. "" means "upgrades not
+	// configured": release lookups fail closed.
+	agentReleasesDir string
 	// reservedPorts maps a port the Master process itself listens on
 	// to a human-readable label ("面板 HTTPS 端口" etc.), set by main
 	// from the configured listen addresses (-addr / QIMING_TLS_ADDR /
@@ -117,6 +123,10 @@ func (s *Server) SetXrayBin(bin string) { s.xrayBin = bin }
 // SetXrayConfigDir records the local node's Xray config dir (the
 // live config.json and the certs/ distribution dir live there).
 func (s *Server) SetXrayConfigDir(dir string) { s.xrayConfigDir = dir }
+
+// SetAgentReleasesDir records where uploaded Agent release binaries
+// live (internal/api/upgrade.go, ADR-017). "" disables upgrades.
+func (s *Server) SetAgentReleasesDir(dir string) { s.agentReleasesDir = dir }
 
 // SetReservedPorts records the Master's own listen ports (port ->
 // label, e.g. 8443 -> "面板 HTTPS 端口"), from the configured listen
@@ -255,6 +265,13 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("POST /servers", s.handleRegisterServer)
 	admin.HandleFunc("POST /servers/{id}/revoke", s.handleRevokeServerToken)
 	admin.HandleFunc("DELETE /servers/{id}", s.handleDeleteServer)
+	// Cross-server clone / move (v0.2 P2, ADR-017).
+	admin.HandleFunc("POST /inbounds/{id}/move", s.handleMoveInbound)
+	// Agent one-click upgrade (v0.2 P2, ADR-017): release hosting
+	// (admin upload + list) and the per-server upgrade trigger.
+	admin.HandleFunc("GET /agent/releases", s.handleListAgentReleases)
+	admin.HandleFunc("POST /agent/releases", s.handleUploadAgentRelease)
+	admin.HandleFunc("POST /servers/{id}/upgrade", s.handleUpgradeServer)
 	admin.HandleFunc("GET /cert/status", s.handleCertStatus)
 	admin.HandleFunc("POST /cert/domain", s.handleSetCertDomain)
 	admin.HandleFunc("POST /cert/renew", s.handleCertRenew)
@@ -307,6 +324,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/agent/pull", s.handleAgentPull)
 	mux.HandleFunc("POST /api/v1/agent/heartbeat", s.handleAgentHeartbeat)
 	mux.HandleFunc("POST /api/v1/agent/result", s.handleAgentResult)
+	mux.HandleFunc("GET /api/v1/agent/download", s.handleAgentDownload)
+	mux.HandleFunc("POST /api/v1/agent/upgrade-result", s.handleAgentUpgradeResult)
 
 	return mux
 }
