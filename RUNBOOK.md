@@ -586,7 +586,8 @@ cd .. && make build-go                    # Go embed 嵌进新产物
 | 用户详情 / 订阅 | `GET /api/v1/users/{id}`、`GET /api/v1/admin/users/{id}/clients`、`GET /api/v1/admin/users/{id}/subscriptions`、`POST /api/v1/admin/users/{id}/clients`、`POST /api/v1/admin/users/{id}/subscriptions`、`POST /api/v1/admin/subscriptions/{id}/revoke` |
 | 审计日志 | `GET /api/v1/admin/audit-logs`（`limit` / `offset` / `actor` / `action` / `resource_type` 筛选） |
 | 路由规则 | `GET/POST /api/v1/admin/servers/{id}/routing/rules`、`PATCH/DELETE /api/v1/admin/routing/rules/{id}`、`POST /api/v1/admin/servers/{id}/routing/rules/reorder`、`POST /api/v1/admin/servers/{id}/routing/test`（纯演算）、`GET /api/v1/admin/servers/{id}/chains`、`POST/DELETE /api/v1/admin/inbounds/{id}/chain` |
-| 出站管理 | `GET/POST /api/v1/admin/servers/{id}/outbounds`、`PATCH/DELETE /api/v1/admin/outbounds/{id}`（被引用时 409） |
+| 出站管理 | `GET/POST /api/v1/admin/servers/{id}/outbounds`、`PATCH/DELETE /api/v1/admin/outbounds/{id}`（被引用时 409）；WARP：`POST /api/v1/admin/servers/{id}/warp/register`、`GET /api/v1/admin/servers/{id}/warp`、`DELETE /api/v1/admin/servers/{id}/warp`（见下节） |
+| Telegram 机器人 | `GET /api/v1/admin/telegram/status`、`POST /api/v1/admin/telegram/settings`、`POST /api/v1/admin/telegram/test`、`POST /api/v1/admin/telegram/notify`（见下节） |
 | 备份 / 恢复 | `POST /api/v1/admin/backup`（流式下载 SQLite）、`POST /api/v1/admin/restore`（multipart 字段 `file`，恢复后需重启 Master 生效） |
 
 管理页使用流程与上面 curl 流程完全一致：登录 → 建套餐 → 建用户 → 建入站 → 开通 → 签发订阅 → 在详情页看到 Clash / SingBox / Surge / Loon / 通用链接地址 → 吊销。订阅 token 明文只在签发当次的页面上显示一次，关闭或离开后无法再找回，只能吊销重签。详情页还能签发临时订阅（最大次数 / 过期时间，至少填一个），列表里看剩余次数与状态；临时订阅用完或过期后地址返回 410。
@@ -648,3 +649,44 @@ Master 每 5 分钟复核用户有效状态（`QIMING_SCAN_INTERVAL` 可配，�
 扫描日志在启动日志里（`scanner: scanned N users, expired=…`，仅当有变化时
 打印）与审计日志页（`user.expired` / `user.restored` / `user.over_limit` /
 `user.under_limit`）。
+
+## WARP 出站（ADR-018）
+
+出站管理页的 WARP 卡片点「注册 WARP」即可：面板向 Cloudflare 注册一个
+免费 WARP 账号（无需 Cloudflare 账号），生成 kind=warp 的出站行；之后在
+路由规则或转发链里引用它，命中的流量经 WARP 出口离开。
+
+- 前置：面板所在机器能访问 Cloudflare 客户端 API（注册是一次 HTTPS
+  POST），且 Xray 所在机器能 UDP 到达 `engage.cloudflareclient.com:2408`
+  （WireGuard 握手）。缺任一条件注册/隧道都会失败，面板会直接报错，
+  不会静默走直连。
+- 验证（真机）：注册后在路由规则里建一条域名规则指向 WARP 出站，等下发
+  synced，确认 live 配置里有 wireguard 出站且 `xray -test` 通过；再经入站
+  取一个页面（如 `https://cloudflare.com/cdn-cgi/trace`），确认返回的出口
+  IP 属于 Cloudflare。删除 WARP 账号与出站：出站管理页的删除按钮（或
+  `DELETE /api/v1/admin/servers/{id}/warp`）；被规则引用时先删规则。
+- 排障：注册失败看 Master 日志与接口返回（502 = 上游/网络问题）；隧道
+  不通时流量会失败而不是回落直连——先确认 UDP 2408 出口与注册状态
+  （`GET /api/v1/admin/servers/{id}/warp`），再查 Xray 日志。
+
+## Telegram 机器人（ADR-018）
+
+1. 在 Telegram 里找 @BotFather，`/newbot` 建机器人，拿到 token
+   （形如 `123456:ABC…`；token 是 secret，只贴在面板设置或环境变量里，
+   不要写进文档、脚本或聊天记录）。
+2. 配置 token：面板「Telegram」页填 token 保存，或启动 Master 时设
+   `QIMING_TELEGRAM_BOT_TOKEN` 环境变量（面板保存的覆盖环境变量）。
+3. 在 Telegram 里给机器人发 `/start`，机器人回复本会话的 chat id；
+   把该 id 填进面板「管理员 chat_id」列表并保存（也可设
+   `QIMING_TELEGRAM_ADMIN_CHAT_IDS` 环境变量）。
+4. 验证：面板点「发送测试消息」（或 `POST /api/v1/admin/telegram/test`），
+   Telegram 里应收到测试消息；在 Telegram 里发 `/status`，应收到面板总览
+   （服务器/用户/入站/今日流量）。`/traffic` 看今日流量前 5 用户，
+   `/nodes` 看节点状态。
+5. 通知：扫描器在用户到期/超量状态变化时自动向管理员推一条汇总；面板
+   「向管理员推送测试通知」可随时验证推送通路。
+
+排障：状态页 `running=false` 先看 token 是否配好、是否启用；Master 启动
+日志有 `telegram: bot @… polling` 或 `getMe failed`；token 错误时
+`POST /telegram/test` 返回 502 并说明原因。机器人用长轮询，不需要给面板
+开公网入站端口；换 token 后面板设置保存会原地重启轮询器。

@@ -81,8 +81,10 @@ func (s *Server) StartScanner(interval time.Duration) {
 	}
 	s.scannerMu.Unlock()
 	go func() {
-		if _, err := s.ScanUserStatuses(context.Background()); err != nil {
+		if res, err := s.ScanUserStatuses(context.Background()); err != nil {
 			log.Printf("scanner: initial scan: %v", err)
+		} else {
+			s.telegramNotifyScan(context.Background(), res)
 		}
 		t := time.NewTicker(interval)
 		defer t.Stop()
@@ -91,8 +93,10 @@ func (s *Server) StartScanner(interval time.Duration) {
 			case <-stop:
 				return
 			case <-t.C:
-				if _, err := s.ScanUserStatuses(context.Background()); err != nil {
+				if res, err := s.ScanUserStatuses(context.Background()); err != nil {
 					log.Printf("scanner: %v", err)
+				} else {
+					s.telegramNotifyScan(context.Background(), res)
 				}
 			}
 		}

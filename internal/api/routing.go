@@ -335,6 +335,11 @@ func (s *Server) handleCreateOutbound(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Kind {
 	case "vless", "trojan", "shadowsocks", "vmess":
+	case "warp":
+		// A WARP outbound is rendered from a registered account,
+		// never hand-written: POST /servers/{id}/warp/register.
+		http.Error(w, "kind warp is managed by WARP registration (POST /servers/{id}/warp/register), not created manually", http.StatusBadRequest)
+		return
 	default:
 		http.Error(w, "unknown kind (only vless, trojan, shadowsocks, vmess)", http.StatusBadRequest)
 		return
@@ -403,6 +408,19 @@ func (s *Server) handlePatchOutbound(w http.ResponseWriter, r *http.Request) {
 	fields, ok := decodePatchFields(w, r)
 	if !ok {
 		return
+	}
+	// A WARP outbound's settings come from its registered account
+	// (ADR-018): the kind and the settings are managed, not edited.
+	// Rename / enable / reorder are harmless and stay allowed.
+	if o.Kind == "warp" {
+		if _, ok := fields["kind"]; ok {
+			http.Error(w, "a WARP outbound cannot change kind; delete it via DELETE /servers/{id}/warp and re-register", http.StatusBadRequest)
+			return
+		}
+		if _, ok := fields["settings"]; ok {
+			http.Error(w, "WARP outbound settings are managed by registration; delete it via DELETE /servers/{id}/warp and re-register to rotate", http.StatusBadRequest)
+			return
+		}
 	}
 	affectsLive := false
 	if raw, ok := fields["name"]; ok {
@@ -515,6 +533,13 @@ func (s *Server) handleDeleteOutbound(w http.ResponseWriter, r *http.Request) {
 	o, err := s.Store.GetOutboundByID(r.Context(), id)
 	if err != nil {
 		http.Error(w, "outbound not found", http.StatusNotFound)
+		return
+	}
+	// A WARP outbound is deleted together with its account, via
+	// DELETE /servers/{id}/warp — deleting the row alone would
+	// orphan the account and strand the next re-register on a 409.
+	if o.Kind == "warp" {
+		http.Error(w, "a WARP outbound is deleted together with its account via DELETE /servers/{id}/warp", http.StatusConflict)
 		return
 	}
 	rules, chains, err := s.Store.CountOutboundReferences(r.Context(), id)

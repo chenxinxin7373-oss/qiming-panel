@@ -11,8 +11,9 @@ import UsersPage from './pages/UsersPage'
 import UserDetailPage from './pages/UserDetailPage'
 import CertPage from './pages/CertPage'
 import AuditPage from './pages/AuditPage'
+import TelegramPage from './pages/TelegramPage'
 
-type View = 'inbounds' | 'routing' | 'outbounds' | 'probe' | 'servers' | 'users' | 'userDetail' | 'cert' | 'audit'
+type View = 'inbounds' | 'routing' | 'outbounds' | 'probe' | 'servers' | 'users' | 'userDetail' | 'cert' | 'audit' | 'telegram'
 
 export default function App() {
   const [health, setHealth] = useState('检查中…')
@@ -235,11 +236,21 @@ export default function App() {
         >
           审计日志
         </button>
+        <button
+          className={view === 'telegram' ? 'nav-btn active' : 'nav-btn'}
+          onClick={() => {
+            setView('telegram')
+            setSelectedUser(null)
+          }}
+        >
+          Telegram
+        </button>
       </nav>
       {view === 'inbounds' && <InboundsPage onAuthError={handleAuthError} />}
       {view === 'routing' && <RoutingPage onAuthError={handleAuthError} />}
       {view === 'outbounds' && <OutboundsPage onAuthError={handleAuthError} />}
       {view === 'probe' && <ProbePage onAuthError={handleAuthError} />}
+      {view === 'telegram' && <TelegramPage onAuthError={handleAuthError} />}
       {view === 'servers' && <ServersPage onAuthError={handleAuthError} />}
       {view === 'cert' && <CertPage onAuthError={handleAuthError} />}
       {view === 'audit' && <AuditPage onAuthError={handleAuthError} />}

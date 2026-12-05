@@ -239,16 +239,54 @@ func (s *Subscription) DeriveStatus(now time.Time) {
 // port, credential, security); it is admin-only, like the clients
 // table's password — the API never puts it in a subscription, and
 // the frontend only shows it on the admin outbound form.
+// Kind "warp" (v0.2 P2, ADR-018) is a managed WARP account: its
+// settings are rendered by the warp package from warp_accounts,
+// never hand-written — the manual create path refuses it, and the
+// PATCH path refuses settings / kind changes on it.
+// Outbound — outbounds table (v0.2 P2, ADR-016): one custom
+// remote outbound on a server. Freedom and blackhole are built-ins,
+// never rows. Settings is the protocol's client JSON (address,
+// port, credential, security); it is admin-only, like the clients
+// table's password — the API never puts it in a subscription, and
+// the frontend only shows it on the admin outbound form.
+// Kind "warp" (v0.2 P2, ADR-018) is a managed WARP account: its
+// settings are rendered by the warp package from warp_accounts,
+// never hand-written — the manual create path refuses it, and the
+// PATCH path refuses settings / kind changes on it.
 type Outbound struct {
 	ID        int64     `json:"id"`
 	ServerID  int64     `json:"server_id"`
 	Name      string    `json:"name"`
-	Kind      string    `json:"kind"`     // vless | trojan | shadowsocks | vmess
+	Kind      string    `json:"kind"` // vless | trojan | shadowsocks | vmess | warp
 	Settings  string    `json:"settings"` // JSON
 	Enabled   bool      `json:"enabled"`
 	Sort      int       `json:"sort"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// WarpAccount — warp_accounts table (v0.2 P2, ADR-018): one
+// registered Cloudflare WARP account per server. The private key
+// is admin-only like the clients table's password: it is stored
+// (the tunnel needs it on every render) but never returned by any
+// API — the warp status response carries only the public fields.
+// ClientID is the base64 account identifier whose first three
+// decoded bytes are the WireGuard "reserved" field.
+type WarpAccount struct {
+	ID            int64     `json:"id"`
+	ServerID      int64     `json:"server_id"`
+	AccountID     string    `json:"account_id,omitempty"`
+	DeviceID      string    `json:"device_id,omitempty"`
+	LicenseKey    string    `json:"license_key,omitempty"`
+	ClientID      string    `json:"-"`
+	PrivateKey    string    `json:"-"`
+	PublicKey     string    `json:"public_key,omitempty"`
+	IPv4          string    `json:"ipv4,omitempty"`
+	IPv6          string    `json:"ipv6,omitempty"`
+	PeerPublicKey string    `json:"peer_public_key,omitempty"`
+	Endpoint      string    `json:"endpoint,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 // RoutingRule — routing_rules table (v0.2 P2, ADR-016): one routing

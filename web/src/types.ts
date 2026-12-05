@@ -321,16 +321,52 @@ export interface ProbeRunResult {
 // the protocol's client JSON (address, port, credential, security)
 // as a JSON string; the form pages parse it into fields and
 // serialize it back. Freedom / blackhole are built-ins, never rows.
+// Kind "warp" (v0.2 P2, ADR-018) is a managed WARP account: its
+// settings are rendered by the warp package from a registered
+// account, never hand-written — the form never offers it, and the
+// row is read-only except for rename / enable.
 export interface Outbound {
   id: number
   server_id: number
   name: string
-  kind: 'vless' | 'trojan' | 'shadowsocks' | 'vmess'
+  kind: 'vless' | 'trojan' | 'shadowsocks' | 'vmess' | 'warp'
   settings: string
   enabled: boolean
   sort: number
   created_at: string
   updated_at: string
+}
+
+// WarpStatus mirrors the GET /servers/{id}/warp body (v0.2 P2,
+// ADR-018). The account carries no private key: the API never
+// returns one.
+export interface WarpAccount {
+  id: number
+  server_id: number
+  account_id?: string
+  device_id?: string
+  public_key?: string
+  ipv4?: string
+  ipv6?: string
+  peer_public_key?: string
+  endpoint?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface WarpStatus {
+  account: WarpAccount
+  outbound_id?: number
+}
+
+// TelegramStatus mirrors the GET /telegram/status body (v0.2 P2,
+// ADR-018). The token is never in it — only whether one is set.
+export interface TelegramStatus {
+  configured: boolean
+  enabled: boolean
+  running: boolean
+  username?: string
+  admin_chat_ids: number[]
 }
 
 // RoutingRule mirrors internal/core/types.go RoutingRule (v0.2 P2,

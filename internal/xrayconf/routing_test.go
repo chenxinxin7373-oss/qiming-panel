@@ -429,3 +429,99 @@ func TestMatchRouteCaseInsensitiveDomain(t *testing.T) {
 		t.Fatalf("case-insensitive domain match failed: %+v", got)
 	}
 }
+
+// warpSettings is a valid kind="warp" settings blob. The keys are
+// base64 of fixed test bytes — fixtures only, never a real account.
+func warpSettings() json.RawMessage {
+	return json.RawMessage(`{"secretKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","address":["172.16.0.2/32","2606:4700:110:8949:fed8:2642:a640:c8e1/128"],"peerPublicKey":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","endpoint":"engage.cloudflareclient.com:2408","reserved":[35,74,190],"mtu":1280}`)
+}
+
+func TestBuildOutboundWarp(t *testing.T) {
+	out, err := BuildOutbound(OutboundTag(9), "warp", warpSettings())
+	if err != nil {
+		t.Fatalf("warp: %v", err)
+	}
+	if out.Tag != "qm-out-9" || out.Protocol != "wireguard" {
+		t.Fatalf("warp: tag/protocol = %q/%q", out.Tag, out.Protocol)
+	}
+	if len(out.StreamSettings) != 0 {
+		t.Fatalf("warp: wireguard has no stream settings, got %s", out.StreamSettings)
+	}
+	var s map[string]any
+	if err := json.Unmarshal(out.Settings, &s); err != nil {
+		t.Fatalf("warp settings: %v", err)
+	}
+	if s["secretKey"] != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" {
+		t.Fatalf("secretKey lost: %v", s)
+	}
+	if s["mtu"] != float64(1280) || s["domainStrategy"] != "ForceIP" {
+		t.Fatalf("mtu/domainStrategy = %v/%v", s["mtu"], s["domainStrategy"])
+	}
+	if _, ok := s["workers"]; ok {
+		t.Fatalf("workers must not be emitted (removed in xray 26.6.22)")
+	}
+	peers, _ := s["peers"].([]any)
+	if len(peers) != 1 {
+		t.Fatalf("peers = %v", s["peers"])
+	}
+	peer, _ := peers[0].(map[string]any)
+	if peer["endpoint"] != "engage.cloudflareclient.com:2408" || peer["keepAlive"] != float64(25) {
+		t.Fatalf("peer = %v", peer)
+	}
+	allowed, _ := peer["allowedIPs"].([]any)
+	if len(allowed) != 2 || allowed[0] != "0.0.0.0/0" || allowed[1] != "::/0" {
+		t.Fatalf("allowedIPs = %v, want full-tunnel 0.0.0.0/0 + ::/0", allowed)
+	}
+	// The rendered outbound must survive the structural check and
+	// the spec render: a rule may target it like any outbound.
+	spec := RoutingSpec{
+		Rules:     []RoutingRule{{Source: "rule", ID: 1, Domains: []string{"example.org"}, OutboundTag: OutboundTag(9)}},
+		Outbounds: []OutboundConfig{out},
+	}
+	if _, _, err := spec.Render(); err != nil {
+		t.Fatalf("spec render with warp: %v", err)
+	}
+	cfg := `{"log":{"loglevel":"warning"},"inbounds":[],"outbounds":[{"protocol":"freedom"}]}`
+	withRouting, err := InjectRouting([]byte(cfg), spec)
+	if err != nil {
+		t.Fatalf("inject warp spec: %v", err)
+	}
+	if err := ValidateStructural(withRouting); err != nil {
+		t.Fatalf("structural check with wireguard outbound: %v", err)
+	}
+}
+
+func TestBuildOutboundWarpInvalid(t *testing.T) {
+	base := `{"secretKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","address":["172.16.0.2/32"],"peerPublicKey":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","endpoint":"engage.cloudflareclient.com:2408","reserved":[35,74,190]}`
+	cases := []struct {
+		name     string
+		settings string
+	}{
+		{"short secret key", strings.Replace(base, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "AAAA", 1)},
+		{"short peer key", strings.Replace(base, "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "AAAA", 1)},
+		{"no address", `{"secretKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","address":[],"peerPublicKey":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","endpoint":"engage.cloudflareclient.com:2408"}`},
+		{"bad address", strings.Replace(base, "172.16.0.2/32", "not-an-ip", 1)},
+		{"no endpoint", strings.Replace(base, `"endpoint":"engage.cloudflareclient.com:2408",`, "", 1)},
+		{"endpoint without port", strings.Replace(base, "engage.cloudflareclient.com:2408", "engage.cloudflareclient.com", 1)},
+		{"reserved wrong length", strings.Replace(base, "[35,74,190]", "[35,74]", 1)},
+		{"reserved out of range", strings.Replace(base, "[35,74,190]", "[35,74,300]", 1)},
+		{"mtu out of range", strings.Replace(base, `"reserved":[35,74,190]`, `"reserved":[35,74,190],"mtu":100`, 1)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := BuildOutbound(OutboundTag(9), "warp", json.RawMessage(tc.settings)); err == nil {
+				t.Fatalf("warp %s must fail", tc.name)
+			}
+		})
+	}
+	// MTU defaults to 1280 when omitted.
+	out, err := BuildOutbound(OutboundTag(9), "warp", json.RawMessage(base))
+	if err != nil {
+		t.Fatalf("warp without mtu: %v", err)
+	}
+	var s map[string]any
+	_ = json.Unmarshal(out.Settings, &s)
+	if s["mtu"] != float64(1280) {
+		t.Fatalf("default mtu = %v, want 1280", s["mtu"])
+	}
+}

@@ -284,6 +284,30 @@ CIDR）、端口（`443`、`80,443`、`1000-2000`）、协议（http / tls / bit
 Agent 收到的每条命令自带当前 spec，旧条目会被重写（restamp）后再合并，无需
 改 Agent 协议。验证见 `scripts/e2e-routing.sh`。
 
+### WARP 出站（v0.2 P2，ADR-018）
+
+WARP 是 Cloudflare 的免费 WireGuard 服务，可作为一种出口：路由规则或转发链
+指向它后，命中的流量经 WARP 出口离开（出口 IP 变为 Cloudflare）。出站管理页
+的 WARP 卡片一键注册：面板向 Cloudflare 的客户端 API 匿名注册一台设备
+（免费、无需 Cloudflare 账号），生成一个 kind=warp 的出站行（Xray
+wireguard 出站：MTU 1280、reserved 取自账号 client_id、allowedIPs 全量）。
+私钥由面板保管、永不展示；删除出站会同时删除账号（重新注册得新账号）。
+注册需要面板所在机器能访问 Cloudflare 客户端 API，且隧道握手需要 UDP 到
+`engage.cloudflareclient.com:2408`——沙箱里两者都不可用，所以真实注册与真实
+隧道只在真机验证，见 ADR-018 与 `scripts/e2e-warp.sh`（mock 注册服务）。
+
+### Telegram 机器人（v0.2 P2，ADR-018）
+
+导航新增「Telegram」页。机器人是长轮询 Bot API 客户端（无需公网入站端口）：
+Token 用环境变量 `QIMING_TELEGRAM_BOT_TOKEN` 或面板设置配置（面板保存的
+覆盖环境变量；只写不读，永不回显）；管理员 chat id 列表配好后，`/status`
+（面板总览）、`/traffic`（今日流量）、`/nodes`（节点状态）可在 Telegram 里
+查询；给机器人发 `/start` 会回复本会话的 chat id，用于绑定。扫描器在用户
+到期/超量状态变化时向管理员推送一条汇总。`POST /telegram/test` 校验 token
+与投递，`POST /telegram/notify` 手动推送。没有真实 token（@BotFather 获取）
+时机器人无法连接 Telegram——设置保存可验证，消息收发需真 token，见
+`scripts/e2e-telegram.sh`（mock Bot API）与 RUNBOOK。
+
 ### 审计日志查看（v0.2，ADR-010）
 
 `audit_logs` 自 v0.1 起只写不查；现补读接口与前端页：`GET /api/v1/admin/audit-logs?limit=&offset=&actor=&action=&resource_type=`

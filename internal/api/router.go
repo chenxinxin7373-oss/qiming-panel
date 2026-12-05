@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +18,8 @@ import (
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/store"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/sub"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/telegram"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/warp"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xraystats"
 )
@@ -103,6 +106,25 @@ type Server struct {
 	probeStop  chan struct{}
 	probeCfg   ProbeConfig
 	probeRunMu sync.Mutex
+	// warpClient is the WARP registration client (internal/api/warp.go,
+	// v0.2 P2). Nil means "default client against Cloudflare's client
+	// API"; main installs one from QIMING_WARP_API_BASE, tests inject
+	// a mock. The field is only read by the warp handlers.
+	warpClient *warp.Client
+	// telegramMu guards telegramCancel / telegramBot / telegramRunning
+	// / telegramUsername (internal/api/telegram.go, v0.2 P2): the
+	// long-polling Bot API client. telegramAPIBase overrides the Bot
+	// API root (tests / e2e point it at a mock server); "" means
+	// https://api.telegram.org. telegramPollTimeout is the
+	// getUpdates long-poll timeout (default 30s; the e2e script
+	// shortens it via QIMING_TELEGRAM_POLL_TIMEOUT).
+	telegramMu          sync.Mutex
+	telegramCancel      context.CancelFunc
+	telegramBot         *telegram.Bot
+	telegramRunning     bool
+	telegramUsername    string
+	telegramAPIBase     string
+	telegramPollTimeout time.Duration
 }
 
 // SetCertHolder installs the ACME holder (nil disables the cert API).
@@ -147,6 +169,15 @@ func NewServer(st store.Store, version string) *Server {
 		autoApplyNote: "disabled",
 		agentConns:    map[int64]*agentConn{},
 		overLimitCut:  map[int64]bool{},
+		// WARP registration client (ADR-018): QIMING_WARP_API_BASE
+		// overrides Cloudflare's client API (tests / e2e point it
+		// at a mock server). main may override it with
+		// SetWarpClient; a nil client means "default".
+		warpClient: warp.NewClient(os.Getenv("QIMING_WARP_API_BASE")),
+		// Telegram Bot API base (ADR-018): QIMING_TELEGRAM_API_BASE
+		// overrides https://api.telegram.org (tests / e2e point it
+		// at a mock server). "" means the real Bot API.
+		telegramAPIBase: os.Getenv("QIMING_TELEGRAM_API_BASE"),
 		// The prober's documented defaults (ADR-015): ConfigureProber
 		// overrides them at boot; a test server that never configures
 		// the prober still probes and reports with these.
@@ -283,6 +314,13 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("POST /servers/{id}/outbounds", s.handleCreateOutbound)
 	admin.HandleFunc("PATCH /outbounds/{id}", s.handlePatchOutbound)
 	admin.HandleFunc("DELETE /outbounds/{id}", s.handleDeleteOutbound)
+	admin.HandleFunc("POST /servers/{id}/warp/register", s.handleWarpRegister)
+	admin.HandleFunc("GET /servers/{id}/warp", s.handleWarpStatus)
+	admin.HandleFunc("DELETE /servers/{id}/warp", s.handleWarpDelete)
+	admin.HandleFunc("GET /telegram/status", s.handleTelegramStatus)
+	admin.HandleFunc("POST /telegram/settings", s.handleTelegramSettings)
+	admin.HandleFunc("POST /telegram/test", s.handleTelegramTest)
+	admin.HandleFunc("POST /telegram/notify", s.handleTelegramNotify)
 	admin.HandleFunc("GET /servers/{id}/routing/rules", s.handleListRoutingRules)
 	admin.HandleFunc("POST /servers/{id}/routing/rules", s.handleCreateRoutingRule)
 	admin.HandleFunc("PATCH /routing/rules/{id}", s.handlePatchRoutingRule)

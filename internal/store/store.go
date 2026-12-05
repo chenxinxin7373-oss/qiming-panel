@@ -28,6 +28,7 @@ type Store interface {
 	BackupStore
 	ProbeStore
 	RoutingStore
+	WarpStore
 	// Migrate applies versioned migrations; Close releases the handle.
 	Migrate(ctx context.Context) error
 	Close() error
@@ -276,6 +277,15 @@ type RoutingStore interface {
 	GetInboundChain(ctx context.Context, inboundID int64) (*core.InboundChain, error)
 	ListInboundChainsByServer(ctx context.Context, serverID int64) ([]core.InboundChain, error)
 	DeleteInboundChain(ctx context.Context, inboundID int64) error
+}
+
+// WarpStore is the WARP account surface (v0.2 P2, ADR-018). One
+// account per server at most (UNIQUE server_id); the API refuses
+// to register a second one while one exists.
+type WarpStore interface {
+	CreateWarpAccount(ctx context.Context, a *core.WarpAccount) error
+	GetWarpAccountByServer(ctx context.Context, serverID int64) (*core.WarpAccount, error)
+	DeleteWarpAccount(ctx context.Context, serverID int64) error
 }
 
 // BackupStore is the database backup / restore surface (v0.2 P0).

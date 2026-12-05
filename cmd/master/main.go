@@ -23,6 +23,7 @@ import (
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/cert"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/store"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/warp"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 	webassets "github.com/chenxinxin7373-oss/qiming-panel/web"
 )
@@ -181,6 +182,28 @@ func main() {
 	}
 	apiSrv.StartScanner(scanInterval)
 	defer apiSrv.StopScanner()
+
+	// Telegram bot (v0.2 P2, ADR-018): long-polling Bot API client.
+	// QIMING_TELEGRAM_BOT_TOKEN is the default token source (the DB
+	// setting telegram.bot_token overrides it); QIMING_TELEGRAM_API_BASE
+	// overrides the Bot API root (tests / e2e point it at a mock
+	// server). No token = bot off, not an error.
+	// QIMING_TELEGRAM_POLL_TIMEOUT is the getUpdates long-poll hold
+	// (a Go duration, default 30s).
+	if v := os.Getenv("QIMING_TELEGRAM_POLL_TIMEOUT"); v != "" {
+		if d, err := time.ParseDuration(v); err != nil || d <= 0 {
+			log.Printf("warning: invalid QIMING_TELEGRAM_POLL_TIMEOUT %q, using 30s", v)
+		} else {
+			apiSrv.SetTelegramPollTimeout(d)
+		}
+	}
+	apiSrv.StartTelegramBot()
+	defer apiSrv.StopTelegramBot()
+
+	// WARP registration client (v0.2 P2, ADR-018): QIMING_WARP_API_BASE
+	// overrides Cloudflare's client API root (tests / e2e point it at
+	// a local mock server); "" means the real API.
+	apiSrv.SetWarpClient(warp.NewClient(os.Getenv("QIMING_WARP_API_BASE")))
 
 	// Prober (v0.2 P1, ADR-015): background inbound latency / server
 	// online observation, persisted as probe_history for the probe

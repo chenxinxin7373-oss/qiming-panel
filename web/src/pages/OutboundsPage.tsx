@@ -1,15 +1,22 @@
 import { useCallback, useEffect, useState } from 'react'
-import { api, AuthError } from '../api'
-import type { Outbound, Server } from '../types'
+import { api, ApiError, AuthError } from '../api'
+import type { Outbound, Server, WarpStatus } from '../types'
 import { ErrorBox, Loading, errText } from '../ui'
 
 type Kind = Outbound['kind']
+
+// CreatableKinds are the kinds the manual form offers. "warp" is
+// not here: a WARP outbound is rendered from a registered account
+// (the WARP card below), never hand-written (ADR-018).
+type CreatableKind = Exclude<Kind, 'warp'>
+const CREATABLE_KINDS: CreatableKind[] = ['vless', 'trojan', 'shadowsocks', 'vmess']
 
 const KIND_LABEL: Record<Kind, string> = {
   vless: 'VLESS',
   trojan: 'Trojan',
   shadowsocks: 'Shadowsocks',
   vmess: 'VMess',
+  warp: 'WARP',
 }
 
 // SettingsForm is the per-kind outbound form state. It is the only
@@ -134,12 +141,21 @@ function buildSettings(kind: Kind, f: SettingsForm): Record<string, unknown> {
         serverName: f.security === 'tls' ? f.serverName.trim() || undefined : undefined,
         allowInsecure: f.security === 'tls' && f.allowInsecure ? true : undefined,
       }
+    case 'warp':
+      // Unreachable: the form never offers warp (CREATABLE_KINDS),
+      // and warp rows cannot be edited. Throw rather than emit a
+      // half-built settings object.
+      throw new Error('WARP 出站配置由注册管理，不可手改')
   }
 }
 
 function settingsSummary(o: Outbound): string {
   try {
     const s = JSON.parse(o.settings) as Record<string, unknown>
+    if (o.kind === 'warp') {
+      const endpoint = typeof s['endpoint'] === 'string' ? s['endpoint'] : ''
+      return `WARP · ${endpoint}`
+    }
     const addr = typeof s['address'] === 'string' ? s['address'] : ''
     const port = typeof s['port'] === 'number' ? s['port'] : ''
     const sec = typeof s['security'] === 'string' ? ` · ${s['security']}` : ''
@@ -154,6 +170,8 @@ export default function OutboundsPage({ onAuthError }: { onAuthError: () => void
   const [servers, setServers] = useState<Server[]>([])
   const [serverId, setServerId] = useState<number>(1)
   const [outbounds, setOutbounds] = useState<Outbound[]>([])
+  const [warp, setWarp] = useState<WarpStatus | null>(null)
+  const [warpBusy, setWarpBusy] = useState(false)
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
   const [notice, setNotice] = useState('')
@@ -174,6 +192,15 @@ export default function OutboundsPage({ onAuthError }: { onAuthError: () => void
       ])
       setServers(svs)
       setOutbounds(obs)
+      try {
+        const w = await api.get<WarpStatus>(`/api/v1/admin/servers/${serverId}/warp`)
+        setWarp(w)
+      } catch (e) {
+        // 404 = never registered: not an error, just no WARP.
+        if (e instanceof AuthError) return onAuthError()
+        if (e instanceof ApiError && e.status === 404) setWarp(null)
+        else setErr(errText(e))
+      }
     } catch (e) {
       if (e instanceof AuthError) return onAuthError()
       setErr(errText(e))
@@ -251,6 +278,27 @@ export default function OutboundsPage({ onAuthError }: { onAuthError: () => void
   }
 
   async function remove(o: Outbound) {
+    if (o.kind === 'warp') {
+      if (
+        !window.confirm(
+          '确定删除 WARP 出站吗？这会同时删除该服务器的 WARP 账号（私钥一并删除），已引用它的规则或转发链需先去掉。',
+        )
+      )
+        return
+      setWarpBusy(true)
+      setErr('')
+      try {
+        await api.del(`/api/v1/admin/servers/${serverId}/warp`)
+        setNotice('WARP 账号与出站已删除。曾走 WARP 的流量在下次下发后恢复直连。')
+        await load()
+      } catch (e) {
+        if (e instanceof AuthError) return onAuthError()
+        setErr(errText(e))
+      } finally {
+        setWarpBusy(false)
+      }
+      return
+    }
     if (!window.confirm(`确定删除出站 ${o.name} 吗？被规则或转发链引用的出站无法删除。`)) return
     setErr('')
     try {
@@ -260,6 +308,24 @@ export default function OutboundsPage({ onAuthError }: { onAuthError: () => void
     } catch (e) {
       if (e instanceof AuthError) return onAuthError()
       setErr(errText(e))
+    }
+  }
+
+  // registerWarp registers a free Cloudflare WARP account for this
+  // server and renders its outbound row. The panel needs network
+  // access to Cloudflare's client API for this one call.
+  async function registerWarp() {
+    setWarpBusy(true)
+    setErr('')
+    try {
+      await api.post<WarpStatus>(`/api/v1/admin/servers/${serverId}/warp/register`, {})
+      setNotice('WARP 已注册。出站本身不改变 live 配置——要让流量走 WARP，需在路由规则或转发链里引用它。')
+      await load()
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    } finally {
+      setWarpBusy(false)
     }
   }
 
@@ -325,6 +391,58 @@ export default function OutboundsPage({ onAuthError }: { onAuthError: () => void
         </select>
       </p>
 
+      <div className="card" style={{ marginTop: 12 }}>
+        <h3>WARP（Cloudflare）</h3>
+        {warp ? (
+          <>
+            <p>
+              已注册：出口 <code>{warp.account.endpoint}</code>
+              {warp.account.ipv4 ? (
+                <>
+                  {' '}
+                  · 地址 <code>{warp.account.ipv4}</code>
+                  {warp.account.ipv6 ? <code> / {warp.account.ipv6}</code> : null}
+                </>
+              ) : null}
+              {warp.outbound_id ? (
+                <>
+                  {' '}
+                  · 出站标签 <code>qm-out-{warp.outbound_id}</code>
+                </>
+              ) : null}
+            </p>
+            <p className="muted">
+              <small>
+                WARP 是 Cloudflare 的免费 WireGuard 服务：路由规则或转发链引用该出站后，
+                命中的流量经 WARP 出口离开，出口 IP 变为 Cloudflare。私钥由面板保管、永不展示。
+                删除出站会同时删除账号；重新注册会得到新账号与新出口地址。
+              </small>
+            </p>
+            <button
+              className="btn btn-ghost"
+              disabled={warpBusy}
+              onClick={() => {
+                const row = outbounds.find((o) => o.kind === 'warp')
+                if (row) void remove(row)
+              }}
+            >
+              {warpBusy ? '处理中…' : '删除 WARP 账号与出站'}
+            </button>
+          </>
+        ) : (
+          <>
+            <p className="muted">
+              未注册。注册会向 Cloudflare 申请一个免费 WARP 账号（无需 Cloudflare 账号、无需付款），
+              并在本服务器上生成一个 WARP 出站；之后用路由规则或转发链引用它即可分流。
+              注册需要面板所在机器能访问 Cloudflare 的客户端 API。
+            </p>
+            <button className="btn" disabled={warpBusy} onClick={() => void registerWarp()}>
+              {warpBusy ? '注册中…' : '注册 WARP'}
+            </button>
+          </>
+        )}
+      </div>
+
       {outbounds.length === 0 ? (
         <p className="muted">这台服务器还没有自定义出站。流量默认全部直连（freedom）。</p>
       ) : (
@@ -358,9 +476,13 @@ export default function OutboundsPage({ onAuthError }: { onAuthError: () => void
                   )}
                 </td>
                 <td>
-                  <button className="btn btn-ghost btn-sm" onClick={() => startEdit(o)}>
-                    编辑
-                  </button>{' '}
+                  {o.kind === 'warp' ? (
+                    <span className="muted">注册管理（配置不可手改）</span>
+                  ) : (
+                    <button className="btn btn-ghost btn-sm" onClick={() => startEdit(o)}>
+                      编辑
+                    </button>
+                  )}{' '}
                   <button className="btn btn-ghost btn-sm" onClick={() => void toggleEnabled(o)}>
                     {o.enabled ? '停用' : '启用'}
                   </button>{' '}
@@ -391,7 +513,7 @@ export default function OutboundsPage({ onAuthError }: { onAuthError: () => void
             <label className="field">
               <span>协议</span>
               <select value={kind} onChange={(e) => setKind(e.target.value as Kind)}>
-                {(Object.keys(KIND_LABEL) as Kind[]).map((k) => (
+                {CREATABLE_KINDS.map((k) => (
                   <option key={k} value={k}>
                     {KIND_LABEL[k]}
                   </option>

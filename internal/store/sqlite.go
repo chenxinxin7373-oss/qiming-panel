@@ -105,8 +105,12 @@ func (s *SQLiteStore) Migrate(ctx context.Context) error {
 		"008_inbound_protocol_check", "('vless','trojan','shadowsocks')"); err != nil {
 		return err
 	}
-	return s.widenInboundProtocolCheck(ctx,
-		"011_inbound_protocol_check", "('vless','trojan','shadowsocks','vmess','hysteria2')")
+	if err := s.widenInboundProtocolCheck(ctx,
+		"011_inbound_protocol_check", "('vless','trojan','shadowsocks','vmess','hysteria2')"); err != nil {
+		return err
+	}
+	return s.widenOutboundKindCheck(ctx,
+		"015_outbound_kind_check", "('vless','trojan','shadowsocks','vmess','warp')")
 }
 
 // widenInboundProtocolCheck (008, v0.2, ADR-009; 011, v0.2 P1,
@@ -277,6 +281,105 @@ func boolToInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// widenOutboundKindCheck (015, v0.2 P2, ADR-018) widens the
+// outbounds kind CHECK to targetCheck — the same documented
+// table-rebuild procedure as widenInboundProtocolCheck, for the
+// same reason: a CHECK widening cannot run as a .sql migration
+// here. routing_rules and inbound_chains reference outbounds, so
+// the rebuild runs with foreign_keys OFF on one dedicated
+// connection; the server-sort index is re-created after the
+// rename (DROP TABLE drops it with the old table).
+func (s *SQLiteStore) widenOutboundKindCheck(ctx context.Context, version, targetCheck string) error {
+	var applied int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version).Scan(&applied); err != nil {
+		return err
+	}
+	if applied > 0 {
+		return nil
+	}
+	var ddl string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT sql FROM sqlite_master WHERE type='table' AND name='outbounds'`).Scan(&ddl); err != nil {
+		return err
+	}
+	if strings.Contains(ddl, "kind IN "+targetCheck) {
+		_, err := s.db.ExecContext(ctx,
+			`INSERT INTO schema_migrations (version) VALUES (?)`, version)
+		return err
+	}
+	if !strings.Contains(ddl, "kind IN (") {
+		return fmt.Errorf("migration %s: unexpected outbounds schema: %s", version, ddl)
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	defer conn.ExecContext(context.Background(), `PRAGMA foreign_keys=ON`)
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+		return err
+	}
+	rollback := func() { _, _ = conn.ExecContext(ctx, `ROLLBACK`) }
+	if _, err := conn.ExecContext(ctx, `BEGIN`); err != nil {
+		return err
+	}
+	// Column order matches the live schema (013); only the kind
+	// CHECK changes. The copy uses explicit column lists either way.
+	create := `CREATE TABLE outbounds_new (
+	    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+	    server_id   INTEGER NOT NULL REFERENCES servers(id),
+	    name        TEXT NOT NULL,
+	    kind        TEXT NOT NULL CHECK (kind IN ` + targetCheck + `),
+	    settings    TEXT NOT NULL DEFAULT '{}',
+	    enabled     INTEGER NOT NULL DEFAULT 1,
+	    sort        INTEGER NOT NULL DEFAULT 0,
+	    created_at  DATETIME NOT NULL DEFAULT (datetime('now')),
+	    updated_at  DATETIME NOT NULL DEFAULT (datetime('now')),
+	    UNIQUE (server_id, name)
+	)`
+	cols := "id,server_id,name,kind,settings,enabled,sort,created_at,updated_at"
+	steps := []string{
+		create,
+		`INSERT INTO outbounds_new (` + cols + `) SELECT ` + cols + ` FROM outbounds`,
+		`DROP TABLE outbounds`,
+		`ALTER TABLE outbounds_new RENAME TO outbounds`,
+		`CREATE INDEX IF NOT EXISTS idx_outbounds_server_sort ON outbounds(server_id, sort, id)`,
+	}
+	for _, step := range steps {
+		if _, err := conn.ExecContext(ctx, step); err != nil {
+			rollback()
+			return fmt.Errorf("migration %s: %w", version, err)
+		}
+	}
+	rows, err := conn.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		rollback()
+		return fmt.Errorf("migration %s: foreign_key_check: %w", version, err)
+	}
+	violations := 0
+	for rows.Next() {
+		violations++
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		rollback()
+		return fmt.Errorf("migration %s: foreign_key_check: %w", version, err)
+	}
+	if violations > 0 {
+		rollback()
+		return fmt.Errorf("migration %s: foreign_key_check found %d violations, rolled back", version, violations)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("migration %s: %w", version, err)
+	}
+	if _, err := conn.ExecContext(ctx,
+		`INSERT INTO schema_migrations (version) VALUES (?)`, version); err != nil {
+		return err
+	}
+	return nil
 }
 
 // --- users ---
@@ -1236,6 +1339,45 @@ func (s *SQLiteStore) CountOutboundReferences(ctx context.Context, id int64) (ru
 		return 0, 0, err
 	}
 	return rules, chains, nil
+}
+
+// --- WARP accounts (v0.2 P2, ADR-018) ---
+
+const warpAccountCols = `id,server_id,account_id,device_id,license_key,client_id,private_key,public_key,ipv4,ipv6,peer_public_key,endpoint,created_at,updated_at`
+
+func (s *SQLiteStore) CreateWarpAccount(ctx context.Context, a *core.WarpAccount) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO warp_accounts (server_id,account_id,device_id,license_key,client_id,private_key,public_key,ipv4,ipv6,peer_public_key,endpoint) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		a.ServerID, a.AccountID, a.DeviceID, a.LicenseKey, a.ClientID, a.PrivateKey, a.PublicKey, a.IPv4, a.IPv6, a.PeerPublicKey, a.Endpoint)
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	a.ID = id
+	_ = s.db.QueryRowContext(ctx,
+		`SELECT created_at, updated_at FROM warp_accounts WHERE id=?`, id).Scan(&a.CreatedAt, &a.UpdatedAt)
+	return nil
+}
+
+func (s *SQLiteStore) GetWarpAccountByServer(ctx context.Context, serverID int64) (*core.WarpAccount, error) {
+	return scanWarpAccount(s.db.QueryRowContext(ctx,
+		`SELECT `+warpAccountCols+` FROM warp_accounts WHERE server_id=?`, serverID))
+}
+
+func (s *SQLiteStore) DeleteWarpAccount(ctx context.Context, serverID int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM warp_accounts WHERE server_id=?`, serverID)
+	return err
+}
+
+func scanWarpAccount(row *sql.Row) (*core.WarpAccount, error) {
+	var a core.WarpAccount
+	err := row.Scan(&a.ID, &a.ServerID, &a.AccountID, &a.DeviceID, &a.LicenseKey, &a.ClientID,
+		&a.PrivateKey, &a.PublicKey, &a.IPv4, &a.IPv6, &a.PeerPublicKey, &a.Endpoint,
+		&a.CreatedAt, &a.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
 }
 
 func scanRoutingRule(row *sql.Row) (*core.RoutingRule, error) {

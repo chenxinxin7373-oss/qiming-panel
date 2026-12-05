@@ -260,9 +260,9 @@ func ValidateStructural(raw []byte) error {
 	knownTags := map[string]bool{}
 	for _, o := range cfg.Outbounds {
 		switch o.Protocol {
-		case "freedom", "blackhole", "vless", "trojan", "shadowsocks", "vmess":
+		case "freedom", "blackhole", "vless", "trojan", "shadowsocks", "vmess", "wireguard":
 		default:
-			return fmt.Errorf("xrayconf: unsupported outbound protocol %q (only freedom, blackhole, vless, trojan, shadowsocks, vmess)", o.Protocol)
+			return fmt.Errorf("xrayconf: unsupported outbound protocol %q (only freedom, blackhole, vless, trojan, shadowsocks, vmess, wireguard)", o.Protocol)
 		}
 		if o.Tag != "" {
 			if knownTags[o.Tag] {

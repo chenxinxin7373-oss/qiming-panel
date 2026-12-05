@@ -10,6 +10,7 @@ package xrayconf
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -404,9 +405,9 @@ func tlsClientStreamSettings(network string, sec outboundSecurity) map[string]an
 }
 
 // BuildOutbound builds one custom outbound's Xray JSON from the
-// stored settings. Kind is vless, trojan, shadowsocks or vmess
-// (the kinds the outbounds table admits); tag is OutboundTag(row
-// id), set by the caller. The settings shapes:
+// stored settings. Kind is vless, trojan, shadowsocks, vmess or
+// warp (the kinds the outbounds table admits); tag is
+// OutboundTag(row id), set by the caller. The settings shapes:
 //
 //   - vless: {address, port, uuid, flow?, security: "reality"|
 //     "tls"|"none", serverName?, publicKey?, shortId?, fingerprint?,
@@ -423,10 +424,21 @@ func tlsClientStreamSettings(network string, sec outboundSecurity) map[string]an
 //     "tcp"|"ws", wsPath?, wsHost?, security: "tls"|"none",
 //     serverName?, allowInsecure?} — alterId defaults to 0 (AEAD),
 //     cipher to aes-128-gcm.
+//   - warp: {secretKey, address: ["172.16.0.2/32", "2606:.../128"],
+//     peerPublicKey, endpoint: "engage.cloudflareclient.com:2408",
+//     reserved?: [35, 74, 190], mtu?: 1280} — rendered by the warp
+//     package from a registered account (ADR-018); the admin never
+//     hand-writes it. Renders protocol "wireguard".
 //
 // A bad setting fails here — at write time in the API and again at
 // desired-config build — never as a half-applied live config.
 func BuildOutbound(tag, kind string, settings json.RawMessage) (OutboundConfig, error) {
+	// WARP is handled before the shared remote parse: a warp
+	// outbound has no "address"/"port" fields — its endpoint is
+	// the peer address, validated by buildWarpOutbound.
+	if kind == "warp" {
+		return buildWarpOutbound(tag, settings)
+	}
 	remote, err := parseOutboundRemote(settings)
 	if err != nil {
 		return OutboundConfig{}, err
@@ -627,8 +639,115 @@ func BuildOutbound(tag, kind string, settings json.RawMessage) (OutboundConfig, 
 		}
 		return OutboundConfig{Tag: tag, Protocol: "vmess", Settings: settingsJSON, StreamSettings: streamJSON}, nil
 	default:
-		return OutboundConfig{}, fmt.Errorf("xrayconf: unsupported outbound kind %q (only vless, trojan, shadowsocks, vmess)", kind)
+		return OutboundConfig{}, fmt.Errorf("xrayconf: unsupported outbound kind %q (only vless, trojan, shadowsocks, vmess, warp)", kind)
 	}
+}
+
+// buildWarpOutbound builds a WARP (WireGuard) outbound from the
+// settings the warp package renders from a registered account
+// (v0.2 P2, ADR-018). Settings shape:
+//
+//	{secretKey, address: ["172.16.0.2/32", "2606:.../128"],
+//	 peerPublicKey, endpoint: "engage.cloudflareclient.com:2408",
+//	 reserved: [35, 74, 190], mtu?: 1280}
+//
+// The rendered shape is the Xray wireguard outbound, verified
+// against xray-core 26.11.9 with `xray -test`: standard-base64
+// keys, CIDR interface addresses, one peer with allowedIPs
+// 0.0.0.0/0 + ::/0 (all routed traffic leaves through the tunnel),
+// keepAlive 25 (NAT keep-alive), MTU 1280 (the WARP profile
+// value), reserved from the account's client_id, domainStrategy
+// ForceIP (resolve the peer host to an IP at dial time). No
+// "workers" field: Xray removed it in 26.6.22. No stream settings:
+// a wireguard outbound has no transport layer beyond the tunnel.
+func buildWarpOutbound(tag string, settings json.RawMessage) (OutboundConfig, error) {
+	var s struct {
+		SecretKey     string   `json:"secretKey"`
+		Address       []string `json:"address"`
+		PeerPublicKey string   `json:"peerPublicKey"`
+		Endpoint      string   `json:"endpoint"`
+		Reserved      []int    `json:"reserved"`
+		MTU           int      `json:"mtu"`
+	}
+	if err := json.Unmarshal(settings, &s); err != nil {
+		return OutboundConfig{}, fmt.Errorf("xrayconf: warp outbound settings: %w", err)
+	}
+	if err := validateWGKey(s.SecretKey, "secretKey"); err != nil {
+		return OutboundConfig{}, err
+	}
+	if err := validateWGKey(s.PeerPublicKey, "peerPublicKey"); err != nil {
+		return OutboundConfig{}, err
+	}
+	if len(s.Address) == 0 {
+		return OutboundConfig{}, fmt.Errorf("xrayconf: warp outbound needs at least one interface address")
+	}
+	for _, a := range s.Address {
+		if ip, _, err := net.ParseCIDR(a); err != nil {
+			if net.ParseIP(a) == nil {
+				return OutboundConfig{}, fmt.Errorf("xrayconf: invalid warp interface address %q", a)
+			}
+			_ = ip
+		}
+	}
+	if strings.TrimSpace(s.Endpoint) == "" {
+		return OutboundConfig{}, fmt.Errorf("xrayconf: warp outbound endpoint is required")
+	}
+	host, portStr, err := net.SplitHostPort(s.Endpoint)
+	if err != nil || strings.TrimSpace(host) == "" {
+		return OutboundConfig{}, fmt.Errorf("xrayconf: invalid warp endpoint %q (want host:port)", s.Endpoint)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return OutboundConfig{}, fmt.Errorf("xrayconf: invalid warp endpoint port %q", s.Endpoint)
+	}
+	if len(s.Reserved) != 0 && len(s.Reserved) != 3 {
+		return OutboundConfig{}, fmt.Errorf("xrayconf: warp reserved must be empty or exactly 3 bytes, got %d", len(s.Reserved))
+	}
+	for _, b := range s.Reserved {
+		if b < 0 || b > 255 {
+			return OutboundConfig{}, fmt.Errorf("xrayconf: warp reserved byte %d out of range 0-255", b)
+		}
+	}
+	mtu := s.MTU
+	if mtu == 0 {
+		mtu = 1280
+	}
+	if mtu < 576 || mtu > 1500 {
+		return OutboundConfig{}, fmt.Errorf("xrayconf: warp mtu %d out of range 576-1500", mtu)
+	}
+	rendered := map[string]any{
+		"secretKey":      s.SecretKey,
+		"address":        s.Address,
+		"mtu":            mtu,
+		"domainStrategy": "ForceIP",
+		"peers": []any{map[string]any{
+			"publicKey":  s.PeerPublicKey,
+			"endpoint":   s.Endpoint,
+			"allowedIPs": []string{"0.0.0.0/0", "::/0"},
+			"keepAlive":  25,
+		}},
+	}
+	if len(s.Reserved) == 3 {
+		rendered["reserved"] = s.Reserved
+	}
+	settingsJSON, err := marshalOutboundSettings(rendered)
+	if err != nil {
+		return OutboundConfig{}, err
+	}
+	return OutboundConfig{Tag: tag, Protocol: "wireguard", Settings: settingsJSON}, nil
+}
+
+// validateWGKey checks a WireGuard key: standard-base64 encoding of
+// exactly 32 bytes (the form `xray wg` and the WARP API emit).
+func validateWGKey(key, field string) error {
+	if key == "" {
+		return fmt.Errorf("xrayconf: warp outbound %s is required", field)
+	}
+	raw, err := base64.StdEncoding.DecodeString(key)
+	if err != nil || len(raw) != 32 {
+		return fmt.Errorf("xrayconf: warp outbound %s must be base64 of 32 bytes", field)
+	}
+	return nil
 }
 
 func marshalOutboundSettings(v any) (json.RawMessage, error) {
