@@ -648,7 +648,7 @@ func (a *AutoApplier) sleepOrStop(d time.Duration) bool {
 // write, restart) then a TCP probe; on probe failure it rolls the config
 // back and restarts Xray on the previous config, mirroring cmd/agent.
 func (a *AutoApplier) realApply(_ context.Context, _ int64, cfg []byte) error {
-	ports, err := xrayconf.InboundPorts(cfg)
+	listeners, err := xrayconf.InboundListeners(cfg)
 	if err != nil {
 		return err
 	}
@@ -660,7 +660,7 @@ func (a *AutoApplier) realApply(_ context.Context, _ int64, cfg []byte) error {
 		_ = pm.Restart()
 		return err
 	}
-	if err := pm.Probe(ports, a.probeTimeout); err != nil {
+	if err := pm.ProbeListeners(listeners, a.probeTimeout); err != nil {
 		detail := fmt.Sprintf("probe failed: %v", err)
 		if rbErr := mgr.Rollback(); rbErr != nil {
 			detail += fmt.Sprintf("; rollback failed: %v", rbErr)

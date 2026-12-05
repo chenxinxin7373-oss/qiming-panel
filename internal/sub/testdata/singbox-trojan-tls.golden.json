@@ -1,0 +1,17 @@
+{
+  "version": 3,
+  "outbounds": [
+    {
+      "type": "trojan",
+      "tag": "启明-香港-07",
+      "server": "example.com",
+      "server_port": 8447,
+      "password": "test-trojan-tls-password",
+      "network": "tcp",
+      "tls": {
+        "enabled": true,
+        "server_name": "panel.example.com"
+      }
+    }
+  ]
+}

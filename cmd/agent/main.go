@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/agentproto"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/certdist"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 )
 
@@ -76,7 +77,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("read desired config: %v", err)
 	}
-	ports, err := xrayconf.InboundPorts(raw)
+	// Relative certificate paths ("certs/<domain>.crt", ADR-014 §4)
+	// resolve against the config dir before `xray -test` runs —
+	// Xray resolves relative cert paths against the binary's
+	// directory, not the config file.
+	raw, err = certdist.ResolveCertPaths(raw, *configDir)
+	if err != nil {
+		log.Fatalf("resolve certificate paths: %v", err)
+	}
+	listeners, err := xrayconf.InboundListeners(raw)
 	if err != nil {
 		log.Fatalf("parse desired config: %v", err)
 	}
@@ -110,8 +119,10 @@ func main() {
 	}
 
 	// The config is written and xray restarted against it — now prove
-	// it actually serves: every inbound port must accept a connection.
-	if err := pm.Probe(ports, *probeTimeout); err != nil {
+	// it actually serves: every inbound listener must accept a
+	// connection (UDP listeners are checked by socket bind, TCP by
+	// dial — a TCP-only probe would fail every Hysteria2 apply).
+	if err := pm.ProbeListeners(listeners, *probeTimeout); err != nil {
 		log.Printf("probe failed: %v; rolling back", err)
 		rbErr := mgr.Rollback()
 		rerr := pm.Restart()
@@ -127,7 +138,7 @@ func main() {
 		finish(cmd, fmt.Errorf("%s", detail))
 	}
 
-	log.Printf("applied config (ports %v); xray is serving", ports)
+	log.Printf("applied config (listeners %v); xray is serving", listeners)
 	finish(cmd, nil)
 }
 

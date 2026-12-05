@@ -273,7 +273,7 @@ func (s *Server) agentCommandsForServer(ctx context.Context, serverID int64, app
 			log.Printf("agent: skip inbound %d for server %d: %v", in.ID, serverID, err)
 			continue
 		}
-		cmds = append(cmds, agentproto.Command{
+		cmd := agentproto.Command{
 			ID:            fmt.Sprintf("cmd-%d-v%d", in.ID, in.ConfigVersion),
 			InboundID:     in.ID,
 			ConfigVersion: in.ConfigVersion,
@@ -281,9 +281,37 @@ func (s *Server) agentCommandsForServer(ctx context.Context, serverID int64, app
 			DesiredConfig: cfg,
 			Empty:         empty,
 			IssuedAt:      time.Now().UTC(),
-		})
+		}
+		if err := s.attachCertBundle(ctx, &cmd, &in); err != nil {
+			// A TLS inbound whose certificate cannot be exported
+			// must not be pushed without it: the Agent would fail
+			// the apply on a missing file. Skip the command and
+			// leave the inbound pending — the next heartbeat
+			// retries, after the operator fixes ACME.
+			log.Printf("agent: skip inbound %d for server %d: %v", in.ID, serverID, err)
+			continue
+		}
+		cmds = append(cmds, cmd)
 	}
 	return cmds, nil
+}
+
+// attachCertBundle adds the panel-domain certificate to a Command
+// whose inbound terminates TLS (ADR-014 §4): the Agent writes it to
+// its certs dir before applying. Non-TLS inbounds get nothing. An
+// error means the certificate cannot be exported right now — the
+// caller skips the command instead of pushing a config that cannot
+// apply.
+func (s *Server) attachCertBundle(ctx context.Context, cmd *agentproto.Command, in *core.Inbound) error {
+	if !isTLSInbound(in.StreamSettings) {
+		return nil
+	}
+	bundle, err := s.tlsCertBundle(ctx)
+	if err != nil {
+		return fmt.Errorf("inbound %d needs its TLS certificate: %w", in.ID, err)
+	}
+	cmd.Certs = []agentproto.CertBundle{bundle}
+	return nil
 }
 
 // agentNotifyInbound pushes the current desired state of one inbound
@@ -314,6 +342,9 @@ func (s *Server) agentNotifyInbound(id int64) error {
 		DesiredConfig: cfg,
 		Empty:         empty,
 		IssuedAt:      time.Now().UTC(),
+	}
+	if err := s.attachCertBundle(ctx, &cmd, in); err != nil {
+		return err
 	}
 	// Best effort: when the Agent is offline the command is simply
 	// not delivered, and the pull path covers it.
@@ -538,6 +569,19 @@ func (s *Server) handleAgentPull(w http.ResponseWriter, r *http.Request) {
 			InboundID: in.ID, ConfigVersion: in.ConfigVersion,
 			Empty: empty, DesiredConfig: cfg,
 		})
+		if isTLSInbound(in.StreamSettings) && len(state.Certs) == 0 {
+			// One bundle per pull: every TLS inbound on this server
+			// terminates with the same panel-domain certificate
+			// (ADR-014 §4). A failed export skips the bundle, not
+			// the pull — the Agent's apply then fails loudly on the
+			// missing file and the inbound stays failed, which is
+			// the honest outcome; the next pull retries.
+			if bundle, err := s.tlsCertBundle(r.Context()); err != nil {
+				log.Printf("agent: pull cannot export TLS certificate for server %d: %v", sv.ID, err)
+			} else {
+				state.Certs = []agentproto.CertBundle{bundle}
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, state)
 }

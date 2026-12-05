@@ -25,15 +25,15 @@ func TestValidateDomain(t *testing.T) {
 		}
 	}
 	bad := map[string]string{
-		"":                "empty",
-		"localhost":       "no dot",
-		"192.0.2.1":       "IP",
-		"*.example.com":   "wildcard",
-		"exa mple.com":    "space",
+		"":                 "empty",
+		"localhost":        "no dot",
+		"192.0.2.1":        "IP",
+		"*.example.com":    "wildcard",
+		"exa mple.com":     "space",
 		"-bad.example.com": "leading hyphen",
 		"bad-.example.com": "trailing hyphen",
-		"a.b":             "one-char TLD",
-		"example..com":    "empty label",
+		"a.b":              "one-char TLD",
+		"example..com":     "empty label",
 	}
 	for d, why := range bad {
 		if err := ValidateDomain(d); err == nil {
@@ -51,9 +51,9 @@ func TestConfigValidate(t *testing.T) {
 		t.Fatalf("valid config: %v", err)
 	}
 	for name, mut := range map[string]func(*Config){
-		"bad domain":    func(c *Config) { c.Domain = "localhost" },
-		"bad email":     func(c *Config) { c.Email = "not-an-email" },
-		"no cache dir":  func(c *Config) { c.CacheDir = "" },
+		"bad domain":   func(c *Config) { c.Domain = "localhost" },
+		"bad email":    func(c *Config) { c.Email = "not-an-email" },
+		"no cache dir": func(c *Config) { c.CacheDir = "" },
 	} {
 		c := base
 		mut(&c)
@@ -243,5 +243,115 @@ func TestHolderSwap(t *testing.T) {
 	tlsCfg := h.TLSConfig()
 	if _, err := tlsCfg.GetCertificate(&tls.ClientHelloInfo{ServerName: "other.example.com"}); err == nil {
 		t.Error("holder TLSConfig accepted a non-whitelisted SNI")
+	}
+}
+
+// TestExportPEMFromCache pins the certificate-distribution export
+// (ADR-014 §4): the Master exports the current cached certificate +
+// key as PEM, split by block type, so TLS inbounds can reference
+// files. The exported pair must load as a real tls.Certificate for
+// the panel domain, and an empty cache must error — never silently
+// export nothing.
+func TestExportPEMFromCache(t *testing.T) {
+	dir := t.TempDir()
+	notAfter := time.Now().Add(45 * 24 * time.Hour)
+	writeCachedCert(t, dir, "panel.example.com", notAfter)
+	mgr, err := NewManager(Config{Domain: "panel.example.com", CacheDir: dir, Staging: true}, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	certPEM, keyPEM, err := mgr.ExportPEM(context.Background())
+	if err != nil {
+		t.Fatalf("ExportPEM: %v", err)
+	}
+	if len(certPEM) == 0 || len(keyPEM) == 0 {
+		t.Fatal("ExportPEM returned empty PEM")
+	}
+	// The split is by block type: the cert blob holds only
+	// CERTIFICATE blocks, the key blob only the private key.
+	if strings.Contains(string(certPEM), "PRIVATE KEY") {
+		t.Fatal("cert PEM must not contain the private key")
+	}
+	if strings.Contains(string(keyPEM), "CERTIFICATE") {
+		t.Fatal("key PEM must not contain the certificate")
+	}
+	// The pair loads and matches the cached leaf.
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatalf("X509KeyPair: %v", err)
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		t.Fatalf("parse leaf: %v", err)
+	}
+	if leaf.DNSNames[0] != "panel.example.com" || !leaf.NotAfter.Truncate(time.Second).Equal(notAfter.Truncate(time.Second)) {
+		t.Fatalf("leaf = %+v", leaf)
+	}
+	// A second export is identical — the cache did not change.
+	certPEM2, keyPEM2, err := mgr.ExportPEM(context.Background())
+	if err != nil {
+		t.Fatalf("ExportPEM again: %v", err)
+	}
+	if string(certPEM) != string(certPEM2) || string(keyPEM) != string(keyPEM2) {
+		t.Fatal("ExportPEM is not stable for an unchanged cache")
+	}
+}
+
+// TestExportPEMNoCert errors when there is nothing to export: a TLS
+// inbound must fail loudly at build time, never ship a config that
+// points at a missing file.
+func TestExportPEMNoCert(t *testing.T) {
+	mgr, err := NewManager(Config{Domain: "panel.example.com", CacheDir: t.TempDir(), Staging: true}, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if _, _, err := mgr.ExportPEM(context.Background()); err == nil {
+		t.Fatal("ExportPEM with no cached cert = nil error, want error")
+	}
+}
+
+// TestOnChangeFiresOnNewLeaf pins the renewal hook (ADR-014 §4):
+// serving a leaf the manager has not seen before fires OnChange
+// once with the domain; serving the same leaf again does not fire,
+// so a renewal triggers exactly one re-issue of the TLS inbounds.
+func TestOnChangeFiresOnNewLeaf(t *testing.T) {
+	dir := t.TempDir()
+	writeCachedCert(t, dir, "panel.example.com", time.Now().Add(45*24*time.Hour))
+	mgr, err := NewManager(Config{Domain: "panel.example.com", CacheDir: dir, Staging: true}, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	fired := make(chan string, 2)
+	mgr.SetOnChange(func(domain string) { fired <- domain })
+	// The hello must advertise ECDSA support: autocert serves an
+	// ECDSA cert only to clients that support it, and looks up the
+	// RSA ("+rsa") cache key otherwise — a bare ClientHelloInfo
+	// would miss the cached ECDSA cert and try to issue instead.
+	// supportsECDSA needs both a signature scheme and a cipher
+	// suite, so both are set.
+	hello := &tls.ClientHelloInfo{
+		ServerName:       "panel.example.com",
+		SignatureSchemes: []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+		CipherSuites:     []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
+	}
+	if _, err := mgr.GetCertificate(hello); err != nil {
+		t.Fatalf("GetCertificate: %v", err)
+	}
+	select {
+	case d := <-fired:
+		if d != "panel.example.com" {
+			t.Fatalf("OnChange domain = %q", d)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnChange did not fire on the first serve of a new leaf")
+	}
+	// The same leaf again: no second fire.
+	if _, err := mgr.GetCertificate(hello); err != nil {
+		t.Fatalf("GetCertificate again: %v", err)
+	}
+	select {
+	case d := <-fired:
+		t.Fatalf("OnChange fired again for the same leaf: %q", d)
+	case <-time.After(200 * time.Millisecond):
 	}
 }

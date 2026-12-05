@@ -1,0 +1,1 @@
+hysteria2://test-hysteria2-password@example.com:8446?alpn=h3&sni=panel.example.com#%E5%90%AF%E6%98%8E-%E9%A6%99%E6%B8%AF-06

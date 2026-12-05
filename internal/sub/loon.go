@@ -29,7 +29,21 @@ import (
 //     NOT emitted: the doc says Trojan defaults to TLS and "uses
 //     REALITY when a REALITY public key is set", and the example
 //     omits it. Unlike Surge, Loon supports Trojan + REALITY, so
-//     Trojan nodes are rendered, not omitted.
+//     Trojan + REALITY nodes are rendered, not omitted. Trojan +
+//     TLS renders the same line without public-key / short-id /
+//     tls-profile — plain TLS on the panel domain's certificate.
+//   - VMess: `Name =
+//     VMess,server,port,aes-128-gcm,"UUID",transport=tcp,alterId=0,udp=true`
+//     (the VMess example); WS uses `transport=ws` and adds
+//     `path=...,host=...`. alterId=0 is the AEAD form (Xray
+//     alterId 0, ADR-014 §2).
+//   - Hysteria2: `Name =
+//     Hysteria2,server,port,"password",sni=...,alpn="h3",udp=true`.
+//   - TUIC: Loon's single-node documentation lists no TUIC
+//     protocol (SS/SSR/VMess/VLESS/Trojan/HTTP/HTTPS/WireGuard/
+//     Hysteria2 only), so a TUIC node is OMITTED with a comment,
+//     like Trojan + REALITY in Surge — emitting a line Loon
+//     cannot parse would break the whole profile.
 //   - Shadowsocks: `Name =
 //     Shadowsocks,server,port,method,"password",udp=true`. The
 //     SS2022 combined `serverKey:userKey` password (ADR-009 §3) is
@@ -68,18 +82,48 @@ func RenderLoon(nodes []Node) (string, error) {
 			fmt.Fprintf(&b, "%s = VLESS,%s,%d,\"%s\",%s\n",
 				name, n.Address, n.Port, iniQuoted(n.UUID), strings.Join(params, ","))
 			names = append(names, name)
+		case "vmess":
+			var params []string
+			if vmessNetwork(n) == "ws" {
+				params = append(params, "transport=ws")
+			} else {
+				params = append(params, "transport=tcp")
+			}
+			params = append(params, "alterId=0")
+			if vmessNetwork(n) == "ws" {
+				params = append(params, "path="+vmessWSPath(n))
+				if n.WSHost != "" {
+					params = append(params, "host="+n.WSHost)
+				}
+			}
+			params = append(params, "udp=true")
+			fmt.Fprintf(&b, "%s = VMess,%s,%d,%s,\"%s\",%s\n",
+				name, n.Address, n.Port, vmessCipher(n), iniQuoted(n.UUID), strings.Join(params, ","))
+			names = append(names, name)
+		case "hysteria2":
+			fmt.Fprintf(&b, "%s = Hysteria2,%s,%d,\"%s\",sni=%s,alpn=\"h3\",udp=true\n",
+				name, n.Address, n.Port, iniQuoted(n.Password), n.SNI)
+			names = append(names, name)
+		case "tuic":
+			// No TUIC in Loon (see the doc comment above): omit the
+			// node, say why, keep the group consistent.
+			fmt.Fprintf(&b, "# %s (tuic): omitted — Loon does not support TUIC.\n", name)
 		case "trojan":
 			var params []string
 			params = append(params, "transport=tcp")
-			params = append(params, `public-key="`+iniQuoted(n.PublicKey)+`"`)
-			if n.ShortID != "" {
-				params = append(params, "short-id="+n.ShortID)
+			if n.Security == "reality" {
+				params = append(params, `public-key="`+iniQuoted(n.PublicKey)+`"`)
+				if n.ShortID != "" {
+					params = append(params, "short-id="+n.ShortID)
+				}
 			}
 			if n.SNI != "" {
 				params = append(params, "sni="+n.SNI)
 			}
-			if fp := loonFingerprint(n.Fingerprint); fp != "" {
-				params = append(params, "tls-profile="+fp)
+			if n.Security == "reality" {
+				if fp := loonFingerprint(n.Fingerprint); fp != "" {
+					params = append(params, "tls-profile="+fp)
+				}
 			}
 			params = append(params, "udp=true")
 			fmt.Fprintf(&b, "%s = Trojan,%s,%d,\"%s\",%s\n",

@@ -12,9 +12,9 @@
 
 | 功能 | 3x-UI | MiaomiaoWu X | Qiming 现状 |
 |---|---|---|---|
-| 协议（入站） | 14 种：vmess/vless/trojan/ss/wireguard/hysteria2/http/mixed/tunnel/tun/mtproto/amneziawg/tuic/masque；TUIC、AmneziaWG 为面板内嵌实现 | 13 协议、31 种组合：VLESS/VMess/Trojan/SS/SS2022/SOCKS5/HTTP/Hysteria2/AnyTLS/Miu/Snell/Mieru/WireGuard；AnyTLS/Miu/Snell/Mieru/WireGuard 依赖其内嵌 Xray | 3 种：VLESS/Trojan（REALITY）+ SS |
-| 传输 | tcp/kcp/ws/grpc/httpupgrade/xhttp/hysteria/xdrive/masque | TCP/WS/gRPC/XHTTP（含上下行分离）/UDP | 仅 TCP |
-| 安全层 | TLS/REALITY/无；flow 含 xtls-rprx-vision | REALITY/TLS/Vision/ENC/无 | 仅 REALITY（Trojan 无 TLS，见 ADR-009） |
+| 协议（入站） | 14 种：vmess/vless/trojan/ss/wireguard/hysteria2/http/mixed/tunnel/tun/mtproto/amneziawg/tuic/masque；TUIC、AmneziaWG 为面板内嵌实现 | 13 协议、31 种组合：VLESS/VMess/Trojan/SS/SS2022/SOCKS5/HTTP/Hysteria2/AnyTLS/Miu/Snell/Mieru/WireGuard；AnyTLS/Miu/Snell/Mieru/WireGuard 依赖其内嵌 Xray | 5 种：VLESS/Trojan（REALITY 与 TLS）+ SS + VMess（TCP/WS）+ Hysteria2；TUIC 订阅已就绪、服务端被 Xray-core 阻塞（见 ADR-014 §5） |
+| 传输 | tcp/kcp/ws/grpc/httpupgrade/xhttp/hysteria/xdrive/masque | TCP/WS/gRPC/XHTTP（含上下行分离）/UDP | TCP / WS（VMess）/ UDP（Hysteria2） |
+| 安全层 | TLS/REALITY/无；flow 含 xtls-rprx-vision | REALITY/TLS/Vision/ENC/无 | REALITY + TLS（面板域名 ACME 证书，证书分发见 ADR-014 §4） |
 | 入站管理 UX | 单弹窗表单（非向导）；端口默认 10000–60000 随机；UUID 服务端生成；Trojan 密码自动生成；REALITY 目标扫描弹窗、shortId/spiderX 随机按钮；备注自动生成 | 两步向导（选服务器→配参数，协议/传输/安全层按钮）；简易模式端口/UUID/密码/REALITY 密钥对全自动生成；REALITY 域名池自动探测最低延迟；JSON 右侧实时预览 | 简易模式已对齐大半（自动密钥/shortId、端口预检、dest 探测）；无随机端口默认、无 spiderX、无目标扫描弹窗 |
 | 入站列表信息 | 备注/协议/端口/客户端数与邮箱清单/上下行/总流量/实时速率/到期/在线状态/启用开关 | 标签/协议/端口/用户数、行内改名/路由/中转组/TCPing/查看 Clash 配置/复制 URI/临时订阅/删除、拖动排序 | 协议/端口/客户端数/同步状态/启用开关；无流量、延迟、在线状态列 |
 | 入站行内操作 | 编辑、导出、订阅导出、查看信息、复制 JSON、重置流量、克隆、移动到其他节点、挂接/解挂客户端、加入分组、删除全部客户端 | 同上 + 生成临时订阅、创建中转组、节点路由 | 复制链接、ping、节点开关、软删除；无克隆、无移动、无重置流量 |
@@ -22,7 +22,7 @@
 | WARP/分流 | WARP 注册/换 IP 定时任务、PIA、NordVPN、出站代理链 | （未在文档中确认同等能力） | 无 |
 | 用户与套餐 | 无独立 Plan 模型；客户端分组 + 单客户端配额/到期/重置周期（日/周/月/日历续期）；IP 数限制（Fail2ban）、HWID 限制 | 套餐：流量配额、有效期、节点范围、方向倍率×节点倍率、限速、连接数；一个用户可绑多个套餐实例；到期自动摘凭据、超额 1–2 分钟摘凭据、续费视图一键 +30/+60/+90 | 用户+套餐模型有；套餐无 PATCH/DELETE/单查；到期/超限按需判定、无定时扫描器；流量统计表存在但**生产者缺失**（RecordTraffic 无调用方，超限判定恒为 0）；无续费视图、无限速 |
 | 流量统计 | 按入站/客户端/出站三级统计，周期重置定时任务 | 流量信息页：服务器/节点/用户三视图；计费公式（原始上下行×方向倍率×节点倍率）；服务器实时速率 | 只有表结构，无采集、无展示 |
-| 订阅格式 | 原始 URI、JSON、Clash、Mihomo、Clash-Legacy、Loon、Shadowrocket、Happ、Incy、WireGuard 设备配置；按 User-Agent 自动识别；可配备注模板/规则/远程 DNS；自定义模板；订阅负载均衡 | 10–12+ 种：Clash/ClashMeta、Surge、Loon、QX、Shadowrocket、SingBox、Stash、Surfboard、V2Ray、Egern；订阅生成页（选节点→规则模板→预览→保存）；临时订阅（限次限时）；导入外部节点/订阅（定时同步）、聚合订阅 | 3 种：Clash / SingBox / 通用链接 |
+| 订阅格式 | 原始 URI、JSON、Clash、Mihomo、Clash-Legacy、Loon、Shadowrocket、Happ、Incy、WireGuard 设备配置；按 User-Agent 自动识别；可配备注模板/规则/远程 DNS；自定义模板；订阅负载均衡 | 10–12+ 种：Clash/ClashMeta、Surge、Loon、QX、Shadowrocket、SingBox、Stash、Surfboard、V2Ray、Egern；订阅生成页（选节点→规则模板→预览→保存）；临时订阅（限次限时）；导入外部节点/订阅（定时同步）、聚合订阅 | 5 种：Clash / SingBox / 通用链接 / Surge / Loon（含 VMess、Hysteria2、TUIC、Trojan+TLS；Surge 省 Trojan+REALITY，Loon 省 TUIC）；临时订阅已做 |
 | 节点监控与测速 | 服务器状态（CPU/内存/Swap/磁盘/IO/Xray 版本）、Xray 日志查看、节点心跳/流量同步、入站实时速率、出站探测、Balancer Observatory、隧道健康监控、REALITY 专项监控 | 节点行 TCPing、测速工作台（PRO，mihomo 实测下行+延迟，可回看历史）、家用测速端（反向 WSS）、外部节点每 5 分钟真连探测、流量信息页 KPI | 健康检查 + 入站 ping + dest 探测；探针页未做（probe.go 仅接口）；无延迟采集、无测速页 |
 | 安全 | 会话+CSRF、登录限流、TOTP 2FA、API Token（SHA-256 存储、scope 分级）、节点 mTLS、Fail2ban、请求体上限、安全响应头 | 账号密码 + 2FA（TOTP）+ Cloudflare Turnstile、登录限流（60 分钟 5 次锁 60 分钟）、加密客户端通道（/api/secure/*）、三种令牌（会话/API/订阅）、安全日志 | bcrypt + 会话 cookie、登录限流、订阅/Agent token 哈希存储、审计日志**只写不查**（无查看接口与页面）；无 2FA、无 IP 白名单 |
 | 多服务器 | 多节点：克隆/移动入站到其他节点、节点心跳/流量同步、节点间 mTLS、SQLite 或 PostgreSQL | Master-Agent：WS（推荐）/HTTP/Pull/Auto 四种连接模式；一键安装脚本、Agent 一键升级、内联/外置 Xray 两种模式、分享服务器 | Master-Agent：WS 主 + HTTP 拉取兜底；服务器注册/吊销/删除、在线/离线 90s 判定；无克隆/移动入站到其他节点、无 Agent 一键升级 |
@@ -45,7 +45,7 @@
 6. **流量采集（Xray stats API）+ 展示**：接 Xray stats 接口做生产者，入站列表与用户详情展示流量；超限判定随之真正生效。约 2–3 天。
 7. **订阅格式扩展**：Surge、Loon（再往后 QX/Shadowrocket/Stash）。每个格式一个渲染器 + golden 文件，约 1 天/个。
 8. **临时订阅**：限次/限时订阅 token，用完或过期自动失效。约 1 天。
-9. **协议扩展**：VMess、Hysteria2、TUIC（各约 1–2 天）；Trojan+TLS 需证书分发子系统（约 2–3 天，见 ADR-009）。
+9. **协议扩展**：VMess、Hysteria2、Trojan+TLS 已交付（见 ADR-014）；TUIC 服务端被 Xray-core 阻塞（无 TUIC 入站），订阅渲染已就绪、待 sidecar 子系统。
 10. **探针页**：主机指标（CPU/内存/磁盘）+ 节点延迟采集与展示。约 2 天。
 11. **节点分组 UI**：`nodes.group_id` 字段已存在，补分组管理与订阅过滤。约 1 天。
 

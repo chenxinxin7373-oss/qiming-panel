@@ -1,0 +1,21 @@
+{
+  "version": 3,
+  "outbounds": [
+    {
+      "type": "tuic",
+      "tag": "启明-香港-08",
+      "server": "example.com",
+      "server_port": 8448,
+      "uuid": "33333333-4444-5555-6666-777777777777",
+      "password": "test-tuic-password",
+      "tls": {
+        "enabled": true,
+        "server_name": "panel.example.com",
+        "alpn": [
+          "h3"
+        ]
+      },
+      "congestion_control": "bbr"
+    }
+  ]
+}

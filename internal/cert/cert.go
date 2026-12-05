@@ -170,9 +170,25 @@ type Manager struct {
 	cfg    Config
 	m      *autocert.Manager
 	record func(cert core.Certificate) // optional: persist newly issued certs
+	// onChange, when set, is called (in a goroutine, best-effort)
+	// whenever a NEW leaf certificate is served for the first time —
+	// a fresh issuance or a renewal. The Master uses it to export
+	// the certificate to the TLS inbounds and mark them pending
+	// (internal/certdist, ADR-014 §4). It is never called for a
+	// repeat handshake serving the same leaf.
+	onChange func(domain string)
 
 	mu   sync.Mutex
 	last *issuedCert
+}
+
+// SetOnChange installs the new-certificate hook (see onChange).
+// ForceRenew propagates it to the fresh Manager it builds, so a
+// forced renewal still notifies.
+func (m *Manager) SetOnChange(fn func(domain string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onChange = fn
 }
 
 // hostPolicy allows exactly the configured domain. It strips any port
@@ -286,6 +302,7 @@ func (m *Manager) noteServed(cert *tls.Certificate) {
 	if changed {
 		m.last = &issuedCert{Issuer: issuer, NotAfter: leaf.NotAfter}
 	}
+	onChange := m.onChange
 	m.mu.Unlock()
 	if changed && m.record != nil {
 		rec := core.Certificate{
@@ -293,6 +310,9 @@ func (m *Manager) noteServed(cert *tls.Certificate) {
 			NotAfter: &leaf.NotAfter, ServerIDs: "[]",
 		}
 		go m.record(rec)
+	}
+	if changed && onChange != nil {
+		go onChange(m.cfg.Domain)
 	}
 }
 
@@ -359,6 +379,44 @@ func (m *Manager) cachedLeaf(ctx context.Context) *x509.Certificate {
 	return nil
 }
 
+// ExportPEM returns the current certificate (leaf + chain) and
+// private key PEMs from the autocert cache, for distribution to the
+// TLS inbounds (internal/certdist, ADR-014 §4). The cache entry for
+// a domain holds the private key PEM followed by the certificate
+// chain PEMs; the split is by PEM block type, so an RSA key
+// ("RSA PRIVATE KEY") and an ECDSA key ("EC PRIVATE KEY" /
+// "PRIVATE KEY") are all handled. An error means "no certificate to
+// export" — the caller must not build a TLS desired config without
+// one, or Xray would fail to start on a missing file.
+func (m *Manager) ExportPEM(ctx context.Context) (certPEM, keyPEM []byte, err error) {
+	if m.m.Cache == nil {
+		return nil, nil, errors.New("no certificate cache configured")
+	}
+	data, err := m.m.Cache.Get(ctx, m.cfg.Domain)
+	if err != nil {
+		return nil, nil, fmt.Errorf("no cached certificate for %q: %w", m.cfg.Domain, err)
+	}
+	var certBuf, keyBuf []byte
+	rest := data
+	for len(rest) > 0 {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		raw := pem.EncodeToMemory(block)
+		if block.Type == "CERTIFICATE" {
+			certBuf = append(certBuf, raw...)
+		} else {
+			keyBuf = append(keyBuf, raw...)
+		}
+	}
+	if len(certBuf) == 0 || len(keyBuf) == 0 {
+		return nil, nil, fmt.Errorf("cached certificate for %q is incomplete (missing certificate or key)", m.cfg.Domain)
+	}
+	return certBuf, keyBuf, nil
+}
+
 // ForceRenew forces a fresh issuance for the configured domain: it
 // backs up the cached cert/key, evicts them, and asks autocert to
 // obtain a new certificate. On failure the backed-up entries are
@@ -393,6 +451,11 @@ func (m *Manager) ForceRenew(ctx context.Context) error {
 		m.restoreCache(ctx, cache, saved)
 		return err
 	}
+	// The fresh Manager must notify like this one does: a forced
+	// renewal is exactly the event the TLS inbounds need to hear
+	// about (ADR-014 §4). Its GetCertificate below fires noteServed
+	// on the fresh Manager, which calls this hook.
+	fresh.onChange = m.onChange
 	hello := &tls.ClientHelloInfo{ServerName: m.cfg.Domain}
 	// Call the wrapper (not the inner autocert Manager) so the new
 	// certificate is recorded in memory and in the store.

@@ -18,22 +18,27 @@ type Node struct {
 	Name        string // display name, e.g. "启明-香港-01"
 	Address     string // server address / domain
 	Port        int
-	UUID        string // client credential (vless uuid)
-	Password    string // client credential (trojan / shadowsocks password)
+	UUID        string // client credential (vless / vmess uuid, tuic uuid)
+	Password    string // client credential (trojan / shadowsocks / hysteria2 password, tuic password)
 	Method      string // shadowsocks cipher, e.g. "2022-blake3-aes-256-gcm"
-	Protocol    string // v0.2: "vless", "trojan" or "shadowsocks"
-	Network     string // v0.2: "tcp"
+	Cipher      string // vmess cipher, e.g. "aes-128-gcm" (empty = default)
+	Protocol    string // v0.2: "vless", "trojan", "shadowsocks", "vmess", "hysteria2", "tuic"
+	Network     string // v0.2: "tcp"; vmess: "tcp"/"ws"; hysteria2/tuic: "udp"
 	Flow        string // vless: "xtls-rprx-vision"
-	Security    string // vless/trojan: "reality"; shadowsocks: "" / "none"
-	SNI         string // reality server name
+	Security    string // vless/trojan: "reality"; trojan/hysteria2/tuic: "tls"; vmess: ""
+	SNI         string // reality server name, or the TLS SNI (panel domain) for tls inbounds
 	PublicKey   string // reality public key (pbk)
 	ShortID     string // reality short id (sid)
 	Fingerprint string // e.g. "chrome"
+	WSPath      string // vmess ws path (empty = "/")
+	WSHost      string // vmess ws Host header (empty = none)
 }
 
 // Validate checks the fields a renderer needs, per protocol (v0.2,
-// ADR-009): VLESS needs uuid + reality, Trojan needs password +
-// reality, Shadowsocks needs password + a supported method.
+// ADR-009, ADR-014): VLESS needs uuid + reality, Trojan needs password
+// + reality or TLS, Shadowsocks needs password + a supported method,
+// VMess needs uuid (+ cipher if set), Hysteria2 needs password + TLS,
+// TUIC needs uuid + password + TLS.
 func (n Node) Validate() error {
 	switch n.Protocol {
 	case "vless":
@@ -57,11 +62,17 @@ func (n Node) Validate() error {
 		if n.Password == "" {
 			return fmt.Errorf("sub: missing trojan password")
 		}
-		if n.Security != "reality" {
-			return fmt.Errorf("sub: unsupported security %q (trojan only supports reality)", n.Security)
-		}
-		if n.PublicKey == "" {
-			return fmt.Errorf("sub: missing reality public-key")
+		switch n.Security {
+		case "reality":
+			if n.PublicKey == "" {
+				return fmt.Errorf("sub: missing reality public-key")
+			}
+		case "tls":
+			if n.SNI == "" {
+				return fmt.Errorf("sub: missing tls sni (panel domain)")
+			}
+		default:
+			return fmt.Errorf("sub: unsupported security %q (trojan only supports reality and tls)", n.Security)
 		}
 		return nil
 	case "shadowsocks":
@@ -75,8 +86,55 @@ func (n Node) Validate() error {
 			return fmt.Errorf("sub: %w", err)
 		}
 		return nil
+	case "vmess":
+		if n.Address == "" || n.Port <= 0 || n.Port > 65535 {
+			return fmt.Errorf("sub: invalid address/port %q:%d", n.Address, n.Port)
+		}
+		if n.UUID == "" {
+			return fmt.Errorf("sub: missing uuid")
+		}
+		if n.Network != "" && n.Network != "tcp" && n.Network != "ws" {
+			return fmt.Errorf("sub: unsupported vmess network %q (only tcp and ws are supported)", n.Network)
+		}
+		if n.Cipher != "" {
+			if err := xrayconf.ValidateVMessCipher(n.Cipher); err != nil {
+				return fmt.Errorf("sub: %w", err)
+			}
+		}
+		return nil
+	case "hysteria2":
+		if n.Address == "" || n.Port <= 0 || n.Port > 65535 {
+			return fmt.Errorf("sub: invalid address/port %q:%d", n.Address, n.Port)
+		}
+		if n.Password == "" {
+			return fmt.Errorf("sub: missing hysteria2 password")
+		}
+		if n.Security != "tls" {
+			return fmt.Errorf("sub: unsupported security %q (hysteria2 only supports tls)", n.Security)
+		}
+		if n.SNI == "" {
+			return fmt.Errorf("sub: missing tls sni (panel domain)")
+		}
+		return nil
+	case "tuic":
+		if n.Address == "" || n.Port <= 0 || n.Port > 65535 {
+			return fmt.Errorf("sub: invalid address/port %q:%d", n.Address, n.Port)
+		}
+		if n.UUID == "" {
+			return fmt.Errorf("sub: missing uuid")
+		}
+		if n.Password == "" {
+			return fmt.Errorf("sub: missing tuic password")
+		}
+		if n.Security != "tls" {
+			return fmt.Errorf("sub: unsupported security %q (tuic only supports tls)", n.Security)
+		}
+		if n.SNI == "" {
+			return fmt.Errorf("sub: missing tls sni (panel domain)")
+		}
+		return nil
 	default:
-		return fmt.Errorf("sub: unsupported protocol %q (only vless, trojan and shadowsocks are supported)", n.Protocol)
+		return fmt.Errorf("sub: unsupported protocol %q (only vless, trojan, shadowsocks, vmess, hysteria2 and tuic are supported)", n.Protocol)
 	}
 }
 

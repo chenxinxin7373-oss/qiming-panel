@@ -92,30 +92,33 @@ func (s *SQLiteStore) Migrate(ctx context.Context) error {
 			return err
 		}
 	}
-	// 008 is not a .sql file: widening the inbounds protocol CHECK
-	// needs a table rebuild, and a rebuild cannot run as a .sql
+	// 008 / 011 are not .sql files: widening the inbounds protocol
+	// CHECK needs a table rebuild, and a rebuild cannot run as a .sql
 	// migration here — the runner executes files inside a transaction
 	// on a pooled connection, PRAGMA foreign_keys is a no-op inside
 	// a transaction, and ALTER TABLE RENAME with foreign_keys ON
 	// rewrites the child tables' REFERENCES to the dropped name
-	// (the failure 004 deliberately avoided). The rebuild below runs
+	// (the failure 004 deliberately avoided). The rebuilds below run
 	// on one dedicated connection with foreign_keys OFF, exactly the
 	// procedure SQLite documents for this change.
-	return s.migrateInboundProtocolCheck(ctx)
+	if err := s.widenInboundProtocolCheck(ctx,
+		"008_inbound_protocol_check", "('vless','trojan','shadowsocks')"); err != nil {
+		return err
+	}
+	return s.widenInboundProtocolCheck(ctx,
+		"011_inbound_protocol_check", "('vless','trojan','shadowsocks','vmess','hysteria2')")
 }
 
-// migrateInboundProtocolCheck (008, v0.2, ADR-009) widens the
-// inbounds protocol CHECK from ('vless') to
-// ('vless','trojan','shadowsocks') via the documented table-rebuild
-// procedure: new table -> copy -> drop -> rename, on a single
-// connection with foreign_keys OFF (so the RENAME does not rewrite
-// nodes/clients REFERENCES), with PRAGMA foreign_key_check run
-// inside the transaction before commit. It is a no-op once the
-// version is recorded, and a no-op on a schema that already has the
-// wide CHECK. The version is recorded in schema_migrations like any
-// .sql migration.
-func (s *SQLiteStore) migrateInboundProtocolCheck(ctx context.Context) error {
-	const version = "008_inbound_protocol_check"
+// widenInboundProtocolCheck (008, v0.2, ADR-009; 011, v0.2 P1,
+// ADR-014) widens the inbounds protocol CHECK to targetCheck via the
+// documented table-rebuild procedure: new table -> copy -> drop ->
+// rename, on a single connection with foreign_keys OFF (so the RENAME
+// does not rewrite nodes/clients REFERENCES), with PRAGMA
+// foreign_key_check run inside the transaction before commit. It is
+// a no-op once the version is recorded, and a no-op on a schema that
+// already has the target CHECK. The version is recorded in
+// schema_migrations like any .sql migration.
+func (s *SQLiteStore) widenInboundProtocolCheck(ctx context.Context, version, targetCheck string) error {
 	var applied int
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version).Scan(&applied); err != nil {
@@ -129,14 +132,14 @@ func (s *SQLiteStore) migrateInboundProtocolCheck(ctx context.Context) error {
 		`SELECT sql FROM sqlite_master WHERE type='table' AND name='inbounds'`).Scan(&ddl); err != nil {
 		return err
 	}
-	if !strings.Contains(ddl, "protocol IN ('vless')") {
-		if strings.Contains(ddl, "'trojan'") {
-			// Already widened by another path: record and move on.
-			_, err := s.db.ExecContext(ctx,
-				`INSERT INTO schema_migrations (version) VALUES (?)`, version)
-			return err
-		}
-		return fmt.Errorf("migration 008: unexpected inbounds schema: %s", ddl)
+	if strings.Contains(ddl, "protocol IN "+targetCheck) {
+		// Already widened by another path: record and move on.
+		_, err := s.db.ExecContext(ctx,
+			`INSERT INTO schema_migrations (version) VALUES (?)`, version)
+		return err
+	}
+	if !strings.Contains(ddl, "protocol IN (") {
+		return fmt.Errorf("migration %s: unexpected inbounds schema: %s", version, ddl)
 	}
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
@@ -159,7 +162,7 @@ func (s *SQLiteStore) migrateInboundProtocolCheck(ctx context.Context) error {
 	create := `CREATE TABLE inbounds_new (
 	    id              INTEGER PRIMARY KEY AUTOINCREMENT,
 	    server_id       INTEGER NOT NULL REFERENCES servers(id),
-	    protocol        TEXT NOT NULL DEFAULT 'vless' CHECK (protocol IN ('vless','trojan','shadowsocks')),
+	    protocol        TEXT NOT NULL DEFAULT 'vless' CHECK (protocol IN ` + targetCheck + `),
 	    port            INTEGER NOT NULL,
 	    settings        TEXT NOT NULL DEFAULT '{}',
 	    stream_settings TEXT NOT NULL DEFAULT '{}',
@@ -181,7 +184,7 @@ func (s *SQLiteStore) migrateInboundProtocolCheck(ctx context.Context) error {
 	for _, step := range steps {
 		if _, err := conn.ExecContext(ctx, step); err != nil {
 			rollback()
-			return fmt.Errorf("migration 008: %w", err)
+			return fmt.Errorf("migration %s: %w", version, err)
 		}
 	}
 	// Verify referential integrity before committing: any violation
@@ -189,7 +192,7 @@ func (s *SQLiteStore) migrateInboundProtocolCheck(ctx context.Context) error {
 	rows, err := conn.QueryContext(ctx, `PRAGMA foreign_key_check`)
 	if err != nil {
 		rollback()
-		return fmt.Errorf("migration 008: foreign_key_check: %w", err)
+		return fmt.Errorf("migration %s: foreign_key_check: %w", version, err)
 	}
 	violations := 0
 	for rows.Next() {
@@ -198,14 +201,14 @@ func (s *SQLiteStore) migrateInboundProtocolCheck(ctx context.Context) error {
 	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		rollback()
-		return fmt.Errorf("migration 008: foreign_key_check: %w", err)
+		return fmt.Errorf("migration %s: foreign_key_check: %w", version, err)
 	}
 	if violations > 0 {
 		rollback()
-		return fmt.Errorf("migration 008: foreign_key_check found %d violations, rolled back", violations)
+		return fmt.Errorf("migration %s: foreign_key_check found %d violations, rolled back", version, violations)
 	}
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
-		return fmt.Errorf("migration 008: %w", err)
+		return fmt.Errorf("migration %s: %w", version, err)
 	}
 	// Must use the same dedicated connection: the pool allows only
 	// one open connection and it is still checked out here, so

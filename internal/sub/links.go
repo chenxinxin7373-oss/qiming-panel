@@ -2,13 +2,16 @@ package sub
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
 )
 
 // RenderLink renders one node as a generic URI: vless:// for VLESS,
-// trojan:// for Trojan, ss:// for Shadowsocks (v0.2, ADR-009).
+// vmess:// for VMess (base64 JSON), trojan:// for Trojan,
+// hysteria2:// for Hysteria2, tuic:// for TUIC, ss:// for Shadowsocks
+// (v0.2, ADR-009, ADR-014).
 func RenderLink(n Node) (string, error) {
 	if err := n.Validate(); err != nil {
 		return "", err
@@ -36,14 +39,59 @@ func RenderLink(n Node) (string, error) {
 			Fragment: n.Name,
 		}
 		return u.String(), nil
+	case "vmess":
+		// vmess://BASE64JSON — the de-facto V2Ray format. aid is a
+		// string ("0"), port is a string, tls is "" (plain VMess has
+		// no TLS); the WS path/host ride in path/host.
+		vm := map[string]any{
+			"v": "2", "ps": n.Name, "add": n.Address, "port": fmt.Sprintf("%d", n.Port),
+			"id": n.UUID, "aid": "0", "scy": vmessCipher(n),
+			"net": vmessNetwork(n), "type": "none",
+			"host": n.WSHost, "path": vmessWSPath(n), "tls": "",
+		}
+		raw, err := json.Marshal(vm)
+		if err != nil {
+			return "", err
+		}
+		return "vmess://" + base64.StdEncoding.EncodeToString(raw), nil
+	case "hysteria2":
+		q := url.Values{}
+		q.Set("sni", n.SNI)
+		q.Set("alpn", "h3")
+		u := &url.URL{
+			Scheme:   "hysteria2",
+			User:     url.User(n.Password),
+			Host:     fmt.Sprintf("%s:%d", n.Address, n.Port),
+			RawQuery: q.Encode(),
+			Fragment: n.Name,
+		}
+		return u.String(), nil
+	case "tuic":
+		q := url.Values{}
+		q.Set("congestion_control", "bbr")
+		q.Set("alpn", "h3")
+		q.Set("sni", n.SNI)
+		u := &url.URL{
+			Scheme: "tuic",
+			User:   url.UserPassword(n.UUID, n.Password),
+			Host:   fmt.Sprintf("%s:%d", n.Address, n.Port),
+			RawQuery: q.Encode(),
+			Fragment: n.Name,
+		}
+		return u.String(), nil
 	case "trojan":
 		q := url.Values{}
 		q.Set("security", n.Security)
 		q.Set("sni", n.SNI)
-		q.Set("fp", n.Fingerprint)
-		q.Set("pbk", n.PublicKey)
-		q.Set("sid", n.ShortID)
-		q.Set("support-x25519mlkem768", "true")
+		if n.Security == "reality" {
+			q.Set("fp", n.Fingerprint)
+			q.Set("pbk", n.PublicKey)
+			q.Set("sid", n.ShortID)
+			q.Set("support-x25519mlkem768", "true")
+		}
+		// TLS (security == "tls") carries no reality parameters:
+		// the certificate is the panel domain's, trusted by the
+		// system roots.
 		q.Set("type", n.Network)
 		u := &url.URL{
 			Scheme:   "trojan",

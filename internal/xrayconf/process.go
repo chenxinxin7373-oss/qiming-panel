@@ -159,27 +159,82 @@ func (pm *ProcessManager) Restart() error {
 // Probe dials each inbound port on localhost until all answer or the
 // timeout expires. It also requires the managed process to be alive.
 func (pm *ProcessManager) Probe(ports []int, timeout time.Duration) error {
+	listeners := make([]Listener, 0, len(ports))
+	for _, p := range ports {
+		listeners = append(listeners, Listener{Port: p, Network: "tcp"})
+	}
+	return pm.ProbeListeners(listeners, timeout)
+}
+
+// ProbeListeners is Probe with per-listener networks (ADR-014 §3): a
+// TCP listener is dialled; a UDP listener is checked against the
+// kernel's bound UDP sockets (/proc/net/udp, /proc/net/udp6) — a UDP
+// dial "succeeds" even when nothing listens, so dialling proves
+// nothing, while the bind table proves Xray actually holds the port.
+// A failed bind makes `xray run` exit inside StartGrace anyway, so
+// the probe is the second check, not the only one.
+func (pm *ProcessManager) ProbeListeners(listeners []Listener, timeout time.Duration) error {
 	if !pm.IsRunning() {
 		return fmt.Errorf("xrayconf: probe failed: xray process is not running")
 	}
 	deadline := time.Now().Add(timeout)
-	for _, port := range ports {
+	for _, l := range listeners {
 		ok := false
 		for time.Now().Before(deadline) {
-			conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 500*time.Millisecond)
-			if err == nil {
+			if l.Network == "udp" {
+				if udpPortBound(l.Port) {
+					ok = true
+					break
+				}
+			} else if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", l.Port), 500*time.Millisecond); err == nil {
 				conn.Close()
 				ok = true
 				break
 			}
 			if !pm.IsRunning() {
-				return fmt.Errorf("xrayconf: probe failed: xray process died while probing port %d", port)
+				return fmt.Errorf("xrayconf: probe failed: xray process died while probing port %d", l.Port)
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
 		if !ok {
-			return fmt.Errorf("xrayconf: probe failed: port %d did not accept a connection within %s", port, timeout)
+			return fmt.Errorf("xrayconf: probe failed: port %d (%s) did not answer within %s", l.Port, l.Network, timeout)
 		}
 	}
 	return nil
+}
+
+// udpPortBound reports whether any socket is bound to the UDP port
+// on this host, by reading the kernel's UDP tables. /proc/net/udp
+// lines are "sl local_address rem_address st ...", where
+// local_address is hex IP:hex port and st 07 is a bound socket
+// (UDP has no LISTEN state — a bound socket shows 07). IPv6 binds
+// appear in /proc/net/udp6 with the same layout. A missing table
+// (non-Linux) means "not bound" — the caller then fails the probe
+// instead of passing it silently.
+func udpPortBound(port int) bool {
+	for _, path := range []string{"/proc/net/udp", "/proc/net/udp6"} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 4 {
+				continue
+			}
+			local := fields[1]
+			i := strings.LastIndex(local, ":")
+			if i < 0 {
+				continue
+			}
+			p, err := strconv.ParseInt(local[i+1:], 16, 32)
+			if err != nil {
+				continue
+			}
+			if int(p) == port {
+				return true
+			}
+		}
+	}
+	return false
 }

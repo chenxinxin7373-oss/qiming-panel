@@ -26,11 +26,25 @@ import (
 //     ws-headers plus the shared TLS parameters (sni,
 //     skip-cert-verify, client-cert) — no REALITY parameters at
 //     all. The manual's Policies Overview states share links are
-//     rejected for "REALITY outside VLESS". Qiming's Trojan is
-//     REALITY-only (ADR-009 §1), so a Trojan node has no valid
-//     Surge form: it is OMITTED from the output with a comment
-//     saying so, rather than emitted as plain-TLS Trojan (which
-//     would handshake against the REALITY decoy site and fail).
+//     rejected for "REALITY outside VLESS". Qiming's Trojan +
+//     REALITY (ADR-009 §1) therefore has no valid Surge form: it
+//     is OMITTED from the output with a comment saying so, rather
+//     than emitted as plain-TLS Trojan (which would handshake
+//     against the REALITY decoy site and fail). Trojan + TLS
+//     (ADR-014 §4) is plain TLS and renders normally:
+//     `Name = trojan, host, port, password=..., sni=...`.
+//   - VMess (VMess page): `Name = vmess, host, port,
+//     username=<uuid>, vmess-aead=true,
+//     encrypt-method=aes-128-gcm`; WS adds `ws=true,
+//     ws-path=<path>, ws-headers=Host:<host>`. `vmess-aead=true`
+//     is the AEAD switch (alterId=0 in Xray terms); the cipher
+//     rides in encrypt-method.
+//   - Hysteria2 (Hysteria2 page): `Name = hysteria2, host, port,
+//     password=..., sni=..., udp-relay=true`. No obfuscation or
+//     port-hopping parameters — Qiming does not use them (ADR-014
+//     §3).
+//   - TUIC (TUIC page, v5): `Name = tuic-v5, host, port,
+//     uuid=<uuid>, password=..., alpn=h3, sni=...`.
 //   - Shadowsocks (Shadowsocks page): `Name = ss, host, port,
 //     encrypt-method=<method>, password=<password>, udp-relay=true`.
 //     For SS2022 the manual explicitly blesses the multi-user form
@@ -67,7 +81,35 @@ func RenderSurge(nodes []Node) (string, error) {
 			}
 			fmt.Fprintf(&b, "%s = vless, %s, %d, %s\n", name, n.Address, n.Port, strings.Join(params, ", "))
 			names = append(names, name)
+		case "vmess":
+			var params []string
+			params = append(params, "username="+iniValue(n.UUID))
+			if vmessNetwork(n) == "ws" {
+				params = append(params, "ws=true")
+				params = append(params, "ws-path="+iniValue(vmessWSPath(n)))
+				if n.WSHost != "" {
+					params = append(params, "ws-headers="+iniValue("Host:"+n.WSHost))
+				}
+			}
+			params = append(params, "vmess-aead=true")
+			params = append(params, "encrypt-method="+iniValue(vmessCipher(n)))
+			fmt.Fprintf(&b, "%s = vmess, %s, %d, %s\n", name, n.Address, n.Port, strings.Join(params, ", "))
+			names = append(names, name)
+		case "hysteria2":
+			fmt.Fprintf(&b, "%s = hysteria2, %s, %d, password=%s, sni=%s, udp-relay=true\n",
+				name, n.Address, n.Port, iniValue(n.Password), iniValue(n.SNI))
+			names = append(names, name)
+		case "tuic":
+			fmt.Fprintf(&b, "%s = tuic-v5, %s, %d, uuid=%s, password=%s, alpn=h3, sni=%s\n",
+				name, n.Address, n.Port, iniValue(n.UUID), iniValue(n.Password), iniValue(n.SNI))
+			names = append(names, name)
 		case "trojan":
+			if n.Security == "tls" {
+				fmt.Fprintf(&b, "%s = trojan, %s, %d, password=%s, sni=%s\n",
+					name, n.Address, n.Port, iniValue(n.Password), iniValue(n.SNI))
+				names = append(names, name)
+				break
+			}
 			// No valid Surge form (see the doc comment above): omit
 			// the node, say why, keep the group consistent.
 			fmt.Fprintf(&b, "# %s (trojan): omitted — Surge does not support Trojan + REALITY (REALITY works with VLESS only).\n", name)

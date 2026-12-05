@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/certdist"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 )
@@ -99,6 +100,44 @@ func (s *Server) ensureSS2022ClientKey(ctx context.Context, c *core.Client, meth
 	c.Password = key
 	return key, nil
 }
+// tlsSpecForInbound resolves the TLS parameters for a TLS inbound
+// (Trojan + TLS, Hysteria2, ADR-014 §4): the panel domain — an empty
+// stored serverName means the panel domain, anything else must equal
+// it (custom domains are not supported yet) — and the certificate
+// paths: absolute on the local server (the Master knows its config
+// dir), relative "certs/<domain>.crt" on a remote one (the Agent
+// resolves them against its own config dir at apply time, and the
+// Master pushes the bundle with the command). For a local inbound
+// it also ensures the exported files exist (see
+// ensureTLSCertFiles): the desired build owns the local files, so a
+// rebuild after a renewal restores them before the apply.
+func (s *Server) tlsSpecForInbound(ctx context.Context, in *core.Inbound, stream inboundStreamJSON) (xrayconf.TLSSpec, error) {
+	domain := s.panelTLSDomain()
+	if domain == "" {
+		return xrayconf.TLSSpec{}, fmt.Errorf("TLS inbound requires ACME: no panel-domain certificate is available (enable ACME first)")
+	}
+	serverName := stream.TLS.ServerName
+	if serverName == "" {
+		serverName = domain
+	}
+	if serverName != domain {
+		return xrayconf.TLSSpec{}, fmt.Errorf("only the panel domain %q is supported for TLS inbounds (custom domains are not supported yet)", domain)
+	}
+	sv, err := s.Store.GetServerByID(ctx, in.ServerID)
+	if err != nil {
+		return xrayconf.TLSSpec{}, err
+	}
+	if isLocalServer(sv) {
+		if err := s.ensureTLSCertFiles(ctx, domain); err != nil {
+			return xrayconf.TLSSpec{}, err
+		}
+		crt, key := certdist.CertFilePaths(s.xrayConfigDir, domain)
+		return xrayconf.TLSSpec{ServerName: domain, CertFile: crt, KeyFile: key}, nil
+	}
+	crt, key := certdist.CertFileName(domain)
+	return xrayconf.TLSSpec{ServerName: domain, CertFile: crt, KeyFile: key}, nil
+}
+
 // inbound, merging the active clients from the clients table into
 // settings.clients. It returns empty=true with the canonical empty
 // config (ADR-003) when the inbound is disabled or has no active
@@ -108,20 +147,24 @@ func (s *Server) ensureSS2022ClientKey(ctx context.Context, c *core.Client, meth
 // unbuildable config errors: unknown inbound, unsupported protocol,
 // or unparseable settings / stream_settings.
 //
-// The credential merged in depends on the protocol (ADR-009): VLESS
-// takes the client's uuid (+ the flow template from stored settings),
-// Trojan and Shadowsocks take the client's password; Shadowsocks
+// The credential merged in depends on the protocol (ADR-009,
+// ADR-014): VLESS and VMess take the client's uuid (VMess + the
+// cipher from stored settings, default aes-128-gcm), Trojan,
+// Shadowsocks and Hysteria2 take the client's password; Shadowsocks
 // additionally takes the method (+ the server key for SS2022) from
-// the inbound's stored settings.
+// the inbound's stored settings. Trojan + TLS and Hysteria2 also
+// take the panel-domain TLS parameters (tlsSpecForInbound) — the
+// certificate paths, never the certificate itself, which travels
+// through the distribution, not the config.
 func (s *Server) desiredConfigForInbound(ctx context.Context, inboundID int64) ([]byte, *core.Inbound, bool, error) {
 	in, err := s.Store.GetInboundByID(ctx, inboundID)
 	if err != nil {
 		return nil, nil, false, err
 	}
 	switch in.Protocol {
-	case "vless", "trojan", "shadowsocks":
+	case "vless", "trojan", "shadowsocks", "vmess", "hysteria2":
 	default:
-		return nil, nil, false, fmt.Errorf("unsupported protocol %q (only vless, trojan and shadowsocks are supported)", in.Protocol)
+		return nil, nil, false, fmt.Errorf("unsupported protocol %q (only vless, trojan, shadowsocks, vmess and hysteria2 are supported)", in.Protocol)
 	}
 	if !in.Enabled {
 		return xrayconf.EmptyConfig(), in, true, nil
@@ -178,6 +221,27 @@ func (s *Server) desiredConfigForInbound(ctx context.Context, inboundID int64) (
 		}
 		return cfg, in, false, nil
 	case "trojan":
+		if stream.Security == "tls" {
+			tlsSpec, err := s.tlsSpecForInbound(ctx, in, stream)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			entries := make([]xrayconf.TrojanClientEntry, 0, len(active))
+			for i := range active {
+				password, err := s.ensureClientPassword(ctx, &active[i])
+				if err != nil {
+					return nil, nil, false, err
+				}
+				entries = append(entries, xrayconf.TrojanClientEntry{Password: password, Email: active[i].UUID})
+			}
+			cfg, err := xrayconf.GenerateTrojanTLS(xrayconf.TrojanTLSSpec{
+				Port: in.Port, Tag: xrayconf.InboundTag(in.ID), Clients: entries, TLS: tlsSpec,
+			})
+			if err != nil {
+				return nil, nil, false, err
+			}
+			return cfg, in, false, nil
+		}
 		entries := make([]xrayconf.TrojanClientEntry, 0, len(active))
 		for i := range active {
 			password, err := s.ensureClientPassword(ctx, &active[i])
@@ -194,6 +258,40 @@ func (s *Server) desiredConfigForInbound(ctx context.Context, inboundID int64) (
 				Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
 				PublicKey: r.PublicKey, ShortID: r.ShortID, Fingerprint: fingerprint,
 			},
+		})
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return cfg, in, false, nil
+	case "vmess":
+		entries := make([]xrayconf.VMessClientEntry, 0, len(active))
+		for _, c := range active {
+			entries = append(entries, xrayconf.VMessClientEntry{ID: c.UUID, Email: c.UUID})
+		}
+		cfg, err := xrayconf.GenerateVMess(xrayconf.VMessSpec{
+			Port: in.Port, Tag: xrayconf.InboundTag(in.ID), Clients: entries,
+			Network: stream.Network, WSPath: stream.WS.Path, WSHost: stream.WS.Headers.Host,
+			Cipher: settings.Security,
+		})
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return cfg, in, false, nil
+	case "hysteria2":
+		tlsSpec, err := s.tlsSpecForInbound(ctx, in, stream)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		entries := make([]xrayconf.Hysteria2ClientEntry, 0, len(active))
+		for i := range active {
+			password, err := s.ensureClientPassword(ctx, &active[i])
+			if err != nil {
+				return nil, nil, false, err
+			}
+			entries = append(entries, xrayconf.Hysteria2ClientEntry{Password: password, Email: active[i].UUID})
+		}
+		cfg, err := xrayconf.GenerateHysteria2(xrayconf.Hysteria2Spec{
+			Port: in.Port, Tag: xrayconf.InboundTag(in.ID), Clients: entries, TLS: tlsSpec,
 		})
 		if err != nil {
 			return nil, nil, false, err

@@ -61,6 +61,13 @@ type Server struct {
 	// endpoint shells out to it for `xray x25519`; "" means "xray" on
 	// PATH (xrayconf.GenerateRealityKeypair applies the same default).
 	xrayBin string
+	// xrayConfigDir is the local node's Xray config dir (set by main
+	// from -xray-config-dir / QIMING_XRAY_CONFIG_DIR, default
+	// <data-dir>/xray). The TLS certificate distribution writes the
+	// panel-domain certificate to <xrayConfigDir>/certs/
+	// (internal/api/tls.go, ADR-014 §4); "" means "not configured"
+	// and a TLS desired build fails instead of writing nowhere.
+	xrayConfigDir string
 	// reservedPorts maps a port the Master process itself listens on
 	// to a human-readable label ("面板 HTTPS 端口" etc.), set by main
 	// from the configured listen addresses (-addr / QIMING_TLS_ADDR /
@@ -99,6 +106,10 @@ func (s *Server) SetCertCacheDir(dir string) { s.certCacheDir = dir }
 // SetXrayBin records the Master's xray-core binary path (simple-mode
 // REALITY keypair generation shells out to it).
 func (s *Server) SetXrayBin(bin string) { s.xrayBin = bin }
+
+// SetXrayConfigDir records the local node's Xray config dir (the
+// live config.json and the certs/ distribution dir live there).
+func (s *Server) SetXrayConfigDir(dir string) { s.xrayConfigDir = dir }
 
 // SetReservedPorts records the Master's own listen ports (port ->
 // label, e.g. 8443 -> "面板 HTTPS 端口"), from the configured listen
@@ -622,13 +633,16 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 			continue
 		}
 		switch in.Protocol {
-		case "vless", "trojan", "shadowsocks":
+		case "vless", "trojan", "shadowsocks", "vmess", "hysteria2", "tuic":
 		default:
 			continue
 		}
 		var settings struct {
 			Method   string `json:"method"`
 			Password string `json:"password"`
+			// Security is the VMess cipher (top-level in the stored
+			// template, ADR-014 §2).
+			Security string `json:"security"`
 			Clients  []struct {
 				ID   string `json:"id"`
 				Flow string `json:"flow"`
@@ -644,6 +658,15 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 				ShortID     string   `json:"shortId"`
 				Fingerprint string   `json:"fingerprint"`
 			} `json:"realitySettings"`
+			WS struct {
+				Path    string `json:"path"`
+				Headers struct {
+					Host string `json:"Host"`
+				} `json:"headers"`
+			} `json:"wsSettings"`
+			TLS struct {
+				ServerName string `json:"serverName"`
+			} `json:"tlsSettings"`
 		}
 		if err := json.Unmarshal([]byte(in.Settings), &settings); err != nil {
 			continue
@@ -666,22 +689,31 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 		if sv, err := s.Store.GetServerByID(ctx, in.ServerID); err == nil && sv != nil {
 			address = sv.DialAddress()
 		}
+		network := stream.Network
+		if network == "" {
+			network = "tcp"
+		}
 		node := sub.Node{
 			Name:        name,
 			Address:     address,
 			Port:        in.Port,
 			Protocol:    in.Protocol,
-			Network:     stream.Network,
+			Network:     network,
 			Security:    stream.Security,
 			SNI:         sni,
 			PublicKey:   stream.Reality.PublicKey,
 			ShortID:     stream.Reality.ShortID,
 			Fingerprint: stream.Reality.Fingerprint,
+			WSPath:      stream.WS.Path,
+			WSHost:      stream.WS.Headers.Host,
 		}
-		// The credential depends on the protocol (ADR-009): uuid for
-		// VLESS, password for Trojan / Shadowsocks. An SS2022 key is
-		// ensured (never regenerated when valid) so the subscription
-		// and the live config agree.
+		// The credential depends on the protocol (ADR-009, ADR-014):
+		// uuid for VLESS / VMess (VMess + the cipher from stored
+		// settings), password for Trojan / Shadowsocks / Hysteria2,
+		// uuid + password for TUIC. An SS2022 key is ensured (never
+		// regenerated when valid) so the subscription and the live
+		// config agree. The SNI for a TLS inbound is the panel
+		// domain (an empty stored serverName means the panel domain).
 		switch in.Protocol {
 		case "vless":
 			node.UUID = c.UUID
@@ -691,12 +723,53 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 					node.Flow = cl.Flow
 				}
 			}
+		case "vmess":
+			node.UUID = c.UUID
+			node.Cipher = settings.Security
+			if node.Cipher == "" {
+				node.Cipher = xrayconf.DefaultVMessCipher
+			}
 		case "trojan":
 			password, err := s.ensureClientPassword(ctx, &c)
 			if err != nil {
 				return nil, err
 			}
 			node.Password = password
+			if stream.Security == "tls" {
+				node.SNI = stream.TLS.ServerName
+				if node.SNI == "" {
+					node.SNI = s.panelTLSDomain()
+				}
+				node.PublicKey = ""
+				node.ShortID = ""
+			}
+		case "hysteria2":
+			password, err := s.ensureClientPassword(ctx, &c)
+			if err != nil {
+				return nil, err
+			}
+			node.Password = password
+			node.Network = "udp"
+			node.SNI = stream.TLS.ServerName
+			if node.SNI == "" {
+				node.SNI = s.panelTLSDomain()
+			}
+		case "tuic":
+			// Dormant until the TUIC sidecar lands (ADR-014 §5):
+			// no TUIC inbound can exist yet, so this branch never
+			// runs — it is here so the subscription half is complete
+			// the day creation opens.
+			password, err := s.ensureClientPassword(ctx, &c)
+			if err != nil {
+				return nil, err
+			}
+			node.UUID = c.UUID
+			node.Password = password
+			node.Network = "udp"
+			node.SNI = stream.TLS.ServerName
+			if node.SNI == "" {
+				node.SNI = s.panelTLSDomain()
+			}
 		case "shadowsocks":
 			node.Method = settings.Method
 			if xrayconf.IsSS2022Method(settings.Method) {

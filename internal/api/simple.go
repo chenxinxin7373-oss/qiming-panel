@@ -54,25 +54,39 @@ func (s *Server) handleGenerateRealityKeypair(w http.ResponseWriter, r *http.Req
 
 type createSimpleInboundRequest struct {
 	ServerID    int64  `json:"server_id"`
-	Protocol    string `json:"protocol"` // vless (default), trojan, shadowsocks
+	Protocol    string `json:"protocol"` // vless (default), trojan, shadowsocks, vmess, hysteria2
 	Port        int    `json:"port"`     // 0 = default 443
 	Name        string `json:"name"`
-	Dest        string `json:"dest"` // host or host:port, e.g. www.microsoft.com (vless/trojan)
+	Dest        string `json:"dest"` // host or host:port, e.g. www.microsoft.com (vless/trojan+reality)
 	Fingerprint string `json:"fingerprint"`
 	PrivateKey  string `json:"private_key"` // both or neither; neither = auto-generate
 	PublicKey   string `json:"public_key"`
 	ShortID     string `json:"short_id"` // empty = auto-generate
 	Method      string `json:"method"`   // shadowsocks method, empty = default
+	// Security selects the trojan variant: "reality" (default) or
+	// "tls" (Trojan + TLS, panel-domain certificate — needs ACME).
+	Security string `json:"security"`
+	// Network selects the vmess transport: "tcp" (default) or "ws".
+	Network string `json:"network"`
+	// WSPath / WSHost are the vmess WebSocket path and Host header
+	// (ws only; empty path defaults to /vmess, empty host omits the
+	// header).
+	WSPath string `json:"ws_path"`
+	WSHost string `json:"ws_host"`
 }
 
 // POST /inbounds/simple — create an inbound from plain fields, no
 // JSON and no command line. The protocol selects the template
-// (ADR-009): vless and trojan share the VLESS + REALITY + TCP +
-// Vision shape (trojan only swaps the credential from uuid to
-// password); shadowsocks takes a method and gets its server key
-// auto-generated for SS2022. Keys and shortId are auto-generated
-// when omitted; the port defaults to 443. The built settings/stream
-// go through the exact same validation and persistence as the expert
+// (ADR-009, ADR-014): vless and trojan share the VLESS + REALITY +
+// TCP + Vision shape (trojan only swaps the credential from uuid to
+// password); trojan with security=tls is Trojan + TLS on the panel
+// domain's ACME certificate (needs ACME, no dest, no keypair);
+// shadowsocks takes a method and gets its server key auto-generated
+// for SS2022; vmess takes a transport (tcp/ws, ws path + host) and
+// uses aes-128-gcm; hysteria2 is TLS over UDP on the panel domain's
+// certificate (needs ACME). Keys and shortId are auto-generated when
+// omitted; the port defaults to 443. The built settings/stream go
+// through the exact same validation and persistence as the expert
 // form (validateInbound + createInboundPersist), so a simple inbound
 // is byte-identical in kind to an expert one — only the input differs.
 func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Request) {
@@ -100,8 +114,8 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 	if protocol == "" {
 		protocol = "vless"
 	}
-	if protocol != "vless" && protocol != "trojan" && protocol != "shadowsocks" {
-		http.Error(w, "unsupported protocol "+protocol+": only vless, trojan and shadowsocks are supported", http.StatusBadRequest)
+	if protocol != "vless" && protocol != "trojan" && protocol != "shadowsocks" && protocol != "vmess" && protocol != "hysteria2" {
+		http.Error(w, "unsupported protocol "+protocol+": only vless, trojan, shadowsocks, vmess and hysteria2 are supported", http.StatusBadRequest)
 		return
 	}
 	if protocol == "shadowsocks" {
@@ -114,7 +128,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 			http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		if err := validateInbound(protocol, port, settings, stream); err != nil {
+		if err := validateInbound(protocol, port, settings, stream, s.panelTLSDomain()); err != nil {
 			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -124,6 +138,59 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
+		return
+	}
+	if protocol == "vmess" {
+		settings, stream, err := xrayconf.BuildSimpleVMess(req.Network, req.WSPath, req.WSHost)
+		if err != nil {
+			http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := validateInbound(protocol, port, settings, stream, s.panelTLSDomain()); err != nil {
+			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0)
+		if err != nil {
+			http.Error(w, err.Error(), code)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
+		return
+	}
+	if protocol == "hysteria2" || (protocol == "trojan" && req.Security == "tls") {
+		// TLS inbounds (ADR-014 §4): no dest, no REALITY keypair —
+		// the certificate is the panel domain's, distributed by the
+		// desired-config builder. Validation fails loudly when ACME
+		// is off (no certificate to terminate with).
+		var settings, stream json.RawMessage
+		var err error
+		if protocol == "hysteria2" {
+			settings, stream, err = xrayconf.BuildSimpleHysteria2()
+		} else {
+			settings, stream, err = xrayconf.BuildSimpleTrojanTLS()
+		}
+		if err != nil {
+			http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := validateInbound(protocol, port, settings, stream, s.panelTLSDomain()); err != nil {
+			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0)
+		if err != nil {
+			http.Error(w, err.Error(), code)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
+		return
+	}
+	if req.Security != "" && req.Security != "reality" {
+		// A security value only means something for trojan (reality
+		// vs tls, handled above); anything else is a typo, not a
+		// silent default.
+		http.Error(w, "security must be reality or tls (trojan only)", http.StatusBadRequest)
 		return
 	}
 	if strings.TrimSpace(req.Dest) == "" {
@@ -158,7 +225,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := validateInbound(protocol, port, settings, stream); err != nil {
+	if err := validateInbound(protocol, port, settings, stream, s.panelTLSDomain()); err != nil {
 		http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -321,9 +388,11 @@ func (s *Server) handleRealityProbe(w http.ResponseWriter, r *http.Request) {
 // inboundLinkNode builds the sub.Node for one inbound + one client, so
 // the link endpoint renders exactly what subscriptions render — no
 // second link builder to drift. The credential depends on the protocol
-// (ADR-009): uuid for VLESS, password for Trojan / Shadowsocks (an
-// SS2022 key is ensured here too, so the copied link and the live
-// config never disagree).
+// (ADR-009, ADR-014): uuid for VLESS / VMess, password for Trojan /
+// Shadowsocks / Hysteria2 (an SS2022 key is ensured here too, so the
+// copied link and the live config never disagree). The SNI for a TLS
+// inbound is the panel domain (an empty stored serverName means the
+// panel domain — see tlsSpecForInbound).
 func (s *Server) inboundLinkNode(ctx context.Context, in *core.Inbound, c *core.Client) (sub.Node, error) {
 	var stream inboundStreamJSON
 	if err := json.Unmarshal([]byte(in.StreamSettings), &stream); err != nil {
@@ -345,12 +414,17 @@ func (s *Server) inboundLinkNode(ctx context.Context, in *core.Inbound, c *core.
 	if len(stream.Reality.ServerNames) > 0 {
 		sni = stream.Reality.ServerNames[0]
 	}
+	network := stream.Network
+	if network == "" {
+		network = "tcp"
+	}
 	node := sub.Node{
 		Name: name, Address: address, Port: in.Port,
-		Protocol: in.Protocol, Network: "tcp",
+		Protocol: in.Protocol, Network: network,
 		Security: stream.Security, SNI: sni,
 		PublicKey: stream.Reality.PublicKey, ShortID: stream.Reality.ShortID,
 		Fingerprint: stream.Reality.Fingerprint,
+		WSPath: stream.WS.Path, WSHost: stream.WS.Headers.Host,
 	}
 	switch in.Protocol {
 	case "vless":
@@ -361,12 +435,37 @@ func (s *Server) inboundLinkNode(ctx context.Context, in *core.Inbound, c *core.
 				node.Flow = cl.Flow
 			}
 		}
+	case "vmess":
+		node.UUID = c.UUID
+		node.Cipher = settings.Security
+		if node.Cipher == "" {
+			node.Cipher = xrayconf.DefaultVMessCipher
+		}
 	case "trojan":
 		password, err := s.ensureClientPassword(ctx, c)
 		if err != nil {
 			return sub.Node{}, err
 		}
 		node.Password = password
+		if stream.Security == "tls" {
+			node.SNI = stream.TLS.ServerName
+			if node.SNI == "" {
+				node.SNI = s.panelTLSDomain()
+			}
+			node.PublicKey = ""
+			node.ShortID = ""
+		}
+	case "hysteria2":
+		password, err := s.ensureClientPassword(ctx, c)
+		if err != nil {
+			return sub.Node{}, err
+		}
+		node.Password = password
+		node.Network = "udp"
+		node.SNI = stream.TLS.ServerName
+		if node.SNI == "" {
+			node.SNI = s.panelTLSDomain()
+		}
 	case "shadowsocks":
 		node.Method = settings.Method
 		if xrayconf.IsSS2022Method(settings.Method) {

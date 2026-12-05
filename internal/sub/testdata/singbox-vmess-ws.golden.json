@@ -1,0 +1,20 @@
+{
+  "version": 3,
+  "outbounds": [
+    {
+      "type": "vmess",
+      "tag": "启明-香港-05",
+      "server": "example.com",
+      "server_port": 8445,
+      "uuid": "22222222-3333-4444-5555-666666666666",
+      "security": "aes-128-gcm",
+      "transport": {
+        "type": "ws",
+        "path": "/vmess",
+        "headers": {
+          "Host": "cdn.example.com"
+        }
+      }
+    }
+  ]
+}

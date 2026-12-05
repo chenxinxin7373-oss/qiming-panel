@@ -66,6 +66,83 @@ func sampleSSNode() Node {
 	}
 }
 
+// sampleVMessNode is the fixed VMess (TCP) input for the golden-file
+// tests (ADR-014). The UUID is obviously fake, never a real credential.
+func sampleVMessNode() Node {
+	return Node{
+		Name:     "启明-香港-04",
+		Address:  "example.com",
+		Port:     8444,
+		UUID:     "22222222-3333-4444-5555-666666666666",
+		Cipher:   "aes-128-gcm",
+		Protocol: "vmess",
+		Network:  "tcp",
+	}
+}
+
+// sampleVMessWSNode is the fixed VMess (WebSocket) input (ADR-014).
+func sampleVMessWSNode() Node {
+	return Node{
+		Name:     "启明-香港-05",
+		Address:  "example.com",
+		Port:     8445,
+		UUID:     "22222222-3333-4444-5555-666666666666",
+		Cipher:   "aes-128-gcm",
+		Protocol: "vmess",
+		Network:  "ws",
+		WSPath:   "/vmess",
+		WSHost:   "cdn.example.com",
+	}
+}
+
+// sampleHysteria2Node is the fixed Hysteria2 input (ADR-014). The
+// password is an obviously fake test value, never a real credential.
+func sampleHysteria2Node() Node {
+	return Node{
+		Name:     "启明-香港-06",
+		Address:  "example.com",
+		Port:     8446,
+		Password: "test-hysteria2-password",
+		Protocol: "hysteria2",
+		Network:  "udp",
+		Security: "tls",
+		SNI:      "panel.example.com",
+	}
+}
+
+// sampleTrojanTLSNode is the fixed Trojan + TLS input (ADR-014). The
+// password is an obviously fake test value, never a real credential.
+func sampleTrojanTLSNode() Node {
+	return Node{
+		Name:     "启明-香港-07",
+		Address:  "example.com",
+		Port:     8447,
+		Password: "test-trojan-tls-password",
+		Protocol: "trojan",
+		Network:  "tcp",
+		Security: "tls",
+		SNI:      "panel.example.com",
+	}
+}
+
+// sampleTUICNode is the fixed TUIC input (ADR-014). The UUID and
+// password are obviously fake test values, never real credentials.
+// TUIC has no live server yet (no Xray TUIC inbound) — this node
+// only pins the dormant renderers.
+func sampleTUICNode() Node {
+	return Node{
+		Name:     "启明-香港-08",
+		Address:  "example.com",
+		Port:     8448,
+		UUID:     "33333333-4444-5555-6666-777777777777",
+		Password: "test-tuic-password",
+		Protocol: "tuic",
+		Network:  "udp",
+		Security: "tls",
+		SNI:      "panel.example.com",
+	}
+}
+
 func golden(t *testing.T, name string) string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join("testdata", name))
@@ -298,9 +375,248 @@ func TestRenderLoonGolden(t *testing.T) {
 
 func TestValidateRejectsUnsupportedProtocol(t *testing.T) {
 	n := sampleNode()
-	n.Protocol = "vmess" // not offered in v0.2 — must be rejected.
+	n.Protocol = "http" // a real Xray protocol Qiming does not offer — must be rejected.
 	if err := n.Validate(); err == nil {
-		t.Fatal("expected validation error for vmess")
+		t.Fatal("expected validation error for http")
+	}
+}
+
+// TestRenderVMessGolden pins the VMess rendering in Clash, SingBox
+// and vmess:// link form, for both transports (ADR-014): TCP and
+// WebSocket (path + Host header).
+func TestRenderVMessGolden(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		node  Node
+		clash string
+		sb    string
+		links string
+	}{
+		{"tcp", sampleVMessNode(), "clash-vmess.golden.yaml", "singbox-vmess.golden.json", "links-vmess.golden.txt"},
+		{"ws", sampleVMessWSNode(), "clash-vmess-ws.golden.yaml", "singbox-vmess-ws.golden.json", "links-vmess-ws.golden.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := RenderClash([]Node{tc.node})
+			if err != nil {
+				t.Fatalf("RenderClash vmess: %v", err)
+			}
+			if got != golden(t, tc.clash) {
+				t.Fatalf("clash vmess output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", got, golden(t, tc.clash))
+			}
+			sb, err := RenderSingBox([]Node{tc.node})
+			if err != nil {
+				t.Fatalf("RenderSingBox vmess: %v", err)
+			}
+			var gotJSON, wantJSON any
+			if err := json.Unmarshal(sb, &gotJSON); err != nil {
+				t.Fatalf("unmarshal got: %v", err)
+			}
+			if err := json.Unmarshal([]byte(golden(t, tc.sb)), &wantJSON); err != nil {
+				t.Fatalf("unmarshal golden: %v", err)
+			}
+			if !reflect.DeepEqual(gotJSON, wantJSON) {
+				t.Fatalf("singbox vmess output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", sb, golden(t, tc.sb))
+			}
+			gotLinks, err := RenderLinks([]Node{tc.node})
+			if err != nil {
+				t.Fatalf("RenderLinks vmess: %v", err)
+			}
+			if gotLinks != golden(t, tc.links) {
+				t.Fatalf("links vmess output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", gotLinks, golden(t, tc.links))
+			}
+			// The vmess:// link must decode to the documented JSON
+			// shape (ADR-014 §2): string port, string aid "0", tls "".
+			enc := strings.TrimPrefix(strings.TrimSpace(gotLinks), "vmess://")
+			raw, err := base64.StdEncoding.DecodeString(enc)
+			if err != nil {
+				t.Fatalf("vmess link is not base64: %v", err)
+			}
+			var vm map[string]any
+			if err := json.Unmarshal(raw, &vm); err != nil {
+				t.Fatalf("vmess link payload is not JSON: %v", err)
+			}
+			if vm["v"] != "2" || vm["aid"] != "0" || vm["tls"] != "" || vm["scy"] != "aes-128-gcm" {
+				t.Fatalf("vmess link payload = %v", vm)
+			}
+			if _, ok := vm["port"].(string); !ok {
+				t.Fatalf("vmess link port must be a string: %v", vm["port"])
+			}
+		})
+	}
+}
+
+// TestRenderHysteria2Golden pins the Hysteria2 rendering in Clash,
+// SingBox and hysteria2:// link form (ADR-014).
+func TestRenderHysteria2Golden(t *testing.T) {
+	n := sampleHysteria2Node()
+	got, err := RenderClash([]Node{n})
+	if err != nil {
+		t.Fatalf("RenderClash hysteria2: %v", err)
+	}
+	if got != golden(t, "clash-hysteria2.golden.yaml") {
+		t.Fatalf("clash hysteria2 output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", got, golden(t, "clash-hysteria2.golden.yaml"))
+	}
+	sb, err := RenderSingBox([]Node{n})
+	if err != nil {
+		t.Fatalf("RenderSingBox hysteria2: %v", err)
+	}
+	var gotJSON, wantJSON any
+	if err := json.Unmarshal(sb, &gotJSON); err != nil {
+		t.Fatalf("unmarshal got: %v", err)
+	}
+	if err := json.Unmarshal([]byte(golden(t, "singbox-hysteria2.golden.json")), &wantJSON); err != nil {
+		t.Fatalf("unmarshal golden: %v", err)
+	}
+	if !reflect.DeepEqual(gotJSON, wantJSON) {
+		t.Fatalf("singbox hysteria2 output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", sb, golden(t, "singbox-hysteria2.golden.json"))
+	}
+	gotLinks, err := RenderLinks([]Node{n})
+	if err != nil {
+		t.Fatalf("RenderLinks hysteria2: %v", err)
+	}
+	if gotLinks != golden(t, "links-hysteria2.golden.txt") {
+		t.Fatalf("links hysteria2 output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", gotLinks, golden(t, "links-hysteria2.golden.txt"))
+	}
+}
+
+// TestRenderTrojanTLSGolden pins the Trojan + TLS rendering in Clash,
+// SingBox and trojan:// link form (ADR-014): no reality parameters
+// anywhere — the SNI is the only TLS hint.
+func TestRenderTrojanTLSGolden(t *testing.T) {
+	n := sampleTrojanTLSNode()
+	got, err := RenderClash([]Node{n})
+	if err != nil {
+		t.Fatalf("RenderClash trojan-tls: %v", err)
+	}
+	if got != golden(t, "clash-trojan-tls.golden.yaml") {
+		t.Fatalf("clash trojan-tls output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", got, golden(t, "clash-trojan-tls.golden.yaml"))
+	}
+	if strings.Contains(got, "reality") || strings.Contains(got, "public-key") {
+		t.Fatalf("trojan-tls clash output must not mention reality:\n%s", got)
+	}
+	sb, err := RenderSingBox([]Node{n})
+	if err != nil {
+		t.Fatalf("RenderSingBox trojan-tls: %v", err)
+	}
+	var gotJSON, wantJSON any
+	if err := json.Unmarshal(sb, &gotJSON); err != nil {
+		t.Fatalf("unmarshal got: %v", err)
+	}
+	if err := json.Unmarshal([]byte(golden(t, "singbox-trojan-tls.golden.json")), &wantJSON); err != nil {
+		t.Fatalf("unmarshal golden: %v", err)
+	}
+	if !reflect.DeepEqual(gotJSON, wantJSON) {
+		t.Fatalf("singbox trojan-tls output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", sb, golden(t, "singbox-trojan-tls.golden.json"))
+	}
+	gotLinks, err := RenderLinks([]Node{n})
+	if err != nil {
+		t.Fatalf("RenderLinks trojan-tls: %v", err)
+	}
+	if gotLinks != golden(t, "links-trojan-tls.golden.txt") {
+		t.Fatalf("links trojan-tls output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", gotLinks, golden(t, "links-trojan-tls.golden.txt"))
+	}
+	if strings.Contains(gotLinks, "pbk=") || strings.Contains(gotLinks, "fp=") {
+		t.Fatalf("trojan-tls link must not carry reality parameters:\n%s", gotLinks)
+	}
+}
+
+// TestRenderTUICGolden pins the dormant TUIC rendering in Clash,
+// SingBox and tuic:// link form (ADR-014 §5). No TUIC server exists
+// yet, so this only proves the renderers are correct for the day
+// the sidecar lands.
+func TestRenderTUICGolden(t *testing.T) {
+	n := sampleTUICNode()
+	got, err := RenderClash([]Node{n})
+	if err != nil {
+		t.Fatalf("RenderClash tuic: %v", err)
+	}
+	if got != golden(t, "clash-tuic.golden.yaml") {
+		t.Fatalf("clash tuic output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", got, golden(t, "clash-tuic.golden.yaml"))
+	}
+	sb, err := RenderSingBox([]Node{n})
+	if err != nil {
+		t.Fatalf("RenderSingBox tuic: %v", err)
+	}
+	var gotJSON, wantJSON any
+	if err := json.Unmarshal(sb, &gotJSON); err != nil {
+		t.Fatalf("unmarshal got: %v", err)
+	}
+	if err := json.Unmarshal([]byte(golden(t, "singbox-tuic.golden.json")), &wantJSON); err != nil {
+		t.Fatalf("unmarshal golden: %v", err)
+	}
+	if !reflect.DeepEqual(gotJSON, wantJSON) {
+		t.Fatalf("singbox tuic output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", sb, golden(t, "singbox-tuic.golden.json"))
+	}
+	gotLinks, err := RenderLinks([]Node{n})
+	if err != nil {
+		t.Fatalf("RenderLinks tuic: %v", err)
+	}
+	if gotLinks != golden(t, "links-tuic.golden.txt") {
+		t.Fatalf("links tuic output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", gotLinks, golden(t, "links-tuic.golden.txt"))
+	}
+}
+
+// TestRenderSurgeProto2Golden pins the Surge rendering of the new
+// protocols in one file (ADR-014): VMess TCP + WS, Hysteria2, TUIC
+// v5 and Trojan + TLS all render; Trojan + REALITY is still omitted
+// with its comment.
+func TestRenderSurgeProto2Golden(t *testing.T) {
+	nodes := []Node{
+		sampleVMessNode(), sampleVMessWSNode(), sampleHysteria2Node(),
+		sampleTUICNode(), sampleTrojanTLSNode(), sampleTrojanNode(),
+	}
+	got, err := RenderSurge(nodes)
+	if err != nil {
+		t.Fatalf("RenderSurge: %v", err)
+	}
+	if got != golden(t, "surge-proto2.golden.conf") {
+		t.Fatalf("surge output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", got, golden(t, "surge-proto2.golden.conf"))
+	}
+}
+
+// TestRenderLoonProto2Golden pins the Loon rendering of the new
+// protocols in one file (ADR-014): VMess TCP + WS, Hysteria2 and
+// Trojan + TLS render; TUIC is omitted with its comment (Loon has
+// no TUIC).
+func TestRenderLoonProto2Golden(t *testing.T) {
+	nodes := []Node{
+		sampleVMessNode(), sampleVMessWSNode(), sampleHysteria2Node(),
+		sampleTUICNode(), sampleTrojanTLSNode(),
+	}
+	got, err := RenderLoon(nodes)
+	if err != nil {
+		t.Fatalf("RenderLoon: %v", err)
+	}
+	if got != golden(t, "loon-proto2.golden.conf") {
+		t.Fatalf("loon output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", got, golden(t, "loon-proto2.golden.conf"))
+	}
+}
+
+// TestValidateNewProtocols pins the per-protocol validation rules for
+// the new nodes (ADR-014): each one validates, and each one fails
+// when its required credential or SNI is missing.
+func TestValidateNewProtocols(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		node Node
+		bad  func(*Node)
+	}{
+		{"vmess", sampleVMessNode(), func(n *Node) { n.UUID = "" }},
+		{"vmess-ws", sampleVMessWSNode(), func(n *Node) { n.Network = "grpc" }},
+		{"hysteria2", sampleHysteria2Node(), func(n *Node) { n.SNI = "" }},
+		{"trojan-tls", sampleTrojanTLSNode(), func(n *Node) { n.Password = "" }},
+		{"tuic", sampleTUICNode(), func(n *Node) { n.UUID = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.node.Validate(); err != nil {
+				t.Fatalf("node should validate: %v", err)
+			}
+			bad := tc.node
+			tc.bad(&bad)
+			if err := bad.Validate(); err == nil {
+				t.Fatalf("expected validation error for modified %s node", tc.name)
+			}
+		})
 	}
 }
 

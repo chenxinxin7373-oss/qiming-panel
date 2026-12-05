@@ -13,6 +13,19 @@ import (
 // bump it and go through version negotiation (doc §5).
 const ProtocolVersion = 1
 
+// CertBundle is one domain's TLS certificate + private key, as
+// distributed to a node (v0.2 P1, ADR-014 §4). It rides on a Command
+// or a PullState, over the already authenticated Master-Agent
+// channel — the same channel that already carries REALITY private
+// keys inside the desired config, so the trust model does not
+// change. The Agent writes it to <config-dir>/certs/<domain>.crt +
+// .key before applying, and never logs it.
+type CertBundle struct {
+	Domain  string `json:"domain"`
+	CertPEM []byte `json:"cert_pem"`
+	KeyPEM  []byte `json:"key_pem"`
+}
+
 // Command is one instruction from Master to Agent. It carries a unique ID
 // and the target config version so re-delivery is idempotent: receiving
 // the same version twice must report success without re-applying.
@@ -29,6 +42,10 @@ type Command struct {
 	// the outcome with the "empty:" sync_detail marker.
 	Empty    bool      `json:"empty,omitempty"`
 	IssuedAt time.Time `json:"issued_at"`
+	// Certs are the TLS certificates the DesiredConfig references
+	// (ADR-014 §4): the Agent writes them to its certs dir before
+	// applying. Empty for inbounds that do not terminate TLS.
+	Certs []CertBundle `json:"certs,omitempty"`
 }
 
 // Result is the Agent's reply to a Command.
@@ -205,6 +222,10 @@ type PullState struct {
 	ServerID  int64         `json:"server_id"`
 	Inbounds  []PullInbound `json:"inbounds"`
 	IssuedAt  time.Time     `json:"issued_at"`
+	// Certs are the TLS certificates any of the Inbounds references
+	// (ADR-014 §4): the Agent writes them before applying. Empty
+	// when no inbound on this server terminates TLS.
+	Certs []CertBundle `json:"certs,omitempty"`
 }
 
 // IsStale reports whether a server whose last authenticated contact

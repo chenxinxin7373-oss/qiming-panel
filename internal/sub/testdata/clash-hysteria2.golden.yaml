@@ -1,0 +1,10 @@
+proxies:
+  - name: 启明-香港-06
+    type: hysteria2
+    server: example.com
+    port: 8446
+    password: test-hysteria2-password
+    udp: true
+    sni: panel.example.com
+    alpn:
+      - h3

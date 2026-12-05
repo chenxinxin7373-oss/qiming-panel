@@ -1,0 +1,14 @@
+proxies:
+  - name: 启明-香港-05
+    type: vmess
+    server: example.com
+    port: 8445
+    uuid: 22222222-3333-4444-5555-666666666666
+    udp: true
+    cipher: aes-128-gcm
+    alterId: 0
+    network: ws
+    ws-opts:
+      path: /vmess
+      headers:
+        Host: cdn.example.com

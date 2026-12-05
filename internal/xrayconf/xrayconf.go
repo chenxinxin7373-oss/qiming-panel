@@ -201,14 +201,19 @@ func GenerateVLESSReality(spec InboundSpec) ([]byte, error) {
 // a half-built config — an inbound that is present but has zero
 // clients. The empty state must be "no inbounds", never "an inbound
 // with no clients". v0.2 accepts vless, trojan and shadowsocks
-// (ADR-009); the per-protocol client shape is checked too: VLESS
-// clients carry a uuid, Trojan clients a password, Shadowsocks
-// clients a password (plus a method for legacy methods, empty for
-// SS2022 — Xray rejects anything else). The stats API inbound
-// (tag "api", dokodemo-door, injected by MergeConfigs, ADR-012) is
-// skipped: it is not a serving inbound — it has no clients by
-// design — and its Xray validity is still checked by the `xray
-// -test` half of ValidateWithXray.
+// (ADR-009), vmess and hysteria (ADR-014); the per-protocol client
+// shape is checked too: VLESS clients carry a uuid, Trojan clients
+// a password, Shadowsocks clients a password (plus a method for
+// legacy methods, empty for SS2022 — Xray rejects anything else),
+// VMess clients a uuid (alterId 0, cipher aes-128-gcm by default),
+// Hysteria2 clients an "auth" password (Xray's hysteria protocol,
+// version 2 — anything else is not a Hysteria2 inbound). TUIC has
+// no case here on purpose: Xray-core has no TUIC inbound (ADR-014
+// §5), so a config claiming one must fail, not pass. The stats API
+// inbound (tag "api", dokodemo-door, injected by MergeConfigs,
+// ADR-012) is skipped: it is not a serving inbound — it has no
+// clients by design — and its Xray validity is still checked by the
+// `xray -test` half of ValidateWithXray.
 func ValidateStructural(raw []byte) error {
 	if !json.Valid(raw) {
 		return fmt.Errorf("xrayconf: config is not valid JSON")
@@ -219,11 +224,13 @@ func ValidateStructural(raw []byte) error {
 			Protocol string `json:"protocol"`
 			Port     int    `json:"port"`
 			Settings struct {
+				Version  int    `json:"version"`
 				Method   string `json:"method"`
 				Password string `json:"password"`
 				Clients  []struct {
 					ID       string `json:"id"`
 					Password string `json:"password"`
+					Auth     string `json:"auth"`
 					Method   string `json:"method"`
 				} `json:"clients"`
 			} `json:"settings"`
@@ -289,8 +296,34 @@ func ValidateStructural(raw []byte) error {
 			if IsSS2022Method(in.Settings.Method) && in.Settings.Password == "" {
 				return fmt.Errorf("xrayconf: ss2022 inbound on port %d requires a top-level password", in.Port)
 			}
+		case "vmess":
+			if len(in.Settings.Clients) == 0 {
+				return fmt.Errorf("xrayconf: inbound on port %d has no clients", in.Port)
+			}
+			for _, c := range in.Settings.Clients {
+				if c.ID == "" {
+					return fmt.Errorf("xrayconf: vmess inbound on port %d has a client without uuid", in.Port)
+				}
+			}
+		case "hysteria":
+			// Xray's Hysteria2 inbound: protocol "hysteria",
+			// version 2, clients authenticated by "auth"
+			// (ADR-014 §3). Version 1 is not offered — its
+			// wire protocol is incompatible and its clients
+			// are a different ecosystem.
+			if in.Settings.Version != 2 {
+				return fmt.Errorf("xrayconf: hysteria inbound on port %d must be version 2 (Hysteria2)", in.Port)
+			}
+			if len(in.Settings.Clients) == 0 {
+				return fmt.Errorf("xrayconf: inbound on port %d has no clients", in.Port)
+			}
+			for _, c := range in.Settings.Clients {
+				if c.Auth == "" {
+					return fmt.Errorf("xrayconf: hysteria inbound on port %d has a client without auth password", in.Port)
+				}
+			}
 		default:
-			return fmt.Errorf("xrayconf: unsupported protocol %q (only vless, trojan and shadowsocks are supported)", in.Protocol)
+			return fmt.Errorf("xrayconf: unsupported protocol %q (only vless, trojan, shadowsocks, vmess and hysteria are supported)", in.Protocol)
 		}
 	}
 	return nil
@@ -570,21 +603,54 @@ func (m *Manager) rollbackAfterFailedReload(backupPath string) error {
 // serving inbound, and probing it would only prove the collector's own
 // endpoint answers.
 func InboundPorts(raw []byte) ([]int, error) {
+	listeners, err := InboundListeners(raw)
+	if err != nil {
+		return nil, err
+	}
+	ports := make([]int, 0, len(listeners))
+	for _, l := range listeners {
+		ports = append(ports, l.Port)
+	}
+	return ports, nil
+}
+
+// Listener is one serving inbound's listen socket, for liveness
+// probing after an apply. Network is "tcp" or "udp": Hysteria2 is
+// QUIC over UDP, so a TCP dial to its port would never answer and a
+// TCP-only probe would fail every Hysteria2 apply (ADR-014 §3).
+type Listener struct {
+	Port    int
+	Network string // "tcp" | "udp"
+}
+
+// InboundListeners parses the serving inbounds out of a desired
+// config with their networks. The stats API inbound (tag "api",
+// ADR-012) is skipped like in InboundPorts. The network comes from
+// the Xray protocol, not the stream network name alone: "hysteria"
+// inbounds listen on UDP even though their stream network is named
+// "hysteria", and every other serving protocol Qiming generates
+// listens on TCP.
+func InboundListeners(raw []byte) ([]Listener, error) {
 	var cfg struct {
 		Inbounds []struct {
-			Port int    `json:"port"`
-			Tag  string `json:"tag"`
+			Port     int    `json:"port"`
+			Tag      string `json:"tag"`
+			Protocol string `json:"protocol"`
 		} `json:"inbounds"`
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("xrayconf: %w", err)
 	}
-	ports := make([]int, 0, len(cfg.Inbounds))
+	listeners := make([]Listener, 0, len(cfg.Inbounds))
 	for _, in := range cfg.Inbounds {
 		if in.Tag == StatsAPITag {
 			continue
 		}
-		ports = append(ports, in.Port)
+		network := "tcp"
+		if in.Protocol == "hysteria" {
+			network = "udp"
+		}
+		listeners = append(listeners, Listener{Port: in.Port, Network: network})
 	}
-	return ports, nil
+	return listeners, nil
 }

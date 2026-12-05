@@ -107,9 +107,19 @@ func isValidUUID(s string) bool {
 type inboundSettingsJSON struct {
 	Method   string `json:"method"`
 	Password string `json:"password"`
+	// Security is the VMess cipher for every client (top-level in the
+	// stored template — the per-client cipher in the generated config
+	// comes from here, default aes-128-gcm, ADR-014 §2).
+	Security string `json:"security"`
+	// Version is the Hysteria settings version (2 = Hysteria2).
+	Version  int    `json:"version"`
 	Clients  []struct {
 		ID       string `json:"id"`
 		Password string `json:"password"`
+		// Auth is the Hysteria2 client credential (Xray's "auth"
+		// field, ADR-014 §3). Stored templates leave it empty —
+		// membership is merged from the clients table.
+		Auth     string `json:"auth"`
 		Method   string `json:"method"`
 		Flow     string `json:"flow"`
 	} `json:"clients"`
@@ -126,33 +136,206 @@ type inboundStreamJSON struct {
 		ShortID     string   `json:"shortId"`
 		Fingerprint string   `json:"fingerprint"`
 	} `json:"realitySettings"`
+	// WS is the WebSocket transport block (VMess + WS, ADR-014 §2).
+	WS struct {
+		Path    string `json:"path"`
+		Headers struct {
+			Host string `json:"Host"`
+		} `json:"headers"`
+	} `json:"wsSettings"`
+	// TLS is the TLS block for the TLS-based inbounds (Trojan + TLS,
+	// Hysteria2, ADR-014 §4). The stored JSON carries only the
+	// serverName (empty means the panel domain) and the ALPN; the
+	// certificateFile / keyFile are injected by the desired-config
+	// builder from the certificate distribution, never stored.
+	TLS struct {
+		ServerName string   `json:"serverName"`
+		ALPN       []string `json:"alpn"`
+	} `json:"tlsSettings"`
 }
 
 // validateInbound dispatches to the per-protocol validator (v0.2,
-// ADR-009): vless and trojan share the REALITY stream shape, only
-// the credential differs (uuid vs password); shadowsocks has its own
-// settings shape (method + server key) and plain TCP. Every other
-// protocol is still rejected with a 400.
-func validateInbound(protocol string, port int, settingsRaw, streamRaw json.RawMessage) error {
+// ADR-009, ADR-014): vless and trojan share the REALITY stream shape
+// (trojan also offers + TLS, ADR-014 §4), only the credential differs
+// (uuid vs password); shadowsocks has its own settings shape (method
+// + server key) and plain TCP; vmess is UUID + TCP/WS; hysteria2 is
+// password + TLS over UDP. tlsDomain is the panel domain ("" when
+// ACME is off): a TLS inbound requires it — without a certificate
+// there is nothing to terminate TLS with, so creation is a 400, not
+// a stuck failed inbound. Every other protocol is still rejected
+// with a 400. TUIC is rejected here on purpose: Xray-core has no
+// TUIC inbound (ADR-014 §5) — admitting it would strand the inbound
+// in failed forever.
+func validateInbound(protocol string, port int, settingsRaw, streamRaw json.RawMessage, tlsDomain string) error {
 	switch protocol {
 	case "vless":
 		return validateVLESSInbound(port, settingsRaw, streamRaw)
 	case "trojan":
-		return validateTrojanInbound(port, settingsRaw, streamRaw)
+		return validateTrojanInbound(port, settingsRaw, streamRaw, tlsDomain)
 	case "shadowsocks":
 		return validateSSInbound(port, settingsRaw, streamRaw)
+	case "vmess":
+		return validateVMessInbound(port, settingsRaw, streamRaw)
+	case "hysteria2":
+		return validateHysteria2Inbound(port, settingsRaw, streamRaw, tlsDomain)
 	default:
-		return fmt.Errorf("unsupported protocol %q (only vless, trojan and shadowsocks are supported)", protocol)
+		return fmt.Errorf("unsupported protocol %q (only vless, trojan, shadowsocks, vmess and hysteria2 are supported)", protocol)
 	}
 }
 
-// validateTrojanInbound checks a Trojan + REALITY inbound: the stream
-// is validated exactly like VLESS (dest, serverNames, keypair,
-// shortId, fingerprint); the settings clients are only a template
-// (membership is merged from the clients table), so a stored entry
-// just needs a non-empty password when present. Trojan + TLS is
-// rejected — v0.2 only offers Trojan + REALITY (ADR-009 §1).
-func validateTrojanInbound(port int, settingsRaw, streamRaw json.RawMessage) error {
+// validateTLSStream checks the TLS stream block shared by Trojan +
+// TLS and Hysteria2 (ADR-014 §4): security must be "tls", the
+// serverName — when present — must be the panel domain (custom
+// domains are not supported yet: the certificate distribution only
+// knows the panel domain), and the ALPN, when present, must be
+// ["h3"] for Hysteria2 (Trojan takes the Xray defaults). The
+// certificate paths are NOT stored: the desired-config builder
+// injects them from the distribution, so a hand-written
+// certificateFile in the stream is rejected — it would point at a
+// file the distribution does not manage.
+func validateTLSStream(stream inboundStreamJSON, tlsDomain, wantNetwork string, wantALPN []string) error {
+	if stream.Network != "" && stream.Network != wantNetwork {
+		return fmt.Errorf("stream_settings.network: unsupported network %q (only %s is supported)", stream.Network, wantNetwork)
+	}
+	if stream.Security != "tls" {
+		return fmt.Errorf("stream_settings.security: unsupported security %q (only tls is supported here)", stream.Security)
+	}
+	if tlsDomain == "" {
+		return fmt.Errorf("TLS inbound requires ACME: no panel-domain certificate is available (enable ACME first)")
+	}
+	if stream.TLS.ServerName != "" && stream.TLS.ServerName != tlsDomain {
+		return fmt.Errorf("stream_settings.tlsSettings.serverName: only the panel domain %q is supported (custom domains are not supported yet)", tlsDomain)
+	}
+	if len(wantALPN) > 0 {
+		if len(stream.TLS.ALPN) == 0 {
+			return fmt.Errorf("stream_settings.tlsSettings.alpn must be %v", wantALPN)
+		}
+		for i, a := range stream.TLS.ALPN {
+			if i >= len(wantALPN) || a != wantALPN[i] {
+				return fmt.Errorf("stream_settings.tlsSettings.alpn must be %v", wantALPN)
+			}
+		}
+	}
+	return nil
+}
+
+// validateVMessInbound checks a VMess inbound: the settings clients
+// are only a template (membership is merged from the clients table),
+// so a stored entry just needs a valid uuid when present; the
+// top-level security, when present, must be a supported cipher. The
+// stream is TCP or WS (WS carries path + Host header); any security
+// setting is rejected — VMess encrypts its own payload and Qiming
+// does not offer VMess + TLS.
+func validateVMessInbound(port int, settingsRaw, streamRaw json.RawMessage) error {
+	if len(bytes.TrimSpace(settingsRaw)) == 0 || bytes.TrimSpace(settingsRaw)[0] != '{' {
+		return fmt.Errorf("settings must be a JSON object")
+	}
+	var settings inboundSettingsJSON
+	if err := json.Unmarshal(settingsRaw, &settings); err != nil {
+		return fmt.Errorf("settings: %w", err)
+	}
+	if settings.Security != "" {
+		if err := xrayconf.ValidateVMessCipher(settings.Security); err != nil {
+			return fmt.Errorf("settings.security: %w", err)
+		}
+	}
+	for _, c := range settings.Clients {
+		if c.ID != "" && !isValidUUID(c.ID) {
+			return fmt.Errorf("settings.clients: invalid uuid %q", c.ID)
+		}
+	}
+	if len(bytes.TrimSpace(streamRaw)) == 0 || bytes.TrimSpace(streamRaw)[0] != '{' {
+		return fmt.Errorf("stream_settings must be a JSON object")
+	}
+	var stream inboundStreamJSON
+	if err := json.Unmarshal(streamRaw, &stream); err != nil {
+		return fmt.Errorf("stream_settings: %w", err)
+	}
+	network := stream.Network
+	if network == "" {
+		network = "tcp"
+	}
+	if network != "tcp" && network != "ws" {
+		return fmt.Errorf("stream_settings.network: unsupported network %q (only tcp and ws are supported)", stream.Network)
+	}
+	if stream.Security != "" && stream.Security != "none" {
+		return fmt.Errorf("stream_settings.security: unsupported security %q (vmess uses plain tcp/ws, no tls)", stream.Security)
+	}
+	sampleUUID, err := newUUIDv4()
+	if err != nil {
+		return err
+	}
+	cfg, err := xrayconf.GenerateVMess(xrayconf.VMessSpec{
+		Port:    port,
+		Clients: []xrayconf.VMessClientEntry{{ID: sampleUUID}},
+		Network: network, WSPath: stream.WS.Path, WSHost: stream.WS.Headers.Host,
+		Cipher: settings.Security,
+	})
+	if err != nil {
+		return err
+	}
+	return xrayconf.ValidateStructural(cfg)
+}
+
+// validateHysteria2Inbound checks a Hysteria2 inbound: the settings
+// carry only the empty clients template (the password credential is
+// merged from the clients table) and must not claim a version other
+// than 2; the stream is TLS over the "hysteria" network with alpn
+// h3 (ADR-014 §3). The certificate comes from the distribution —
+// see validateTLSStream.
+func validateHysteria2Inbound(port int, settingsRaw, streamRaw json.RawMessage, tlsDomain string) error {
+	if len(bytes.TrimSpace(settingsRaw)) == 0 || bytes.TrimSpace(settingsRaw)[0] != '{' {
+		return fmt.Errorf("settings must be a JSON object")
+	}
+	var settings inboundSettingsJSON
+	if err := json.Unmarshal(settingsRaw, &settings); err != nil {
+		return fmt.Errorf("settings: %w", err)
+	}
+	if settings.Version != 0 && settings.Version != 2 {
+		return fmt.Errorf("settings.version: unsupported hysteria version %d (only 2, Hysteria2, is supported)", settings.Version)
+	}
+	if len(bytes.TrimSpace(streamRaw)) == 0 || bytes.TrimSpace(streamRaw)[0] != '{' {
+		return fmt.Errorf("stream_settings must be a JSON object")
+	}
+	var stream inboundStreamJSON
+	if err := json.Unmarshal(streamRaw, &stream); err != nil {
+		return fmt.Errorf("stream_settings: %w", err)
+	}
+	if err := validateTLSStream(stream, tlsDomain, "hysteria", []string{"h3"}); err != nil {
+		return err
+	}
+	samplePassword, err := xrayconf.GeneratePassword(22)
+	if err != nil {
+		return err
+	}
+	domain := stream.TLS.ServerName
+	if domain == "" {
+		domain = tlsDomain
+	}
+	cfg, err := xrayconf.GenerateHysteria2(xrayconf.Hysteria2Spec{
+		Port:    port,
+		Clients: []xrayconf.Hysteria2ClientEntry{{Password: samplePassword}},
+		TLS: xrayconf.TLSSpec{
+			ServerName: domain,
+			CertFile:   "certs/" + domain + ".crt",
+			KeyFile:    "certs/" + domain + ".key",
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return xrayconf.ValidateStructural(cfg)
+}
+
+// validateTrojanInbound checks a Trojan inbound: REALITY (the
+// v0.2 default, ADR-009) or TLS (v0.2 P1, ADR-014 §4). The stream is
+// validated exactly like VLESS for reality (dest, serverNames,
+// keypair, shortId, fingerprint); for TLS the stream is validated
+// by validateTLSStream (panel domain, no stored cert paths). The
+// settings clients are only a template (membership is merged from
+// the clients table), so a stored entry just needs a non-empty
+// password when present.
+func validateTrojanInbound(port int, settingsRaw, streamRaw json.RawMessage, tlsDomain string) error {
 	if len(bytes.TrimSpace(settingsRaw)) == 0 || bytes.TrimSpace(settingsRaw)[0] != '{' {
 		return fmt.Errorf("settings must be a JSON object")
 	}
@@ -175,8 +358,34 @@ func validateTrojanInbound(port int, settingsRaw, streamRaw json.RawMessage) err
 	if stream.Network != "" && stream.Network != "tcp" {
 		return fmt.Errorf("stream_settings.network: unsupported network %q (only tcp is supported)", stream.Network)
 	}
+	if stream.Security == "tls" {
+		if err := validateTLSStream(stream, tlsDomain, "tcp", nil); err != nil {
+			return err
+		}
+		samplePassword, err := xrayconf.GeneratePassword(22)
+		if err != nil {
+			return err
+		}
+		domain := stream.TLS.ServerName
+		if domain == "" {
+			domain = tlsDomain
+		}
+		cfg, err := xrayconf.GenerateTrojanTLS(xrayconf.TrojanTLSSpec{
+			Port:    port,
+			Clients: []xrayconf.TrojanClientEntry{{Password: samplePassword}},
+			TLS: xrayconf.TLSSpec{
+				ServerName: domain,
+				CertFile:   "certs/" + domain + ".crt",
+				KeyFile:    "certs/" + domain + ".key",
+			},
+		})
+		if err != nil {
+			return err
+		}
+		return xrayconf.ValidateStructural(cfg)
+	}
 	if stream.Security != "reality" {
-		return fmt.Errorf("stream_settings.security: unsupported security %q (trojan only supports reality in v0.2)", stream.Security)
+		return fmt.Errorf("stream_settings.security: unsupported security %q (trojan only supports reality or tls)", stream.Security)
 	}
 	r := stream.Reality
 	if r.Dest == "" {
@@ -686,8 +895,8 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	if protocol == "" {
 		protocol = "vless"
 	}
-	if protocol != "vless" && protocol != "trojan" && protocol != "shadowsocks" {
-		http.Error(w, "unsupported protocol "+protocol+": only vless, trojan and shadowsocks are supported", http.StatusBadRequest)
+	if protocol != "vless" && protocol != "trojan" && protocol != "shadowsocks" && protocol != "vmess" && protocol != "hysteria2" {
+		http.Error(w, "unsupported protocol "+protocol+": only vless, trojan, shadowsocks, vmess and hysteria2 are supported", http.StatusBadRequest)
 		return
 	}
 	if req.Port < 1 || req.Port > 65535 {
@@ -700,7 +909,7 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	}
 	// Build the desired config and structurally validate it BEFORE
 	// anything is persisted (doc §7/§8): a bad config never lands.
-	if err := validateInbound(protocol, req.Port, req.Settings, req.StreamSettings); err != nil {
+	if err := validateInbound(protocol, req.Port, req.Settings, req.StreamSettings, s.panelTLSDomain()); err != nil {
 		http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -742,7 +951,7 @@ func (s *Server) handleCloneInbound(w http.ResponseWriter, r *http.Request) {
 	// Re-validate the copied config before persisting: the source
 	// was valid when written, but a clone must never land an
 	// unvalidated config either.
-	if err := validateInbound(src.Protocol, port, json.RawMessage(src.Settings), json.RawMessage(src.StreamSettings)); err != nil {
+	if err := validateInbound(src.Protocol, port, json.RawMessage(src.Settings), json.RawMessage(src.StreamSettings), s.panelTLSDomain()); err != nil {
 		http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1316,7 +1525,7 @@ func (s *Server) handlePatchInbound(w http.ResponseWriter, r *http.Request) {
 		// persisting — a bad config never lands (doc §7/§8). The
 		// protocol itself is immutable: changing it means new
 		// settings of a different shape, so create a new inbound.
-		if err := validateInbound(in.Protocol, in.Port, newSettings, newStream); err != nil {
+		if err := validateInbound(in.Protocol, in.Port, newSettings, newStream, s.panelTLSDomain()); err != nil {
 			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 			return
 		}

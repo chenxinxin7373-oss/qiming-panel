@@ -1,0 +1,12 @@
+proxies:
+  - name: 启明-香港-08
+    type: tuic
+    server: example.com
+    port: 8448
+    uuid: 33333333-4444-5555-6666-777777777777
+    password: test-tuic-password
+    udp: true
+    sni: panel.example.com
+    alpn:
+      - h3
+    congestion-controller: bbr

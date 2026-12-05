@@ -1,0 +1,19 @@
+{
+  "version": 3,
+  "outbounds": [
+    {
+      "type": "hysteria2",
+      "tag": "启明-香港-06",
+      "server": "example.com",
+      "server_port": 8446,
+      "password": "test-hysteria2-password",
+      "tls": {
+        "enabled": true,
+        "server_name": "panel.example.com",
+        "alpn": [
+          "h3"
+        ]
+      }
+    }
+  ]
+}

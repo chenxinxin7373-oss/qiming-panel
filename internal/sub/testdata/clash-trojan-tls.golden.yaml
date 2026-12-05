@@ -1,0 +1,9 @@
+proxies:
+  - name: 启明-香港-07
+    type: trojan
+    server: example.com
+    port: 8447
+    password: test-trojan-tls-password
+    udp: true
+    sni: panel.example.com
+    network: tcp

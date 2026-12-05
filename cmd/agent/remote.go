@@ -37,6 +37,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/agentproto"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/certdist"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xraystats"
 )
@@ -284,6 +285,14 @@ func (a *remoteAgent) applyCommand(cmd agentproto.Command) agentproto.Result {
 		next[id] = e
 	}
 	next[cmd.InboundID] = stateEntry{ConfigVersion: cmd.ConfigVersion, Config: cmd.DesiredConfig, Empty: cmd.Empty}
+	// TLS certificates first (ADR-014 §4): the desired config only
+	// references the files — they must exist before `xray -test`
+	// runs, or the apply fails on a missing file. A bundle that is
+	// already on disk unchanged is a no-op write.
+	if err := a.writeCerts(cmd.Certs); err != nil {
+		res.Error = err.Error()
+		return res
+	}
 	merged, err := mergeConfigs(next, a.cfg.StatsAPIPort)
 	if err != nil {
 		res.Error = err.Error()
@@ -300,11 +309,32 @@ func (a *remoteAgent) applyCommand(cmd agentproto.Command) agentproto.Result {
 	return res
 }
 
+// writeCerts writes the pushed certificate bundles to this node's
+// certs dir (ADR-014 §4). A bundle whose files are already on disk
+// unchanged is a no-op. The private key is never logged.
+func (a *remoteAgent) writeCerts(certs []agentproto.CertBundle) error {
+	for _, b := range certs {
+		if err := certdist.WriteFiles(a.cfg.ConfigDir, b.Domain, b.CertPEM, b.KeyPEM); err != nil {
+			return fmt.Errorf("agent: write certificate for %q: %w", b.Domain, err)
+		}
+	}
+	return nil
+}
+
 // applyMerged validates, writes and probes one merged config,
 // rolling back on failure. The config file is restored by
 // Manager.Apply / Rollback; the caller keeps the old in-memory state.
+// Relative certificate paths ("certs/<domain>.crt") are resolved
+// against this node's config dir first (ADR-014 §4): Xray resolves
+// relative cert paths against the binary's directory, not the config
+// file, so they must never reach `xray -test` unrewritten.
 func (a *remoteAgent) applyMerged(merged []byte) error {
-	ports, err := xrayconf.InboundPorts(merged)
+	resolved, err := certdist.ResolveCertPaths(merged, a.cfg.ConfigDir)
+	if err != nil {
+		return err
+	}
+	merged = resolved
+	listeners, err := xrayconf.InboundListeners(merged)
 	if err != nil {
 		return err
 	}
@@ -312,7 +342,7 @@ func (a *remoteAgent) applyMerged(merged []byte) error {
 		_ = a.pm.Restart()
 		return err
 	}
-	if err := a.pm.Probe(ports, a.cfg.ProbeTimeout); err != nil {
+	if err := a.pm.ProbeListeners(listeners, a.cfg.ProbeTimeout); err != nil {
 		detail := fmt.Sprintf("probe failed: %v", err)
 		if rbErr := a.mgr.Rollback(); rbErr != nil {
 			detail += fmt.Sprintf("; rollback failed: %v", rbErr)
@@ -393,6 +423,12 @@ func (a *remoteAgent) pullOnce(ctx context.Context) {
 	var state agentproto.PullState
 	if err := json.NewDecoder(resp.Body).Decode(&state); err != nil {
 		log.Printf("agent: pull: decode: %v", err)
+		return
+	}
+	// TLS certificates first (ADR-014 §4), same as the command path:
+	// the pulled desired configs only reference the files.
+	if err := a.writeCerts(state.Certs); err != nil {
+		log.Printf("agent: pull: %v", err)
 		return
 	}
 	for _, in := range state.Inbounds {

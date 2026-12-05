@@ -1,0 +1,1 @@
+tuic://33333333-4444-5555-6666-777777777777:test-tuic-password@example.com:8448?alpn=h3&congestion_control=bbr&sni=panel.example.com#%E5%90%AF%E6%98%8E-%E9%A6%99%E6%B8%AF-08

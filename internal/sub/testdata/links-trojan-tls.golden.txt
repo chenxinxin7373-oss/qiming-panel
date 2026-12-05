@@ -1,0 +1,1 @@
+trojan://test-trojan-tls-password@example.com:8447?security=tls&sni=panel.example.com&type=tcp#%E5%90%AF%E6%98%8E-%E9%A6%99%E6%B8%AF-07

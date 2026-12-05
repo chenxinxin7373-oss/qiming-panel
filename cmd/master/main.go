@@ -101,6 +101,11 @@ func main() {
 
 	apiSrv := api.NewServer(st, version)
 	apiSrv.SetXrayBin(*xrayBin)
+	// The directory Xray's live config lives in — the api server
+	// needs it to write the exported panel-domain certificate files
+	// (certs/<domain>.crt/.key, ADR-014 §4) that local TLS inbounds
+	// reference by absolute path.
+	apiSrv.SetXrayConfigDir(configDir)
 	// Xray stats API port (v0.2 P1, ADR-012): the localhost port the
 	// merged live config's dokodemo-door "api" inbound listens on.
 	// QIMING_STATS_API_PORT overrides the default 10085; the same
@@ -210,11 +215,25 @@ func main() {
 		if err != nil {
 			log.Fatalf("ACME config invalid: %v (set QIMING_DOMAIN to a public DNS hostname, e.g. panel.example.com)", err)
 		}
+		// Certificate renewal → re-issue TLS inbounds (ADR-014 §4):
+		// when the leaf changes, the exported files are refreshed
+		// and every TLS inbound is marked pending, so auto-apply
+		// re-applies locally or re-pushes to the Agent with the new
+		// bundle. The hook is set on the initial manager AND on
+		// every manager the factory builds (domain swaps), or a
+		// renewal after a domain change would silently serve the
+		// old certificate to new connections.
+		mgr.SetOnChange(func(domain string) { apiSrv.HandleCertChanged(domain) })
 		certHolder = cert.NewHolder(mgr)
 		apiSrv.SetCertHolder(certHolder)
 		apiSrv.SetCertCacheDir(acmeCfg.CacheDir)
 		apiSrv.SetCertFactory(func(cfg cert.Config) (*cert.Manager, error) {
-			return cert.NewManager(cfg, certRecorder)
+			m, err := cert.NewManager(cfg, certRecorder)
+			if err != nil {
+				return nil, err
+			}
+			m.SetOnChange(func(domain string) { apiSrv.HandleCertChanged(domain) })
+			return m, nil
 		})
 		apiSrv.SetSecureCookies(true)
 	}
