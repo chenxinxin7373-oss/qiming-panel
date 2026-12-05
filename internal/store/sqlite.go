@@ -157,8 +157,12 @@ func (s *SQLiteStore) widenInboundProtocolCheck(ctx context.Context, version, ta
 		return err
 	}
 	// Column order matches the live schema (001 columns, then the
-	// ADD COLUMNs from 002/004 in order); only the protocol CHECK
+	// ADD COLUMNs from 002/004/012 in order); only the protocol CHECK
 	// changes. The copy uses explicit column lists either way.
+	// group_name (012, ADR-015) must be listed here: the rebuild
+	// runs after the .sql migrations, so a fresh database already
+	// has the column, and omitting it would silently drop every
+	// inbound's group on first boot.
 	create := `CREATE TABLE inbounds_new (
 	    id              INTEGER PRIMARY KEY AUTOINCREMENT,
 	    server_id       INTEGER NOT NULL REFERENCES servers(id),
@@ -172,9 +176,10 @@ func (s *SQLiteStore) widenInboundProtocolCheck(ctx context.Context, version, ta
 	    updated_at      DATETIME NOT NULL DEFAULT (datetime('now')),
 	    enabled         INTEGER NOT NULL DEFAULT 1,
 	    sync_detail     TEXT NOT NULL DEFAULT '',
+	    group_name      TEXT NOT NULL DEFAULT '',
 	    UNIQUE (server_id, port)
 	)`
-	cols := "id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,created_at,updated_at,enabled,sync_detail"
+	cols := "id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,created_at,updated_at,enabled,sync_detail,group_name"
 	steps := []string{
 		create,
 		`INSERT INTO inbounds_new (` + cols + `) SELECT ` + cols + ` FROM inbounds`,
@@ -514,8 +519,8 @@ func (s *SQLiteStore) DeleteServer(ctx context.Context, id int64) error {
 
 func (s *SQLiteStore) CreateInbound(ctx context.Context, in *core.Inbound) error {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO inbounds (server_id,protocol,port,settings,stream_settings,config_version,sync_status,enabled) VALUES (?,?,?,?,?,?,?,?)`,
-		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, boolToInt(in.Enabled))
+		`INSERT INTO inbounds (server_id,protocol,port,settings,stream_settings,config_version,sync_status,enabled,group_name) VALUES (?,?,?,?,?,?,?,?,?)`,
+		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, boolToInt(in.Enabled), in.Group)
 	if err != nil {
 		return err
 	}
@@ -534,8 +539,8 @@ func (s *SQLiteStore) CreateInboundWithNode(ctx context.Context, in *core.Inboun
 	}
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO inbounds (server_id,protocol,port,settings,stream_settings,config_version,sync_status,enabled) VALUES (?,?,?,?,?,?,?,?)`,
-		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, boolToInt(in.Enabled))
+		`INSERT INTO inbounds (server_id,protocol,port,settings,stream_settings,config_version,sync_status,enabled,group_name) VALUES (?,?,?,?,?,?,?,?,?)`,
+		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, boolToInt(in.Enabled), in.Group)
 	if err != nil {
 		return err
 	}
@@ -567,8 +572,8 @@ func (s *SQLiteStore) GetInboundByID(ctx context.Context, id int64) (*core.Inbou
 	var enabled int
 	var detail string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,sync_detail,enabled,created_at,updated_at FROM inbounds WHERE id=?`, id).
-		Scan(&in.ID, &in.ServerID, &in.Protocol, &in.Port, &in.Settings, &in.StreamSettings, &in.ConfigVersion, &in.SyncStatus, &detail, &enabled, &in.CreatedAt, &in.UpdatedAt)
+		`SELECT id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,sync_detail,enabled,group_name,created_at,updated_at FROM inbounds WHERE id=?`, id).
+		Scan(&in.ID, &in.ServerID, &in.Protocol, &in.Port, &in.Settings, &in.StreamSettings, &in.ConfigVersion, &in.SyncStatus, &detail, &enabled, &in.Group, &in.CreatedAt, &in.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -579,7 +584,7 @@ func (s *SQLiteStore) GetInboundByID(ctx context.Context, id int64) (*core.Inbou
 
 func (s *SQLiteStore) ListInboundsByServer(ctx context.Context, serverID int64) ([]core.Inbound, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,sync_detail,enabled,created_at,updated_at FROM inbounds WHERE server_id=? ORDER BY port`, serverID)
+		`SELECT id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,sync_detail,enabled,group_name,created_at,updated_at FROM inbounds WHERE server_id=? ORDER BY port`, serverID)
 	if err != nil {
 		return nil, err
 	}
@@ -589,7 +594,7 @@ func (s *SQLiteStore) ListInboundsByServer(ctx context.Context, serverID int64) 
 		var in core.Inbound
 		var enabled int
 		var detail string
-		if err := rows.Scan(&in.ID, &in.ServerID, &in.Protocol, &in.Port, &in.Settings, &in.StreamSettings, &in.ConfigVersion, &in.SyncStatus, &detail, &enabled, &in.CreatedAt, &in.UpdatedAt); err != nil {
+		if err := rows.Scan(&in.ID, &in.ServerID, &in.Protocol, &in.Port, &in.Settings, &in.StreamSettings, &in.ConfigVersion, &in.SyncStatus, &detail, &enabled, &in.Group, &in.CreatedAt, &in.UpdatedAt); err != nil {
 			return nil, err
 		}
 		in.SyncDetail = detail
@@ -601,8 +606,8 @@ func (s *SQLiteStore) ListInboundsByServer(ctx context.Context, serverID int64) 
 
 func (s *SQLiteStore) UpdateInbound(ctx context.Context, in *core.Inbound) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE inbounds SET server_id=?,protocol=?,port=?,settings=?,stream_settings=?,config_version=?,sync_status=?,sync_detail=?,enabled=?,updated_at=datetime('now') WHERE id=?`,
-		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, in.SyncDetail, boolToInt(in.Enabled), in.ID)
+		`UPDATE inbounds SET server_id=?,protocol=?,port=?,settings=?,stream_settings=?,config_version=?,sync_status=?,sync_detail=?,enabled=?,group_name=?,updated_at=datetime('now') WHERE id=?`,
+		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, in.SyncDetail, boolToInt(in.Enabled), in.Group, in.ID)
 	return err
 }
 
@@ -1000,6 +1005,124 @@ func (s *SQLiteStore) PruneTrafficBefore(ctx context.Context, before time.Time) 
 		}
 		n, _ := res.RowsAffected()
 		total += n
+	}
+	return total, nil
+}
+
+// --- probe history (v0.2 P1, ADR-015) ---
+
+func scanProbeRecord(rows *sql.Rows) (core.ProbeRecord, error) {
+	var p core.ProbeRecord
+	var ok int
+	err := rows.Scan(&p.ID, &p.TargetType, &p.TargetID, &ok, &p.LatencyMs, &p.Error, &p.CreatedAt)
+	if err != nil {
+		return p, err
+	}
+	p.OK = ok != 0
+	return p, nil
+}
+
+func (s *SQLiteStore) RecordProbe(ctx context.Context, p *core.ProbeRecord) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO probe_history (target_type,target_id,ok,latency_ms,error) VALUES (?,?,?,?,?)`,
+		p.TargetType, p.TargetID, boolToInt(p.OK), p.LatencyMs, p.Error)
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	p.ID = id
+	return nil
+}
+
+func (s *SQLiteStore) ListProbeHistory(ctx context.Context, targetType string, targetID int64, limit int) ([]core.ProbeRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,target_type,target_id,ok,latency_ms,error,created_at FROM probe_history WHERE target_type=? AND target_id=? ORDER BY created_at DESC, id DESC LIMIT ?`,
+		targetType, targetID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.ProbeRecord{}
+	for rows.Next() {
+		p, err := scanProbeRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) LatestProbes(ctx context.Context, targetType string) (map[int64]core.ProbeRecord, error) {
+	// id is monotonic, so MAX(id) per target is its newest sample.
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,target_type,target_id,ok,latency_ms,error,created_at FROM probe_history WHERE target_type=? AND id IN (SELECT MAX(id) FROM probe_history WHERE target_type=? GROUP BY target_id)`,
+		targetType, targetType)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]core.ProbeRecord{}
+	for rows.Next() {
+		p, err := scanProbeRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[p.TargetID] = p
+	}
+	return out, rows.Err()
+}
+
+// PruneProbeHistory deletes rows older than olderThan, then caps
+// each target at maxPerTarget newest rows (maxPerTarget <= 0 means
+// "no per-target cap"). The age cut uses SQLite's own clock
+// (datetime('now') is UTC, same as the created_at default), so no
+// timezone conversion is involved: olderThan is rounded down to
+// whole hours for the modifier.
+func (s *SQLiteStore) PruneProbeHistory(ctx context.Context, olderThan time.Time, maxPerTarget int) (int64, error) {
+	var total int64
+	ageHours := int(time.Since(olderThan).Hours())
+	if ageHours < 0 {
+		ageHours = 0
+	}
+	modifier := fmt.Sprintf("-%d hours", ageHours)
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM probe_history WHERE created_at < datetime('now', ?)`, modifier)
+	if err != nil {
+		return total, err
+	}
+	n, _ := res.RowsAffected()
+	total += n
+	if maxPerTarget > 0 {
+		rows, err := s.db.QueryContext(ctx,
+			`SELECT DISTINCT target_type, target_id FROM probe_history`)
+		if err != nil {
+			return total, err
+		}
+		type target struct{ typ string; id int64 }
+		var targets []target
+		for rows.Next() {
+			var t target
+			if err := rows.Scan(&t.typ, &t.id); err != nil {
+				rows.Close()
+				return total, err
+			}
+			targets = append(targets, t)
+		}
+		_ = rows.Close()
+		for _, t := range targets {
+			res, err := s.db.ExecContext(ctx,
+				`DELETE FROM probe_history WHERE target_type=? AND target_id=? AND id NOT IN (SELECT id FROM probe_history WHERE target_type=? AND target_id=? ORDER BY created_at DESC, id DESC LIMIT ?)`,
+				t.typ, t.id, t.typ, t.id, maxPerTarget)
+			if err != nil {
+				return total, err
+			}
+			n, _ := res.RowsAffected()
+			total += n
+		}
 	}
 	return total, nil
 }

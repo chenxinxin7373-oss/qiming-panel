@@ -41,6 +41,12 @@ CGO_ENABLED=1 go test ./...
 #   QIMING_TRAFFIC_RETENTION_DAYS=90     流量保留天数（默认 90）
 #   QIMING_STATS_ENABLED=false           关闭采集（同时关闭剪枝）
 #   QIMING_SCAN_INTERVAL=5m              扫描器间隔（默认 5m；超限判定用 30 天窗口的已采流量）
+# Master 的探针（ADR-015）默认开启：每 5 分钟拨测已启用的入站端口、快照服务器在线状态，记进 probe_history。常用环境变量：
+#   QIMING_PROBE_ENABLED=false           关闭探测（同时关闭历史清理）
+#   QIMING_PROBE_INTERVAL=5m             探测间隔（默认 5m）
+#   QIMING_PROBE_RETENTION_HOURS=24      历史保留小时数（默认 24）
+#   QIMING_PROBE_MAX_PER_TARGET=100      每目标（入站/服务器）保留条数（默认 100）
+# 探针只观测、永不触发下发：探针失败（`probe: N/M inbounds unreachable`）不改 sync_status；入站页的「测延迟」与探针共用同一实现。
 # 流量一直是 0 时排查：`ss -ltn | grep 10085`（Xray 的 API 入站是否在监听）、
 # Master 日志里的 `traffic: collect failed`（只在可达→不可达切换时记一次）、
 # 入站是否 synced（未下发的入站没有 live 配置，也就没有 stats）。
@@ -465,6 +471,7 @@ python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1', 24501)); inpu
 - `empty "shortIds"`：入站 `realitySettings.shortId` 为空，重新建入站并填 shortId。
 - `address already in use`：入站端口被别的进程占用，换端口或先释放。
 - `probe timed out`：Xray 进程已启动但端口未监听，看 `data/xray/xray.log`。
+- 探针页某入站一直失败：先确认它不是停用（停用的入站不探测）或远端 Hysteria2（UDP 远端暂不支持从 Master 探测，页面会注明）；再看该入站是否 synced 且有有效 client（零 client 时下发空配置、端口本来就不监听，探针失败是正确的读数）；最后看 Master 日志里的 `probe: N/M inbounds unreachable` 与 `probe_history` 表里该入站的 `error` 列。
 - 入站状态 `failed`：先看入站页该行的失败原因（`sync_detail`），再看 Master
   启动日志里的 `auto-apply: inbound <id> ... failed ...` 与审计表
   `audit_logs`（`action` 为 `inbound.auto_apply` / `inbound.apply` 的行）。

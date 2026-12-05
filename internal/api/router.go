@@ -90,6 +90,13 @@ type Server struct {
 	trafficPoller    *xraystats.Poller
 	trafficLastErr   string
 	trafficLastPrune time.Time
+	// probeMu guards probeCfg and probeStop; probeRunMu serialises
+	// ProbeOnce runs — the ticker and a manual POST /probe/run must
+	// never interleave rows (internal/api/probe.go, v0.2 P1).
+	probeMu    sync.Mutex
+	probeStop  chan struct{}
+	probeCfg   ProbeConfig
+	probeRunMu sync.Mutex
 }
 
 // SetCertHolder installs the ACME holder (nil disables the cert API).
@@ -130,6 +137,10 @@ func NewServer(st store.Store, version string) *Server {
 		autoApplyNote: "disabled",
 		agentConns:    map[int64]*agentConn{},
 		overLimitCut:  map[int64]bool{},
+		// The prober's documented defaults (ADR-015): ConfigureProber
+		// overrides them at boot; a test server that never configures
+		// the prober still probes and reports with these.
+		probeCfg: DefaultProbeConfig(),
 	}
 }
 
@@ -235,6 +246,9 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("GET /inbounds/port-check", s.handlePortCheck)
 	admin.HandleFunc("GET /inbounds/{id}/link", s.handleInboundLink)
 	admin.HandleFunc("POST /inbounds/{id}/ping", s.handleInboundPing)
+	admin.HandleFunc("GET /probe", s.handleProbeSummary)
+	admin.HandleFunc("POST /probe/run", s.handleProbeRun)
+	admin.HandleFunc("GET /probe/history", s.handleProbeHistory)
 	admin.HandleFunc("POST /reality/keypair", s.handleGenerateRealityKeypair)
 	admin.HandleFunc("POST /reality/probe", s.handleRealityProbe)
 	admin.HandleFunc("GET /servers", s.handleListServers)
@@ -455,6 +469,20 @@ func (s *Server) handleListInbounds(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
+	}
+	// ?group= filters by group label (ADR-015): the empty value
+	// means "ungrouped". The filter is exact, after trimming — the
+	// probe page and the inbounds page both use it, and the
+	// distinct values for the filter chips come from the rows
+	// themselves (there is no groups table).
+	if q := strings.TrimSpace(r.URL.Query().Get("group")); r.URL.Query().Has("group") {
+		filtered := inbounds[:0]
+		for _, in := range inbounds {
+			if in.Group == q {
+				filtered = append(filtered, in)
+			}
+		}
+		inbounds = filtered
 	}
 	// "syncing" is transient: the applier tracks in-flight applies in
 	// memory and this overlays it, so the UI sees an apply in progress

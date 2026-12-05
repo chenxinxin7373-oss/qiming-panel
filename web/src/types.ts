@@ -45,6 +45,9 @@ export interface Inbound {
   sync_status: 'pending' | 'syncing' | 'synced' | 'failed'
   sync_detail?: string
   enabled: boolean
+  // Free-text group label (migration 012, ADR-015): "" = ungrouped.
+  // Display metadata only — changing it never bumps config_version.
+  group: string
   // Enabled-client count on this inbound, filled by the list endpoint
   // (simple-mode rows show it; absent on single-inbound responses).
   client_count?: number
@@ -243,4 +246,59 @@ export interface AuditListResponse {
   total: number
   limit: number
   offset: number
+}
+
+// ProbeRecord mirrors internal/core/types.go ProbeRecord (ADR-015):
+// one probe sample. latency_ms is -1 when not applicable (a server
+// online snapshot has no dial to time).
+export interface ProbeRecord {
+  id: number
+  target_type: 'inbound' | 'server'
+  target_id: number
+  ok: boolean
+  latency_ms: number
+  error?: string
+  created_at: string
+}
+
+export interface ProbeServerItem {
+  id: number
+  name: string
+  address: string
+  status: 'online' | 'offline'
+  is_local: boolean
+  xray_running: boolean
+  last_seen_at?: string | null
+  latest?: ProbeRecord | null
+}
+
+export interface ProbeInboundItem {
+  id: number
+  server_id: number
+  server_is_local: boolean
+  name: string
+  protocol: string
+  port: number
+  enabled: boolean
+  group: string
+  sync_status: Inbound['sync_status']
+  latest?: ProbeRecord | null
+}
+
+export interface ProbeSummary {
+  servers: ProbeServerItem[]
+  inbounds: ProbeInboundItem[]
+  prober: {
+    enabled: boolean
+    interval: string
+    retention_hours: number
+    max_per_target: number
+  }
+}
+
+export interface ProbeRunResult {
+  servers: number
+  inbounds: number
+  failed: number
+  pruned: number
 }

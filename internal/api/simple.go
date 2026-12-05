@@ -57,6 +57,8 @@ type createSimpleInboundRequest struct {
 	Protocol    string `json:"protocol"` // vless (default), trojan, shadowsocks, vmess, hysteria2
 	Port        int    `json:"port"`     // 0 = default 443
 	Name        string `json:"name"`
+	// Group is the free-text group label (migration 012, ADR-015).
+	Group       string `json:"group"`
 	Dest        string `json:"dest"` // host or host:port, e.g. www.microsoft.com (vless/trojan+reality)
 	Fingerprint string `json:"fingerprint"`
 	PrivateKey  string `json:"private_key"` // both or neither; neither = auto-generate
@@ -118,6 +120,11 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "unsupported protocol "+protocol+": only vless, trojan, shadowsocks, vmess and hysteria2 are supported", http.StatusBadRequest)
 		return
 	}
+	group, gerr := validateGroupName(req.Group)
+	if gerr != nil {
+		http.Error(w, gerr.Error(), http.StatusBadRequest)
+		return
+	}
 	if protocol == "shadowsocks" {
 		method := req.Method
 		if method == "" {
@@ -132,7 +139,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0)
+		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
 		if err != nil {
 			http.Error(w, err.Error(), code)
 			return
@@ -150,7 +157,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0)
+		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
 		if err != nil {
 			http.Error(w, err.Error(), code)
 			return
@@ -178,7 +185,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0)
+		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
 		if err != nil {
 			http.Error(w, err.Error(), code)
 			return
@@ -229,7 +236,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0)
+	in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
 	if err != nil {
 		http.Error(w, err.Error(), code)
 		return
@@ -543,7 +550,10 @@ func (s *Server) handleInboundLink(w http.ResponseWriter, r *http.Request) {
 // local server (127.0.0.1:port — the managed Xray listens there) and
 // the server's address for a remote one. A stopped inbound (disabled
 // or zero-client empty config) answers ok:false, which is the honest
-// result — the row shows "未监听", not a crash.
+// result — the row shows "未监听", not a crash. The implementation is
+// shared with the background prober (s.pingInbound, ADR-015), so a
+// manual ping and a scheduled probe can never disagree; Hysteria2
+// (UDP) is checked against the local bind table instead of dialled.
 func (s *Server) handleInboundPing(w http.ResponseWriter, r *http.Request) {
 	inboundID, err := parsePathID(r, "id")
 	if err != nil {
@@ -555,20 +565,12 @@ func (s *Server) handleInboundPing(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "inbound not found", http.StatusNotFound)
 		return
 	}
-	target := net.JoinHostPort("127.0.0.1", strconv.Itoa(in.Port))
-	if sv, err := s.Store.GetServerByID(r.Context(), in.ServerID); err == nil && sv != nil && !sv.IsLocal {
-		target = net.JoinHostPort(sv.DialAddress(), strconv.Itoa(in.Port))
+	ok, latency, errMsg, target := s.pingInbound(r.Context(), in)
+	resp := map[string]any{
+		"ok": ok, "latency_ms": latency, "target": target,
 	}
-	start := time.Now()
-	conn, err := net.DialTimeout("tcp", target, 3*time.Second)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok": false, "latency_ms": -1, "error": err.Error(), "target": target,
-		})
-		return
+	if errMsg != "" {
+		resp["error"] = errMsg
 	}
-	_ = conn.Close()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "latency_ms": time.Since(start).Milliseconds(), "target": target,
-	})
+	writeJSON(w, http.StatusOK, resp)
 }

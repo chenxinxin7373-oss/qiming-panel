@@ -15,7 +15,8 @@
 - SQLite（默认）/ PostgreSQL（可选），Docker 一键部署
 
 v0.2 已交付：多服务器 Agent 传输（WebSocket 主通道 + HTTP 拉取兜底、Agent token 鉴权、心跳与离线判定，见 `docs/adr/ADR-005.md`）；ACME 证书管理（见 `docs/adr/ADR-006.md`）；简易模式（见 `docs/adr/ADR-007.md`）；本地多入站合并下发（见 `docs/adr/ADR-008.md`）；**协议扩展 Trojan + Shadowsocks（见 `docs/adr/ADR-009.md`）**：入站协议新增 trojan（仅 + REALITY，不做 + TLS）与 shadowsocks（SS2022 默认 2022-blake3-aes-256-gcm，另支持 2022-blake3-aes-128-gcm 与 aes-128/256-gcm、chacha20-poly1305、xchacha20-poly1305）；简易模式可先选协议再建入站；订阅三种格式都出 trojan / ss 节点（SS2022 订阅密码是 `服务端密钥:用户密钥`，见 ADR-009 §3）。**订阅格式扩展 Surge / Loon 与临时订阅（见 `docs/adr/ADR-013.md`）**：订阅新增 `?client=surge|loon`（Surge 出 VLESS+REALITY 与 SS，Trojan+REALITY 因 Surge 不支持而省略并注释；Loon 三种协议都出），不带 `client` 参数时按 User-Agent 自动识别（认不出返回通用链接）；临时订阅支持 `max_uses` / `expires_at`，用完或过期返回 410，计数原子防超用。**协议扩展 VMess / Hysteria2 / Trojan+TLS（见 `docs/adr/ADR-014.md`）**：入站协议新增 vmess（TCP / WS，alterId 0，默认 aes-128-gcm）与 hysteria2（UDP + TLS，密码凭据），Trojan 新增 + TLS（面板域名 ACME 证书，证书分发见 ADR-014 §4：本地落盘 `<config-dir>/certs/<域名>.crt/.key`，远程随 Agent 命令下发，续期自动重下发）；TUIC 服务端被 Xray-core 阻塞（无 TUIC 入站），订阅渲染已就绪、待 sidecar。
-v0.2 待做：探针与订阅格式。见 `docs/adr/ADR-001.md` 与架构文档。
+**探针页与节点分组（见 `docs/adr/ADR-015.md`）**：前端「探针监控」页展示每台服务器的在线状态（Agent 心跳）与每个入站的最近延迟（Master 拨测端口；Hysteria2 本机看 UDP 绑定表，远端暂不支持探测）；后台探测器默认每 5 分钟跑一轮（`QIMING_PROBE_INTERVAL` 可配），结果写进 `probe_history`（保留最近 24 小时、每目标最多 100 条），探测只观测、永不触发下发；入站加自由文本分组（`group`），列表可按分组筛选，改分组不 bump 版本。
+v0.2 待做：见 `docs/comparison-3x-ui-mmw.md`（P1 剩余：TUIC 服务端被 Xray-core 阻塞、主机指标未做）。见 `docs/adr/ADR-001.md` 与架构文档。
 
 ## 快速开始
 
@@ -142,6 +143,11 @@ server_id / port / dest / fingerprint，密钥对与 shortId 省略即自动生�
 `POST /api/v1/admin/reality/probe`（拨测候选域名延迟）、
 `GET /api/v1/admin/inbounds/{id}/link`（第一个启用 client 的 vless:// 链接，无有效
 client 时 404）、`POST /api/v1/admin/inbounds/{id}/ping`（拨入站端口测延迟）。
+探针页接口（v0.2 P1，ADR-015）：`GET /api/v1/admin/probe`（服务器在线快照 + 入站最近延迟汇总）、
+`POST /api/v1/admin/probe/run`（手动立即探测）、`GET /api/v1/admin/probe/history?target=inbound:<id>|server:<id>&limit=100`（探测历史）。
+分组（v0.2 P1，ADR-015）：`POST /inbounds` 与 `POST /inbounds/simple` 接受 `group`（自由文本，空为未分组）；
+`PATCH /inbounds/{id}` 接受 `group`（只改展示，不 bump `config_version`、不触发下发）；
+`GET /inbounds?group=<标签>` 按分组筛选（空值 = 未分组）；克隆继承源入站的分组。
 入站列表额外返回 `client_count`（启用 client 数）。期望配置无法构建时 409，下发失败 500，失败原因写进 `sync_detail`）。
 零 client 不再 409（见下节「零有效 client 时下发空配置」）。开通/停用 client、
 改入站、停用用户、改用户状态/到期/流量上限都会让入站 config_version+1、
@@ -293,7 +299,7 @@ Master 重启时启动扫描会对**所有**入站做一次 ensure，而不只�
 - 每次下发（自动/手动）都记审计日志（`inbound.auto_apply` / `inbound.apply`）
   与一条 Master 日志（`auto-apply: inbound <id> config_version=<v> <status>`）。
 - 手动下发仍可用 `qiming-agent -apply`（见 RUNBOOK.md），两者共用同一份 live
-  配置与备份目录；ACME、探针页是 v0.2 的后续切片。
+  配置与备份目录。
 
 > 注意：订阅里节点的 `server` 取自服务器的 `address` 字段（migration 003）。
 > 启动时请用 `QIMING_SERVER_ADDRESS`（或兼容的 `QIMING_SERVER_NAME`）设成可拨号的
@@ -413,7 +419,8 @@ This project is a self-hosted server-management tool for learning and personal u
 - `.tools/xray/` — Xray-core v26.11.9 二进制（gitignored）+ `install.sh` / `README.md`（下载与 SHA-256 校验）
 - `internal/agentproto` — Master-Agent 协议（信封、hello/command/commands/result/heartbeat、AppliedVersion、版本守卫、心跳与离线常量）
 - `internal/store` — 仓储接口 + SQLite 实现 + 版本化 migration（10 张核心表；迁移 005 给 servers 表加 `is_local` / `xray_running`；迁移 006 新增 settings 键值表，供 ACME 配置用）
-- `internal/cert` — ACME 自动证书（autocert 实现，见 ADR-006；v0.1 曾是占位）、`internal/probe` — v0.2 占位（接口 + TODO）
+- `internal/cert` — ACME 自动证书（autocert 实现，见 ADR-006；v0.1 曾是占位）
+- `internal/api/probe.go` — 探针页后端：后台探测器（默认 5 分钟一轮）、`probe_history` 读写、探针汇总/手动触发/历史接口（见 ADR-015）；`internal/probe` 仍是主机指标（CPU/内存/磁盘）的 v0.2 占位（接口 + TODO），探针页目前只用 Agent 心跳已有的在线状态
 - `web/` — React + Vite + TypeScript，构建产物由 Go embed 嵌入
 
 ## 安全要点

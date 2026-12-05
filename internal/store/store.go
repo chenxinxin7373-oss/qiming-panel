@@ -26,6 +26,7 @@ type Store interface {
 	SettingStore
 	AuditStore
 	BackupStore
+	ProbeStore
 	// Migrate applies versioned migrations; Close releases the handle.
 	Migrate(ctx context.Context) error
 	Close() error
@@ -218,6 +219,26 @@ type AuditStore interface {
 	// ListAuditFiltered returns the newest-first page plus the total
 	// count of rows matching the filter (for pagination).
 	ListAuditFiltered(ctx context.Context, f AuditFilter) ([]core.AuditLog, int, error)
+}
+
+// ProbeStore is the probe-history surface (v0.2 P1, ADR-015). The
+// prober is the only writer; the probe page reads. Retention is
+// enforced by PruneProbeHistory, called by the prober after each
+// cycle — the schema itself never deletes.
+type ProbeStore interface {
+	// RecordProbe appends one probe sample (created_at is the DB
+	// default; the caller does not set it).
+	RecordProbe(ctx context.Context, p *core.ProbeRecord) error
+	// ListProbeHistory returns the newest-first samples for one
+	// target, at most limit rows (limit <= 0 means 100).
+	ListProbeHistory(ctx context.Context, targetType string, targetID int64, limit int) ([]core.ProbeRecord, error)
+	// LatestProbes returns the newest sample per target of one
+	// type, keyed by target id. Targets never probed are absent.
+	LatestProbes(ctx context.Context, targetType string) (map[int64]core.ProbeRecord, error)
+	// PruneProbeHistory deletes rows older than olderThan, then
+	// caps each target at maxPerTarget newest rows. It returns the
+	// total rows deleted.
+	PruneProbeHistory(ctx context.Context, olderThan time.Time, maxPerTarget int) (int64, error)
 }
 
 // BackupStore is the database backup / restore surface (v0.2 P0).

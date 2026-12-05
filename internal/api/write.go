@@ -852,6 +852,10 @@ type createInboundRequest struct {
 	Name           string          `json:"name"`
 	GroupID        *int64          `json:"group_id"`
 	Sort           int             `json:"sort"`
+	// Group is the free-text group label (migration 012, ADR-015):
+	// "" = ungrouped. Display metadata only — it never affects the
+	// desired config.
+	Group string `json:"group"`
 }
 
 // portInUse reports whether an enabled inbound already listens on the
@@ -913,7 +917,12 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	in, node, code, err := s.createInboundPersist(r, serverID, protocol, req.Port, req.Settings, req.StreamSettings, req.Name, req.GroupID, req.Sort, "expert", 0)
+	group, err := validateGroupName(req.Group)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	in, node, code, err := s.createInboundPersist(r, serverID, protocol, req.Port, req.Settings, req.StreamSettings, req.Name, req.GroupID, req.Sort, "expert", 0, group)
 	if err != nil {
 		http.Error(w, err.Error(), code)
 		return
@@ -964,12 +973,23 @@ func (s *Server) handleCloneInbound(w http.ResponseWriter, r *http.Request) {
 		groupID = node.GroupID
 	}
 	in, node, code, err := s.createInboundPersist(r, src.ServerID, src.Protocol, port,
-		json.RawMessage(src.Settings), json.RawMessage(src.StreamSettings), name, groupID, 0, "clone", src.ID)
+		json.RawMessage(src.Settings), json.RawMessage(src.StreamSettings), name, groupID, 0, "clone", src.ID, src.Group)
 	if err != nil {
 		http.Error(w, err.Error(), code)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
+}
+
+// validateGroupName normalises a group label: surrounding spaces
+// are trimmed, "" means ungrouped, and a label longer than 64
+// characters is rejected (it is a filter chip, not a sentence).
+func validateGroupName(group string) (string, error) {
+	group = strings.TrimSpace(group)
+	if len(group) > 64 {
+		return "", fmt.Errorf("group must be at most 64 characters")
+	}
+	return group, nil
 }
 
 // createInboundPersist is the shared tail of inbound creation (expert
@@ -980,8 +1000,9 @@ func (s *Server) handleCloneInbound(w http.ResponseWriter, r *http.Request) {
 // (validateInbound) — a bad config never reaches here. mode is
 // "expert", "simple" or "clone" and is recorded in the audit detail;
 // a clone is audited as inbound.clone with its source, and sourceID
-// is 0 for non-clones.
-func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol string, port int, settingsRaw, streamRaw json.RawMessage, name string, groupID *int64, sort int, mode string, sourceID int64) (*core.Inbound, *core.Node, int, error) {
+// is 0 for non-clones. group is the free-text group label (ADR-015);
+// a clone inherits its source's group.
+func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol string, port int, settingsRaw, streamRaw json.RawMessage, name string, groupID *int64, sort int, mode string, sourceID int64, group string) (*core.Inbound, *core.Node, int, error) {
 	ctx := r.Context()
 	inUse, err := s.portInUse(ctx, serverID, port, 0)
 	if err != nil {
@@ -997,7 +1018,7 @@ func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol 
 	in := &core.Inbound{
 		ServerID: serverID, Protocol: protocol, Port: port,
 		Settings: string(settingsRaw), StreamSettings: string(streamRaw),
-		ConfigVersion: 1, SyncStatus: "pending", Enabled: true,
+		ConfigVersion: 1, SyncStatus: "pending", Enabled: true, Group: group,
 	}
 	// The inbound is the node's single source of truth (doc §4): the
 	// node is auto-synced at creation. There is no create-node API.
@@ -1511,6 +1532,22 @@ func (s *Server) handlePatchInbound(w http.ResponseWriter, r *http.Request) {
 			}
 			newName = &v
 			changed = append(changed, "name")
+		case "group":
+			// Group is display metadata only (ADR-015): it never
+			// bumps config_version and never triggers an apply, so
+			// it does not set desiredChanged.
+			var v string
+			if err := json.Unmarshal(raw, &v); err != nil {
+				http.Error(w, "group must be a string", http.StatusBadRequest)
+				return
+			}
+			g, err := validateGroupName(v)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			in.Group = g
+			changed = append(changed, "group")
 		default:
 			http.Error(w, "unknown field "+k, http.StatusBadRequest)
 			return

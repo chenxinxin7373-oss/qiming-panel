@@ -3,13 +3,14 @@ import { api, ApiError, AuthError } from './api'
 import type { Me } from './types'
 import { ErrorBox, Loading } from './ui'
 import InboundsPage from './pages/InboundsPage'
+import ProbePage from './pages/ProbePage'
 import ServersPage from './pages/ServersPage'
 import UsersPage from './pages/UsersPage'
 import UserDetailPage from './pages/UserDetailPage'
 import CertPage from './pages/CertPage'
 import AuditPage from './pages/AuditPage'
 
-type View = 'inbounds' | 'servers' | 'users' | 'userDetail' | 'cert' | 'audit'
+type View = 'inbounds' | 'probe' | 'servers' | 'users' | 'userDetail' | 'cert' | 'audit'
 
 export default function App() {
   const [health, setHealth] = useState('检查中…')
@@ -179,6 +180,15 @@ export default function App() {
           服务器 / Agent
         </button>
         <button
+          className={view === 'probe' ? 'nav-btn active' : 'nav-btn'}
+          onClick={() => {
+            setView('probe')
+            setSelectedUser(null)
+          }}
+        >
+          探针监控
+        </button>
+        <button
           className={view === 'users' || view === 'userDetail' ? 'nav-btn active' : 'nav-btn'}
           onClick={() => {
             setView('users')
@@ -207,6 +217,7 @@ export default function App() {
         </button>
       </nav>
       {view === 'inbounds' && <InboundsPage onAuthError={handleAuthError} />}
+      {view === 'probe' && <ProbePage onAuthError={handleAuthError} />}
       {view === 'servers' && <ServersPage onAuthError={handleAuthError} />}
       {view === 'cert' && <CertPage onAuthError={handleAuthError} />}
       {view === 'audit' && <AuditPage onAuthError={handleAuthError} />}

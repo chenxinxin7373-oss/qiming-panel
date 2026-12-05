@@ -170,6 +170,47 @@ func main() {
 	apiSrv.StartScanner(scanInterval)
 	defer apiSrv.StopScanner()
 
+	// Prober (v0.2 P1, ADR-015): background inbound latency / server
+	// online observation, persisted as probe_history for the probe
+	// page. QIMING_PROBE_ENABLED=false disables it;
+	// QIMING_PROBE_INTERVAL is a Go duration (default 5m);
+	// QIMING_PROBE_RETENTION_HOURS is how long samples are kept
+	// (default 24); QIMING_PROBE_MAX_PER_TARGET caps the samples
+	// kept per inbound / server (default 100). Probing is
+	// observation only: it never touches sync_status and never
+	// triggers an apply.
+	probeEnabled := envBool("QIMING_PROBE_ENABLED", true)
+	probeInterval := 5 * time.Minute
+	if v := os.Getenv("QIMING_PROBE_INTERVAL"); v != "" {
+		if d, err := time.ParseDuration(v); err != nil || d <= 0 {
+			log.Printf("warning: invalid QIMING_PROBE_INTERVAL %q, using 5m", v)
+		} else {
+			probeInterval = d
+		}
+	}
+	probeRetentionHours := 24
+	if v := os.Getenv("QIMING_PROBE_RETENTION_HOURS"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err != nil || n < 1 {
+			log.Printf("warning: invalid QIMING_PROBE_RETENTION_HOURS %q, using 24", v)
+		} else {
+			probeRetentionHours = n
+		}
+	}
+	probeMaxPerTarget := 100
+	if v := os.Getenv("QIMING_PROBE_MAX_PER_TARGET"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err != nil || n < 1 {
+			log.Printf("warning: invalid QIMING_PROBE_MAX_PER_TARGET %q, using 100", v)
+		} else {
+			probeMaxPerTarget = n
+		}
+	}
+	apiSrv.ConfigureProber(api.ProbeConfig{
+		Enabled: probeEnabled, Interval: probeInterval,
+		RetentionHours: probeRetentionHours, MaxPerTarget: probeMaxPerTarget,
+	})
+	apiSrv.StartProber()
+	defer apiSrv.StopProber()
+
 	// ACME automatic certificates (v0.2, ADR-006). Env vars are the
 	// defaults; DB settings (written by POST /api/v1/admin/cert/domain)
 	// override them. Enabling needs a restart — the listeners below

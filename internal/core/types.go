@@ -80,6 +80,9 @@ type Server struct {
 // Enabled is the soft-delete flag (migration 002): a disabled inbound is
 // excluded from subscriptions and from the desired config; it is never
 // physically deleted (doc §6).
+// Group (migration 012, ADR-015) is a free-text group label, "" =
+// ungrouped. It is display metadata only: changing it never bumps
+// config_version and never triggers an apply.
 type Inbound struct {
 	ID             int64     `json:"id"`
 	ServerID       int64     `json:"server_id"`
@@ -91,6 +94,7 @@ type Inbound struct {
 	SyncStatus     string    `json:"sync_status"`           // pending | syncing | synced | failed
 	SyncDetail     string    `json:"sync_detail,omitempty"` // last apply failure, '' on success
 	Enabled        bool      `json:"enabled"`
+	Group          string    `json:"group"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
 }
@@ -241,4 +245,20 @@ type AuditLog struct {
 	Target      string    `json:"target,omitempty"`
 	Detail      string    `json:"detail,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
+}
+
+// ProbeRecord — probe_history table (v0.2 P1, ADR-015): one probe
+// sample. TargetType is "inbound" (a port probe: TCP dial, or a UDP
+// bind check for Hysteria2 — LatencyMs is the dial time in ms) or
+// "server" (a heartbeat-derived online snapshot — LatencyMs is -1,
+// there is no dial to time). OK=false rows carry the reason in
+// Error. The prober is the only writer; the probe page reads.
+type ProbeRecord struct {
+	ID         int64     `json:"id"`
+	TargetType string    `json:"target_type"` // inbound | server
+	TargetID   int64     `json:"target_id"`
+	OK         bool      `json:"ok"`
+	LatencyMs  int64     `json:"latency_ms"` // -1 = not applicable (server snapshot)
+	Error      string    `json:"error,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
 }

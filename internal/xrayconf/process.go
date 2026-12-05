@@ -203,6 +203,12 @@ func (pm *ProcessManager) ProbeListeners(listeners []Listener, timeout time.Dura
 	return nil
 }
 
+// UDPPortBound reports whether any socket is bound to the UDP port
+// on this host (exported for the prober, ADR-015: a UDP dial
+// "succeeds" even when nothing listens, so the probe needs the bind
+// table instead). See udpPortBound for the table layout.
+func UDPPortBound(port int) bool { return udpPortBound(port) }
+
 // udpPortBound reports whether any socket is bound to the UDP port
 // on this host, by reading the kernel's UDP tables. /proc/net/udp
 // lines are "sl local_address rem_address st ...", where

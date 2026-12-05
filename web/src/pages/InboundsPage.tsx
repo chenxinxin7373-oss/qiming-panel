@@ -57,6 +57,7 @@ interface SimpleForm {
   protocol: SimpleProtocol
   port: string
   name: string
+  group: string // free-text group label (ADR-015); '' = ungrouped
   destPreset: string // a preset host, or 'custom'
   destCustom: string
   fingerprint: string
@@ -75,6 +76,7 @@ const emptySimpleForm: SimpleForm = {
   protocol: 'vless',
   port: '443',
   name: '',
+  group: '',
   destPreset: 'www.microsoft.com',
   destCustom: '',
   fingerprint: 'chrome',
@@ -222,7 +224,7 @@ function parseSimpleInbound(ib: Inbound, nodeName: string): SimpleForm | null {
     }
     if (settings && typeof settings !== 'object') return null
     if (settings?.clients && settings.clients.length > 0) return null
-    const base: SimpleForm = { ...emptySimpleForm, port: String(ib.port), name: nodeName }
+    const base: SimpleForm = { ...emptySimpleForm, port: String(ib.port), name: nodeName, group: ib.group ?? '' }
     if (ib.protocol === 'shadowsocks') {
       // SS: settings carry method (+ server key for SS2022), the
       // stream is plain TCP. The server key must survive the edit —
@@ -311,11 +313,12 @@ interface InboundForm {
   protocol: string
   port: string
   name: string
+  group: string
   settings: string
   stream: string
 }
 
-const emptyForm: InboundForm = { protocol: 'vless', port: '443', name: '', settings: DEFAULT_SETTINGS, stream: DEFAULT_STREAM }
+const emptyForm: InboundForm = { protocol: 'vless', port: '443', name: '', group: '', settings: DEFAULT_SETTINGS, stream: DEFAULT_STREAM }
 
 function syncBadge(s: Inbound['sync_status'], detail?: string) {
   if (s === 'pending') return <span className="badge badge-warn">待下发到 Xray</span>
@@ -520,6 +523,16 @@ function SimpleInboundFields(props: {
         <span>节点展示名</span>
         <input value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="留空则自动生成，如 启明-443" />
       </label>
+      <label className="field">
+        <span>分组</span>
+        <input
+          value={f.group}
+          onChange={(e) => setF({ ...f, group: e.target.value })}
+          placeholder="留空为未分组，如 香港 / 美国 / 家宽"
+          maxLength={64}
+        />
+        <small>自由填写的分组标签；入站列表和探针页可以按分组筛选。改分组不触发下发。</small>
+      </label>
       {isSS ? (
         <label className="field">
           <span>加密方法 *</span>
@@ -657,6 +670,10 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
   // list arrives; the local server is the default filter.
   const [servers, setServers] = useState<Server[]>([])
   const [serverId, setServerId] = useState<number | null>(null)
+  // Group filter (ADR-015): 'all' = every group, '' = ungrouped,
+  // otherwise the exact group label. Client-side: the list is small
+  // and the filter chips must stay stable while filtering.
+  const [groupFilter, setGroupFilter] = useState<string>('all')
   const [formServerId, setFormServerId] = useState<number | null>(null)
 
   // --- simple mode state ---
@@ -863,6 +880,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         protocol: form.protocol,
         port: Number(form.port),
         name: form.name.trim() || undefined,
+        group: form.group.trim(),
         settings: JSON.parse(form.settings),
         stream_settings: JSON.parse(form.stream),
       })
@@ -898,6 +916,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         protocol: simpleForm.protocol,
         port,
         name: simpleForm.name.trim() || undefined,
+        group: simpleForm.group.trim(),
       }
       if (simpleForm.protocol === 'shadowsocks') {
         body.method = simpleForm.ssMethod
@@ -949,6 +968,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         protocol: ib.protocol,
         port: String(ib.port),
         name: nodeName,
+        group: ib.group ?? '',
         settings: JSON.stringify(JSON.parse(ib.settings), null, 2),
         stream: JSON.stringify(JSON.parse(ib.stream_settings), null, 2),
       })
@@ -966,6 +986,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
       const updated = await api.patch<Inbound>(`/api/v1/admin/inbounds/${editing.id}`, {
         port: Number(editForm.port),
         name: editForm.name.trim(),
+        group: editForm.group.trim(),
         settings: JSON.parse(editForm.settings),
         stream_settings: JSON.parse(editForm.stream),
       })
@@ -998,6 +1019,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
       const updated = await api.patch<Inbound>(`/api/v1/admin/inbounds/${editing.id}`, {
         port,
         name: editSimpleForm.name.trim(),
+        group: editSimpleForm.group.trim(),
         settings: JSON.parse(buildSimpleSettings(editSimpleForm)),
         stream_settings: JSON.parse(buildSimpleStream(editSimpleForm)),
       })
@@ -1122,6 +1144,16 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         />
       </label>
       <label className="field">
+        <span>分组</span>
+        <input
+          value={f.group}
+          onChange={(e) => setF({ ...f, group: e.target.value })}
+          placeholder="留空为未分组，如 香港 / 美国 / 家宽"
+          maxLength={64}
+        />
+        <small>自由填写的分组标签；改分组不触发下发。</small>
+      </label>
+      <label className="field">
         <span>settings（JSON）*</span>
         <textarea rows={4} value={f.settings} onChange={(e) => setF({ ...f, settings: e.target.value })} spellCheck={false} />
       </label>
@@ -1134,6 +1166,10 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
   )
 
   if (loading) return <Loading />
+
+  // Group filter (ADR-015): the distinct labels come from the loaded
+  // rows, so the chips never disappear while filtering.
+  const visibleInbounds = groupFilter === 'all' ? inbounds : inbounds.filter((ib) => (ib.group ?? '') === groupFilter)
 
   return (
     <section>
@@ -1155,6 +1191,18 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         {serverId !== null && !servers.find((s) => s.id === serverId)?.is_local && (
           <small>远端服务器：下发走 Agent（WebSocket 为主、HTTP 拉取兜底），Agent 离线时入站停留在 pending。</small>
         )}
+      </label>
+      <label className="field">
+        <span>分组筛选</span>
+        <select value={groupFilter} onChange={(e) => setGroupFilter(e.target.value)}>
+          <option value="all">全部分组</option>
+          <option value="">未分组</option>
+          {[...new Set(inbounds.map((ib) => ib.group).filter((g) => g !== ''))].sort().map((g) => (
+            <option key={g} value={g}>
+              {g}
+            </option>
+          ))}
+        </select>
       </label>
       <ErrorBox msg={err} onClose={() => setErr('')} />
       {notice && (
@@ -1272,12 +1320,15 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
 
       {inbounds.length === 0 ? (
         <p className="muted">这台服务器上还没有入站。点右上角「新建入站」，先建一个入站（VLESS / Trojan + REALITY，或 Shadowsocks）。</p>
+      ) : visibleInbounds.length === 0 ? (
+        <p className="muted">这个分组下没有入站。换个分组，或给入站填上这个分组。</p>
       ) : (
         <table className="table">
           <thead>
             <tr>
               <th>节点 / 端口</th>
               <th>协议</th>
+              <th>分组</th>
               <th>客户端</th>
               <th>流量（今日 / 累计）</th>
               <th>版本</th>
@@ -1288,7 +1339,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
             </tr>
           </thead>
           <tbody>
-            {inbounds.map((ib) => {
+            {visibleInbounds.map((ib) => {
               const ns = nodes[ib.id] ?? []
               const n = ns[0]
               const ping = pings[ib.id]
@@ -1300,6 +1351,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
                     <span className="muted">:{ib.port}</span>
                   </td>
                   <td>{ib.protocol}</td>
+                  <td>{ib.group ? ib.group : <span className="muted">未分组</span>}</td>
                   <td>{ib.client_count ?? '—'}</td>
                   <td>
                     {/* Traffic (ADR-012): today, and the total over
