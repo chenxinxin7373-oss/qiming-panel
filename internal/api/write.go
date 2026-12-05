@@ -393,41 +393,54 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	inUse, err := s.portInUse(r.Context(), serverID, req.Port, 0)
+	in, node, code, err := s.createInboundPersist(r, serverID, req.Port, req.Settings, req.StreamSettings, req.Name, req.GroupID, req.Sort, "expert")
 	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		http.Error(w, err.Error(), code)
 		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
+}
+
+// createInboundPersist is the shared tail of inbound creation (expert
+// JSON form and the simple form — internal/api/simple.go): port
+// conflict check, default name, the transactional
+// CreateInboundWithNode, auto-apply notification and the audit log.
+// The caller must already have validated the desired config
+// (validateVLESSInbound) — a bad config never reaches here. mode is
+// "expert" or "simple" and is recorded in the audit detail only.
+func (s *Server) createInboundPersist(r *http.Request, serverID int64, port int, settingsRaw, streamRaw json.RawMessage, name string, groupID *int64, sort int, mode string) (*core.Inbound, *core.Node, int, error) {
+	ctx := r.Context()
+	inUse, err := s.portInUse(ctx, serverID, port, 0)
+	if err != nil {
+		return nil, nil, http.StatusInternalServerError, fmt.Errorf("internal error")
 	}
 	if inUse {
-		http.Error(w, "port already in use on this server", http.StatusConflict)
-		return
+		return nil, nil, http.StatusConflict, fmt.Errorf("port already in use on this server")
 	}
-	name := strings.TrimSpace(req.Name)
+	name = strings.TrimSpace(name)
 	if name == "" {
-		name = fmt.Sprintf("启明-%d", req.Port)
+		name = fmt.Sprintf("启明-%d", port)
 	}
 	in := &core.Inbound{
-		ServerID: serverID, Protocol: "vless", Port: req.Port,
-		Settings: string(req.Settings), StreamSettings: string(req.StreamSettings),
+		ServerID: serverID, Protocol: "vless", Port: port,
+		Settings: string(settingsRaw), StreamSettings: string(streamRaw),
 		ConfigVersion: 1, SyncStatus: "pending", Enabled: true,
 	}
 	// The inbound is the node's single source of truth (doc §4): the
 	// node is auto-synced at creation. There is no create-node API.
 	node := &core.Node{
-		Name: name, GroupID: req.GroupID, Enabled: true, Sort: req.Sort,
+		Name: name, GroupID: groupID, Enabled: true, Sort: sort,
 	}
-	if err := s.Store.CreateInboundWithNode(r.Context(), in, node); err != nil {
+	if err := s.Store.CreateInboundWithNode(ctx, in, node); err != nil {
 		if isUniqueViolation(err) {
-			http.Error(w, "port already in use on this server", http.StatusConflict)
-			return
+			return nil, nil, http.StatusConflict, fmt.Errorf("port already in use on this server")
 		}
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+		return nil, nil, http.StatusInternalServerError, fmt.Errorf("internal error")
 	}
 	s.notifyApply(in.ID)
 	s.audit(r, "inbound.create", fmt.Sprintf("inbound:%d", in.ID),
-		fmt.Sprintf("protocol=vless port=%d sync_status=pending", in.Port))
-	writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
+		fmt.Sprintf("protocol=vless port=%d mode=%s sync_status=pending", in.Port, mode))
+	return in, node, 0, nil
 }
 
 // --- clients (grants) ---

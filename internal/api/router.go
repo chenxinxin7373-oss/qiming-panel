@@ -46,6 +46,11 @@ type Server struct {
 	certHolder      *cert.Holder
 	certFactory     func(cert.Config) (*cert.Manager, error)
 	certCacheDir    string
+	// xrayBin is the Master's configured xray-core binary (set by main
+	// from -xray-bin / QIMING_XRAY_BIN). The simple-mode keypair
+	// endpoint shells out to it for `xray x25519`; "" means "xray" on
+	// PATH (xrayconf.GenerateRealityKeypair applies the same default).
+	xrayBin string
 	// secureCookies marks the session cookie Secure (only when the
 	// Master itself serves HTTPS, i.e. ACME is on — main sets it).
 	secureCookies bool
@@ -61,6 +66,10 @@ func (s *Server) SetCertFactory(f func(cert.Config) (*cert.Manager, error)) {
 
 // SetCertCacheDir records where certificates are cached (shown in status).
 func (s *Server) SetCertCacheDir(dir string) { s.certCacheDir = dir }
+
+// SetXrayBin records the Master's xray-core binary path (simple-mode
+// REALITY keypair generation shells out to it).
+func (s *Server) SetXrayBin(bin string) { s.xrayBin = bin }
 
 // SetSecureCookies makes the session cookie Secure (HTTPS only).
 func (s *Server) SetSecureCookies(v bool) { s.secureCookies = v }
@@ -166,6 +175,12 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("POST /plans", s.handleCreatePlan)
 	admin.HandleFunc("GET /inbounds", s.handleListInbounds)
 	admin.HandleFunc("POST /inbounds", s.handleCreateInbound)
+	admin.HandleFunc("POST /inbounds/simple", s.handleCreateSimpleInbound)
+	admin.HandleFunc("GET /inbounds/port-check", s.handlePortCheck)
+	admin.HandleFunc("GET /inbounds/{id}/link", s.handleInboundLink)
+	admin.HandleFunc("POST /inbounds/{id}/ping", s.handleInboundPing)
+	admin.HandleFunc("POST /reality/keypair", s.handleGenerateRealityKeypair)
+	admin.HandleFunc("POST /reality/probe", s.handleRealityProbe)
 	admin.HandleFunc("GET /servers", s.handleListServers)
 	admin.HandleFunc("POST /servers", s.handleRegisterServer)
 	admin.HandleFunc("POST /servers/{id}/revoke", s.handleRevokeServerToken)
@@ -345,6 +360,14 @@ func (s *Server) handleListPlans(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, plans)
 }
 
+// inboundListItem is an Inbound plus its enabled-client count, for the
+// inbound list (simple-mode rows show how many users are on each node
+// without a second round-trip per row).
+type inboundListItem struct {
+	*core.Inbound
+	ClientCount int `json:"client_count"`
+}
+
 func (s *Server) handleListInbounds(w http.ResponseWriter, r *http.Request) {
 	// ?server_id= selects the server (default 1, the local server).
 	// v0.1 listed only the local server; v0.2 lists any server's
@@ -370,7 +393,19 @@ func (s *Server) handleListInbounds(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, inbounds)
+	items := make([]inboundListItem, 0, len(inbounds))
+	for i := range inbounds {
+		count := 0
+		if clients, err := s.Store.ListClientsByInbound(r.Context(), inbounds[i].ID); err == nil {
+			for _, c := range clients {
+				if c.Enabled {
+					count++
+				}
+			}
+		}
+		items = append(items, inboundListItem{Inbound: &inbounds[i], ClientCount: count})
+	}
+	writeJSON(w, http.StatusOK, items)
 }
 
 // --- user handlers ---

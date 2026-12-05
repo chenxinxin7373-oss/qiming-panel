@@ -260,8 +260,9 @@ curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users \
   -H 'Content-Type: application/json' \
   -d '{"username":"alice","password":"AlicePass123","role":"user","plan_id":1,"expires_at":"2030-01-01T00:00:00Z","traffic_limit_bytes":107374182400}'
 
-# 入站：v0.1 只接受 VLESS + REALITY。REALITY 密钥对用 `xray x25519` 生成，
-# 下例的 AAAA…/AbCd… 只是占位。shortId 必填（Xray 要求非空 shortIds）。
+# 入站：v0.1 只接受 VLESS + REALITY。面板简易模式自动生成 REALITY 密钥对
+# （`POST /api/v1/admin/inbounds/simple`，只给端口和域名）；专家模式的密钥对
+# 用 `xray x25519` 生成，下例的 AAAA…/AbCd… 只是占位。shortId 必填（Xray 要求非空 shortIds）。
 # 创建后 sync_status=pending——只记录期望配置，下发见下节“下发到真实 Xray”。
 curl -s -b cookies.txt -X POST $BASE/api/v1/admin/inbounds \
   -H 'Content-Type: application/json' \

@@ -54,7 +54,7 @@ Xray-core 版本：**v26.11.9**（XTLS/Xray-core，2026-11-09），见 `.tools/x
 打开 http://127.0.0.1:12889/ ，用初始管理员登录（首次启动见启动日志或 `QIMING_ADMIN_USER` / `QIMING_ADMIN_PASSWORD`），进入管理页：
 
 - **登录页**：用户名 / 密码，`POST /api/v1/login`，会话是 HttpOnly cookie（`qiming_session`）；未登录访问管理页自动回登录页；退出调用 `POST /api/v1/logout`，服务端会话真正删除。
-- **入站管理**：列表（协议、端口、config_version、sync_status——pending 显示“待下发到 Xray”，syncing 显示“下发中…”，failed 显示失败原因 + “重试下发”按钮）、新建（仅 VLESS + REALITY，前端先校验 JSON 与 REALITY 公钥/SNI，缺失会提示）、编辑（保存后 version+1、自动下发）、停用、节点开关、每行“立即下发”按钮（手动触发一次下发）。入站是节点的唯一事实来源，没有单独创建节点的入口。入站变 pending 后约 1 秒内自动下发，列表每 2 秒静默刷新直到状态落定（synced/failed），无需手动轮询。
+- **入站管理**：列表（协议、端口、客户端数、config_version、sync_status——pending 显示“待下发到 Xray”，syncing 显示“下发中…”，failed 显示失败原因 + “重试下发”按钮；每行“复制链接”“测延迟”）、新建默认**简易模式**（只填服务器、节点名、端口、REALITY 域名、指纹，密钥对与 shortId 由服务器自动生成；端口提交前预检占用、域名可探测延迟选最优）、**专家模式**保留手写 settings / stream_settings JSON、编辑（简易模板建的入站用简易表单改，换域名不换密钥；保存后 version+1、自动下发）、停用、节点开关、每行“立即下发”按钮（手动触发一次下发）。入站是节点的唯一事实来源，没有单独创建节点的入口。入站变 pending 后约 1 秒内自动下发，列表每 2 秒静默刷新直到状态落定（synced/failed），无需手动轮询。
 - **用户与套餐**：用户列表与创建（密码至少 8 位）、改状态/套餐/到期/流量、改密码、停用（级联禁用 clients、吊销订阅）；重新启用会恢复 grants（订阅 token 不恢复，需重新签发）。套餐列表与创建。列表里永远不出现 `password_hash`。
 - **用户详情 / 订阅**：开通入站（生成 UUID，重复开通 409）、签发订阅（token 明文**只显示一次**，带复制按钮和 Clash / SingBox / 通用链接三个地址）、吊销（吊销后订阅地址立即 404）。订阅列表只含元数据，明文与哈希都不展示。
 
@@ -82,10 +82,15 @@ curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users \
   -d '{"username":"alice","password":"AlicePass123","role":"user","plan_id":1,"expires_at":"2030-01-01T00:00:00Z","traffic_limit_bytes":107374182400}'
 
 # 3. 创建入站：v0.1 只接受 VLESS + REALITY（含 Vision），其他协议 400
-#    REALITY 密钥对必须用 `xray x25519` 生成，下例的 AAAA…/AbCd… 只是占位；
-#    shortId 必填（Xray 要求非空 shortIds）
+#    面板里默认走简易模式：只填端口和 REALITY 域名，密钥对与 shortId
+#    由服务器自动生成（`POST /api/v1/admin/reality/keypair`，或简易创建
+#    时省略密钥字段自动生成）。下面是专家模式的等价 curl：密钥对用
+#    `xray x25519` 生成，下例的 AAAA…/AbCd… 只是占位；shortId 必填
+#    （Xray 要求非空 shortIds）
 #    创建后 config_version=1、sync_status=pending，并自动同步创建同名节点；
 #    约 1 秒后 Master 自动下发到本机 Xray（见下节「自动下发」），无需再跑命令
+#    简易模式等价调用：POST /api/v1/admin/inbounds/simple
+#    -d '{"server_id":1,"port":443,"dest":"www.microsoft.com"}'
 curl -s -b cookies.txt -X POST $BASE/api/v1/admin/inbounds \
   -H 'Content-Type: application/json' \
   -d '{"server_id":1,"protocol":"vless","port":443,"name":"启明-香港-01",
@@ -117,7 +122,15 @@ curl -s "$BASE/sub/<token>?client=clash"
 下发相关：`GET /api/v1/admin/inbounds/{id}/desired-config`（期望配置，入站 + 全部有效
 clients 合并生成）、`POST /api/v1/admin/inbounds/{id}/sync-status`（`synced`/`failed`，
 走审计日志）、`POST /api/v1/admin/inbounds/{id}/apply`（手动一键下发，成功返回下发后
-的入站；期望配置无法构建时 409，下发失败 500，失败原因写进 `sync_detail`）。
+的入站，失败 500）。
+简易模式配套接口（v0.2，ADR-007）：`POST /api/v1/admin/inbounds/simple`（只给
+server_id / port / dest / fingerprint，密钥对与 shortId 省略即自动生成）、
+`POST /api/v1/admin/reality/keypair`（现场生成一对 REALITY 密钥 + shortId，不落库）、
+`GET /api/v1/admin/inbounds/port-check?server_id=&port=`（占用与否 + 建议端口）、
+`POST /api/v1/admin/reality/probe`（拨测候选域名延迟）、
+`GET /api/v1/admin/inbounds/{id}/link`（第一个启用 client 的 vless:// 链接，无有效
+client 时 404）、`POST /api/v1/admin/inbounds/{id}/ping`（拨入站端口测延迟）。
+入站列表额外返回 `client_count`（启用 client 数）。期望配置无法构建时 409，下发失败 500，失败原因写进 `sync_detail`）。
 零 client 不再 409（见下节「零有效 client 时下发空配置」）。开通/停用 client、
 改入站、停用用户、改用户状态/到期/流量上限都会让入站 config_version+1、
 sync_status 回 pending，并触发自动下发。

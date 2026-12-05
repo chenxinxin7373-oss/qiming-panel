@@ -1,0 +1,379 @@
+// Simple-mode inbound handlers (v0.2, ADR-007): create an inbound
+// without writing JSON and without running `xray x25519` by hand.
+// The simple form only ever produces the fixed VLESS + REALITY + TCP +
+// Vision template (xrayconf.BuildSimpleInbound); the expert JSON form
+// in write.go is untouched and stays available for debugging.
+//
+// Endpoints (all admin-only, under /api/v1/admin/):
+//   POST /reality/keypair    — fresh REALITY keypair + shortId
+//   POST /inbounds/simple    — create from plain fields
+//   GET  /inbounds/port-check?server_id=&port= — conflict + suggestion
+//   POST /reality/probe      — TCP latency to dest candidates
+//   GET  /inbounds/{id}/link — vless:// link of the first active client
+//   POST /inbounds/{id}/ping — TCP dial to the inbound port
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/sub"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
+)
+
+// POST /reality/keypair — generates a fresh REALITY keypair with the
+// Master's xray binary (`xray x25519`) plus a random shortId. Nothing
+// is persisted: the caller stores the pair by creating an inbound
+// (simple create auto-generates when the keys are omitted, so the UI
+// only calls this to preview / regenerate before submitting). A
+// missing xray binary is a 500 with a plain-language reason — never a
+// fake keypair, which would fail `xray -test` later and strand the
+// inbound in failed.
+func (s *Server) handleGenerateRealityKeypair(w http.ResponseWriter, r *http.Request) {
+	keys, err := xrayconf.GenerateRealityKeypair(s.xrayBin)
+	if err != nil {
+		http.Error(w, "cannot generate REALITY keypair: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"private_key": keys.PrivateKey,
+		"public_key":  keys.PublicKey,
+		"short_id":    xrayconf.GenerateShortID(4),
+	})
+}
+
+type createSimpleInboundRequest struct {
+	ServerID    int64  `json:"server_id"`
+	Port        int    `json:"port"` // 0 = default 443
+	Name        string `json:"name"`
+	Dest        string `json:"dest"` // host or host:port, e.g. www.microsoft.com
+	Fingerprint string `json:"fingerprint"`
+	PrivateKey  string `json:"private_key"` // both or neither; neither = auto-generate
+	PublicKey   string `json:"public_key"`
+	ShortID     string `json:"short_id"` // empty = auto-generate
+}
+
+// POST /inbounds/simple — create a VLESS + REALITY inbound from plain
+// fields. Keys and shortId are auto-generated when omitted; the port
+// defaults to 443. The built settings/stream go through the exact
+// same validation and persistence as the expert form
+// (validateVLESSInbound + createInboundPersist), so a simple inbound
+// is byte-identical in kind to an expert one — only the input differs.
+func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Request) {
+	var req createSimpleInboundRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	serverID := req.ServerID
+	if serverID == 0 {
+		serverID = 1
+	}
+	if _, err := s.Store.GetServerByID(r.Context(), serverID); err != nil {
+		http.Error(w, "server not found", http.StatusBadRequest)
+		return
+	}
+	port := req.Port
+	if port == 0 {
+		port = 443
+	}
+	if port < 1 || port > 65535 {
+		http.Error(w, "port must be 1-65535", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Dest) == "" {
+		http.Error(w, "dest is required (REALITY 回落目标域名，如 www.microsoft.com)", http.StatusBadRequest)
+		return
+	}
+	keys := xrayconf.RealityKeypair{PrivateKey: req.PrivateKey, PublicKey: req.PublicKey}
+	switch {
+	case keys.PrivateKey == "" && keys.PublicKey == "":
+		var err error
+		keys, err = xrayconf.GenerateRealityKeypair(s.xrayBin)
+		if err != nil {
+			http.Error(w, "cannot generate REALITY keypair: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+	case keys.PrivateKey == "" || keys.PublicKey == "":
+		http.Error(w, "private_key and public_key must be provided together, or both omitted to auto-generate", http.StatusBadRequest)
+		return
+	}
+	shortID := req.ShortID
+	if shortID == "" {
+		shortID = xrayconf.GenerateShortID(4)
+	}
+	settings, stream, err := xrayconf.BuildSimpleInbound(port, req.Dest, req.Fingerprint, keys, shortID)
+	if err != nil {
+		http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := validateVLESSInbound(port, settings, stream); err != nil {
+		http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	in, node, code, err := s.createInboundPersist(r, serverID, port, settings, stream, req.Name, nil, 0, "simple")
+	if err != nil {
+		http.Error(w, err.Error(), code)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
+}
+
+// portCheckCandidates are tried in order when the requested port is
+// taken: the usual alt-HTTPS ports first, then a few high ports.
+var portCheckCandidates = []int{8443, 2053, 2083, 2087, 2096, 8080, 8880, 10000, 20000, 30000, 40000, 50000}
+
+// suggestPort returns the preferred port when it is free on this
+// server, otherwise the first free candidate, otherwise a random free
+// port in 10000-60000 (checked against the DB, like portInUse), or 0
+// when nothing was found. "Free" here means no enabled Qiming inbound
+// uses it — an unrelated process squatting the port still surfaces at
+// apply time as a failed apply, exactly as today.
+func (s *Server) suggestPort(ctx context.Context, serverID int64, preferred int) (int, error) {
+	inUse, err := s.portInUse(ctx, serverID, preferred, 0)
+	if err != nil {
+		return 0, err
+	}
+	if !inUse {
+		return preferred, nil
+	}
+	for _, p := range portCheckCandidates {
+		if p == preferred {
+			continue
+		}
+		inUse, err := s.portInUse(ctx, serverID, p, 0)
+		if err != nil {
+			return 0, err
+		}
+		if !inUse {
+			return p, nil
+		}
+	}
+	for range 20 {
+		n, err := rand.Int(rand.Reader, big.NewInt(50000))
+		if err != nil {
+			return 0, err
+		}
+		p := 10000 + int(n.Int64())
+		inUse, err := s.portInUse(ctx, serverID, p, 0)
+		if err != nil {
+			return 0, err
+		}
+		if !inUse {
+			return p, nil
+		}
+	}
+	return 0, nil
+}
+
+// GET /inbounds/port-check?server_id=&port= — reports whether the port
+// is already used by an enabled inbound on this server and suggests a
+// free one. The form calls it on blur, before submitting, so a
+// conflict is a friendly inline hint instead of a post-submit 409.
+func (s *Server) handlePortCheck(w http.ResponseWriter, r *http.Request) {
+	serverID := int64(1)
+	if q := r.URL.Query().Get("server_id"); q != "" {
+		if v, err := strconv.ParseInt(q, 10, 64); err == nil && v > 0 {
+			serverID = v
+		}
+	}
+	if _, err := s.Store.GetServerByID(r.Context(), serverID); err != nil {
+		http.Error(w, "server not found", http.StatusBadRequest)
+		return
+	}
+	port, err := strconv.Atoi(r.URL.Query().Get("port"))
+	if err != nil || port < 1 || port > 65535 {
+		http.Error(w, "port must be 1-65535", http.StatusBadRequest)
+		return
+	}
+	inUse, err := s.portInUse(r.Context(), serverID, port, 0)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	suggested, err := s.suggestPort(r.Context(), serverID, port)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"server_id": serverID, "port": port, "in_use": inUse, "suggested_port": suggested,
+	})
+}
+
+type probeRequest struct {
+	Hosts []string `json:"hosts"` // 1-8, host or host:port
+}
+
+type probeResult struct {
+	Host      string `json:"host"`
+	OK        bool   `json:"ok"`
+	LatencyMs int64  `json:"latency_ms"`
+	Error     string `json:"error,omitempty"`
+}
+
+// POST /reality/probe — TCP-dials each dest candidate from the Master
+// (3s timeout each, concurrently) and reports reachability + latency.
+// The simple form uses it for "探测延迟" on one host and "自动选最优"
+// across the presets. The Master dials directly: a failure means the
+// Master cannot reach that target, which is exactly what a REALITY
+// fallback to it would hit.
+func (s *Server) handleRealityProbe(w http.ResponseWriter, r *http.Request) {
+	var req probeRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	if len(req.Hosts) == 0 || len(req.Hosts) > 8 {
+		http.Error(w, "hosts must contain 1-8 entries", http.StatusBadRequest)
+		return
+	}
+	normalized := make([]string, 0, len(req.Hosts))
+	for _, h := range req.Hosts {
+		n, _, err := xrayconf.NormalizeDest(h)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("invalid host %q: %v", h, err), http.StatusBadRequest)
+			return
+		}
+		normalized = append(normalized, n)
+	}
+	results := make([]probeResult, len(normalized))
+	var wg sync.WaitGroup
+	for i, host := range normalized {
+		wg.Add(1)
+		go func(i int, host string) {
+			defer wg.Done()
+			start := time.Now()
+			conn, err := net.DialTimeout("tcp", host, 3*time.Second)
+			if err != nil {
+				results[i] = probeResult{Host: host, OK: false, LatencyMs: -1, Error: err.Error()}
+				return
+			}
+			_ = conn.Close()
+			results[i] = probeResult{Host: host, OK: true, LatencyMs: time.Since(start).Milliseconds()}
+		}(i, host)
+	}
+	wg.Wait()
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+// inboundLinkNode builds the sub.Node for one inbound + one client, so
+// the link endpoint renders exactly what subscriptions render — no
+// second link builder to drift.
+func (s *Server) inboundLinkNode(ctx context.Context, in *core.Inbound, c *core.Client) (sub.Node, error) {
+	var stream inboundStreamJSON
+	if err := json.Unmarshal([]byte(in.StreamSettings), &stream); err != nil {
+		return sub.Node{}, fmt.Errorf("stream_settings: %w", err)
+	}
+	name := fmt.Sprintf("启明-%d", in.Port)
+	if node, err := s.Store.GetNodeByInboundID(ctx, in.ID); err == nil && node != nil && node.Name != "" {
+		name = node.Name
+	}
+	address := ""
+	if sv, err := s.Store.GetServerByID(ctx, in.ServerID); err == nil && sv != nil {
+		address = sv.DialAddress()
+	}
+	sni := ""
+	if len(stream.Reality.ServerNames) > 0 {
+		sni = stream.Reality.ServerNames[0]
+	}
+	return sub.Node{
+		Name: name, Address: address, Port: in.Port, UUID: c.UUID,
+		Protocol: "vless", Network: "tcp", Flow: "xtls-rprx-vision",
+		Security: "reality", SNI: sni,
+		PublicKey: stream.Reality.PublicKey, ShortID: stream.Reality.ShortID,
+		Fingerprint: stream.Reality.Fingerprint,
+	}, nil
+}
+
+// GET /inbounds/{id}/link — the vless:// link of the first enabled
+// client on this inbound (lowest id). 404 when the inbound has no
+// active client: there is no link to copy yet — the UI disables the
+// button in that case instead of copying a dead link.
+func (s *Server) handleInboundLink(w http.ResponseWriter, r *http.Request) {
+	inboundID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	in, err := s.Store.GetInboundByID(r.Context(), inboundID)
+	if err != nil {
+		http.Error(w, "inbound not found", http.StatusNotFound)
+		return
+	}
+	clients, err := s.Store.ListClientsByInbound(r.Context(), inboundID)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	var first *core.Client
+	enabled := 0
+	for i := range clients {
+		if clients[i].Enabled {
+			enabled++
+			if first == nil {
+				first = &clients[i]
+			}
+		}
+	}
+	if first == nil {
+		http.Error(w, "no active client on this inbound", http.StatusNotFound)
+		return
+	}
+	node, err := s.inboundLinkNode(r.Context(), in, first)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	out, err := sub.RenderLinks([]sub.Node{node})
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"link": strings.TrimSpace(out), "client_count": enabled,
+	})
+}
+
+// POST /inbounds/{id}/ping — TCP-dials the inbound's port and reports
+// reachability + latency. The dial target is the Master itself for a
+// local server (127.0.0.1:port — the managed Xray listens there) and
+// the server's address for a remote one. A stopped inbound (disabled
+// or zero-client empty config) answers ok:false, which is the honest
+// result — the row shows "未监听", not a crash.
+func (s *Server) handleInboundPing(w http.ResponseWriter, r *http.Request) {
+	inboundID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	in, err := s.Store.GetInboundByID(r.Context(), inboundID)
+	if err != nil {
+		http.Error(w, "inbound not found", http.StatusNotFound)
+		return
+	}
+	target := net.JoinHostPort("127.0.0.1", strconv.Itoa(in.Port))
+	if sv, err := s.Store.GetServerByID(r.Context(), in.ServerID); err == nil && sv != nil && !sv.IsLocal {
+		target = net.JoinHostPort(sv.DialAddress(), strconv.Itoa(in.Port))
+	}
+	start := time.Now()
+	conn, err := net.DialTimeout("tcp", target, 3*time.Second)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": false, "latency_ms": -1, "error": err.Error(), "target": target,
+		})
+		return
+	}
+	_ = conn.Close()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "latency_ms": time.Since(start).Milliseconds(), "target": target,
+	})
+}

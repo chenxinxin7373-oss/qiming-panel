@@ -87,6 +87,7 @@ func main() {
 	}
 
 	apiSrv := api.NewServer(st, version)
+	apiSrv.SetXrayBin(*xrayBin)
 	apiSrv.ConfigureAutoApply(api.AutoApplyConfig{
 		Enabled: autoApply, XrayBin: *xrayBin, ConfigDir: configDir,
 	})

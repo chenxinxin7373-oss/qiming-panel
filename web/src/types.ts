@@ -42,6 +42,9 @@ export interface Inbound {
   sync_status: 'pending' | 'syncing' | 'synced' | 'failed'
   sync_detail?: string
   enabled: boolean
+  // Enabled-client count on this inbound, filled by the list endpoint
+  // (simple-mode rows show it; absent on single-inbound responses).
+  client_count?: number
   created_at: string
   updated_at: string
 }
@@ -127,4 +130,39 @@ export interface IssuedSubscription {
   user_id: number
   token: string
   created_at: string
+}
+
+// RealityKeypair mirrors POST /api/v1/admin/reality/keypair: a fresh
+// `xray x25519` output plus a random shortId. Nothing is persisted
+// until the caller creates an inbound with it.
+export interface RealityKeypair {
+  private_key: string
+  public_key: string
+  short_id: string
+}
+
+export interface PortCheckResult {
+  server_id: number
+  port: number
+  in_use: boolean
+  suggested_port: number
+}
+
+export interface ProbeResult {
+  host: string
+  ok: boolean
+  latency_ms: number
+  error?: string
+}
+
+export interface InboundLink {
+  link: string
+  client_count: number
+}
+
+export interface InboundPing {
+  ok: boolean
+  latency_ms: number
+  error?: string
+  target: string
 }
