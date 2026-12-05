@@ -42,6 +42,7 @@ func main() {
 	heartbeatInterval := flag.Duration("heartbeat-interval", agentproto.HeartbeatInterval, "how often to report liveness to the Master")
 	pullInterval := flag.Duration("pull-interval", agentproto.HeartbeatInterval, "how often to poll the Master over HTTP when the WebSocket is down")
 	disableWS := flag.Bool("disable-websocket", false, "force HTTP-pull mode (no WebSocket; mainly for testing the fallback)")
+	insecureTLS := flag.Bool("insecure-tls", false, "TEST ONLY: skip TLS verification of the Master (local Pebble / self-signed masters); never use in production")
 	flag.Parse()
 
 	if *masterURL != "" || *token != "" {
@@ -52,7 +53,7 @@ func main() {
 			ConfigDir: *configDir, XrayBin: *xrayBin,
 			ProbeTimeout: *probeTimeout,
 			HeartbeatInterval: *heartbeatInterval, PullInterval: *pullInterval,
-			DisableWS: *disableWS,
+			DisableWS: *disableWS, InsecureTLS: *insecureTLS,
 		})
 		return
 	}

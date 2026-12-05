@@ -6,8 +6,9 @@ import InboundsPage from './pages/InboundsPage'
 import ServersPage from './pages/ServersPage'
 import UsersPage from './pages/UsersPage'
 import UserDetailPage from './pages/UserDetailPage'
+import CertPage from './pages/CertPage'
 
-type View = 'inbounds' | 'servers' | 'users' | 'userDetail'
+type View = 'inbounds' | 'servers' | 'users' | 'userDetail' | 'cert'
 
 export default function App() {
   const [health, setHealth] = useState('检查中…')
@@ -185,9 +186,19 @@ export default function App() {
         >
           用户与套餐
         </button>
+        <button
+          className={view === 'cert' ? 'nav-btn active' : 'nav-btn'}
+          onClick={() => {
+            setView('cert')
+            setSelectedUser(null)
+          }}
+        >
+          证书 / ACME
+        </button>
       </nav>
       {view === 'inbounds' && <InboundsPage onAuthError={handleAuthError} />}
       {view === 'servers' && <ServersPage onAuthError={handleAuthError} />}
+      {view === 'cert' && <CertPage onAuthError={handleAuthError} />}
       {view === 'users' && (
         <UsersPage
           onAuthError={handleAuthError}

@@ -105,6 +105,23 @@ export interface Me {
   role: string
 }
 
+// CertStatus mirrors internal/cert.Status (+ configured_domain when
+// ACME is off but a domain is already set).
+export interface CertStatus {
+  enabled: boolean
+  domain: string
+  staging: boolean
+  has_cert: boolean
+  issuer?: string
+  not_after?: string
+  days_left?: number
+  auto_renew: boolean
+  cache_dir: string
+  source?: string
+  renewal_due: boolean
+  configured_domain?: string
+}
+
 export interface IssuedSubscription {
   id: number
   user_id: number

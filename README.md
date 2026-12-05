@@ -223,15 +223,68 @@ hello 差集对齐最终状态，不重放历史。下发是版本守卫的幂�
 要切断一台 Agent，吊销 token 即可）。本地服务器（`is_local`）不参与
 Agent 流程，拒绝 Agent 连接与吊销/删除；单机模式行为不变。
 
-> **安全提醒**：当前 Master 默认是明文 HTTP，Agent token 在建连与拉取时
-> 以 Bearer 头明文传输——只应在可信网络（内网/VPC）内使用，或放在反向
+> **安全提醒**：ACME 未开启时 Master 是明文 HTTP，Agent token 以
+> Bearer 头明文传输——只应在可信网络（内网/VPC）内使用，或放在反向
 > 代理的 TLS 后面；不要把 Master 的 Agent 端口暴露到公网明文传输。
-> ACME 自动证书是 v0.2 的下一个切片，届时 Agent 走 `https://` / `wss://`。
+> 开启 ACME（下节）后 Agent 走 `https://` / `wss://`，token 不再明文。
 
 验证：`scripts/e2e-agent.sh`（Master + Agent 双进程、临时端口）：注册 →
 Agent 连上 → 下发 → Agent 侧 Xray 监听 → 改入站端口 → WS 重推同步 →
 杀 Agent → 入站停留 pending → 纯拉取模式重启 → 停用/启用仍能同步 →
 切回 WebSocket → 重连对齐、不重复下发。
+
+## ACME 自动证书（v0.2）
+
+Master 可自动向 Let's Encrypt 申请证书：面板走 HTTPS、Agent 走
+`wss://`，不再明文传输 token 与登录 cookie。实现见
+`internal/cert/cert.go`（`golang.org/x/crypto/acme/autocert`），
+设计见 `docs/adr/ADR-006.md`。
+
+### 开启
+
+```bash
+QIMING_ACME_ENABLED=true \
+QIMING_DOMAIN=panel.example.com \
+QIMING_ACME_EMAIL=admin@example.com \
+QIMING_ACME_STAGING=false \
+./bin/qiming -data-dir ./data
+# 面板：https://panel.example.com/（:443）
+# Agent：./bin/qiming-agent -master https://panel.example.com -token <token> ...
+```
+
+要求：域名已解析到 Master 的公网 IP；`80`（HTTP-01）与 `443`
+（TLS-ALPN-01、面板）端口可达——两个挑战由 autocert 自动选择，
+有一个通即可签发。`:443` 被占用时启动即失败退出（最常见是 443
+已被 Xray 入站占用：把入站移到别的端口，或设 `QIMING_TLS_ADDR`
+换面板端口）；`:80` 占不上只记 WARNING（仍可用 TLS-ALPN-01）。
+开启 ACME 后不再监听明文 `:12889`，登录 cookie 带 `Secure` 标志。
+
+### staging / production
+
+默认 `QIMING_ACME_STAGING=true`（staging 证书不被公开信任，仅用于
+验证流程，不触发 production 限流）。确认流程无误后设
+`QIMING_ACME_STAGING=false` 重启，切到 production。域名与 staging
+也可事后在面板「证书 / ACME」页修改（写进数据库，热切换，下次握手
+按新域名签发）。
+
+### 管理与排障
+
+- 面板「证书 / ACME」页：当前域名、颁发者、过期时间、剩余天数、
+  是否自动续期；可换域名、手动触发续期检查。
+- 接口：`GET /api/v1/admin/cert/status`、
+  `POST /api/v1/admin/cert/domain`、`POST /api/v1/admin/cert/renew`
+  （未到期返回 `renewed:false`，不真的重签）；健康检查
+  `GET /api/v1/health` 的 `tls` 字段为 `off` / `acme`。
+- 证书自动续期：过期前 30 天 autocert 自动续期；缓存与 ACME 账户密钥
+  在 `<data-dir>/acme`，不要删除该目录（删了会重新注册账户、重新签发）。
+- 常见问题：`域名未解析`——检查 DNS A 记录指向 Master 公网 IP；
+  `限流`——production 每周同域名 5 张，调试一律用 staging；
+  `443 冲突`——见上；`证书一直没签发`——首次签发发生在第一个带该
+  域名 SNI 的 TLS 握手时，确认有真实请求打到 `https://域名/`。
+
+验证：`scripts/e2e-acme.sh`（本地 Pebble v1.0.1 ACME 服务器）：签发 →
+HTTPS 面板 → 证书状态 → 续期检查 → 域名热切换 → Agent 走 wss://
+上线并同步远程入站。真实域名签发尚未在真机上验证（见 ADR-006）。
 
 ## 合规提示
 
@@ -251,8 +304,8 @@ This project is a self-hosted server-management tool for learning and personal u
 - `internal/xrayconf` — VLESS+REALITY 期望配置生成（合并全部有效 clients）、`xray -test` 校验、备份（最近 5 份）、回滚、Xray 进程管理与 TCP 探活
 - `.tools/xray/` — Xray-core v26.11.9 二进制（gitignored）+ `install.sh` / `README.md`（下载与 SHA-256 校验）
 - `internal/agentproto` — Master-Agent 协议（信封、hello/command/commands/result/heartbeat、AppliedVersion、版本守卫、心跳与离线常量）
-- `internal/store` — 仓储接口 + SQLite 实现 + 版本化 migration（10 张核心表；迁移 005 给 servers 表加 `is_local` / `xray_running`）
-- `internal/cert`、`internal/probe` — v0.2 占位（接口 + TODO）
+- `internal/store` — 仓储接口 + SQLite 实现 + 版本化 migration（10 张核心表；迁移 005 给 servers 表加 `is_local` / `xray_running`；迁移 006 新增 settings 键值表，供 ACME 配置用）
+- `internal/cert` — ACME 自动证书（autocert 实现，见 ADR-006；v0.1 曾是占位）、`internal/probe` — v0.2 占位（接口 + TODO）
 - `web/` — React + Vite + TypeScript，构建产物由 Go embed 嵌入
 
 ## 安全要点
@@ -262,6 +315,7 @@ This project is a self-hosted server-management tool for learning and personal u
 - 密码用 bcrypt 哈希（架构文档：argon2id / bcrypt）
 - 配置下发先由 Xray 自身校验，失败不触碰现行配置；探活失败自动回滚
 - 自动下发带退避重试（初试 + 最多 3 次）且版本守卫：重试耗尽停在 failed，不无限重启；下发期间的新写操作不会被旧下发误标 synced
+- ACME 开启后面板只走 HTTPS、Agent 只走 wss://，登录 cookie 带 `Secure`；证书与 ACME 账户密钥只存在 `<data-dir>/acme`，不进代码、日志与 API 返回值
 
 ## 许可证
 

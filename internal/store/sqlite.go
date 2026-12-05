@@ -786,6 +786,28 @@ func (s *SQLiteStore) ListCertificates(ctx context.Context) ([]core.Certificate,
 	return out, rows.Err()
 }
 
+// --- settings (v0.2, migration 006) ---
+
+func (s *SQLiteStore) GetSetting(ctx context.Context, key string) (string, bool, error) {
+	var value string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, key).Scan(&value)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return value, true, nil
+}
+
+func (s *SQLiteStore) SetSetting(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO settings (key,value,updated_at) VALUES (?,?,datetime('now'))
+		 ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')`,
+		key, value)
+	return err
+}
+
 // --- audit ---
 
 func (s *SQLiteStore) AppendAudit(ctx context.Context, a *core.AuditLog) error {

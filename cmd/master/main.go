@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/api"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/cert"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/store"
 	webassets "github.com/chenxinxin7373-oss/qiming-panel/web"
@@ -90,6 +92,60 @@ func main() {
 	})
 	apiSrv.StartAgentSweeper(0) // v0.2: mark silent remote Agents offline.
 	defer apiSrv.StopAgentSweeper()
+
+	// ACME automatic certificates (v0.2, ADR-006). Env vars are the
+	// defaults; DB settings (written by POST /api/v1/admin/cert/domain)
+	// override them. Enabling needs a restart — the listeners below
+	// are built once at startup.
+	acmeEnabled := envBool("QIMING_ACME_ENABLED", false)
+	acmeCfg := cert.Config{
+		Domain:            os.Getenv("QIMING_DOMAIN"),
+		Email:             os.Getenv("QIMING_ACME_EMAIL"),
+		Staging:           envBool("QIMING_ACME_STAGING", true),
+		CacheDir:          filepath.Join(*dataDir, "acme"),
+		DirectoryURL:      os.Getenv("QIMING_ACME_DIRECTORY_URL"),
+		InsecureDirectory: envBool("QIMING_ACME_INSECURE_DIRECTORY", false),
+	}
+	tlsAddr := os.Getenv("QIMING_TLS_ADDR")
+	if tlsAddr == "" {
+		tlsAddr = ":443"
+	}
+	httpChallengeAddr := os.Getenv("QIMING_ACME_HTTP_ADDR")
+	if httpChallengeAddr == "" {
+		httpChallengeAddr = ":80"
+	}
+	if v, ok := getSetting(st, "acme.domain"); ok && v != "" {
+		acmeCfg.Domain = v
+	}
+	if v, ok := getSetting(st, "acme.email"); ok {
+		acmeCfg.Email = v
+	}
+	if v, ok := getSetting(st, "acme.staging"); ok {
+		acmeCfg.Staging = v == "true"
+	}
+	if v, ok := getSetting(st, "acme.directory_url"); ok && v != "" {
+		acmeCfg.DirectoryURL = v
+	}
+	if v, ok := getSetting(st, "acme.enabled"); ok {
+		acmeEnabled = v == "true"
+	}
+	certRecorder := func(c core.Certificate) {
+		_ = st.CreateCertificate(context.Background(), &c)
+	}
+	var certHolder *cert.Holder
+	if acmeEnabled {
+		mgr, err := cert.NewManager(acmeCfg, certRecorder)
+		if err != nil {
+			log.Fatalf("ACME config invalid: %v (set QIMING_DOMAIN to a public DNS hostname, e.g. panel.example.com)", err)
+		}
+		certHolder = cert.NewHolder(mgr)
+		apiSrv.SetCertHolder(certHolder)
+		apiSrv.SetCertCacheDir(acmeCfg.CacheDir)
+		apiSrv.SetCertFactory(func(cfg cert.Config) (*cert.Manager, error) {
+			return cert.NewManager(cfg, certRecorder)
+		})
+		apiSrv.SetSecureCookies(true)
+	}
 	if err := apiSrv.StartAutoApply(); err != nil {
 		log.Printf("auto-apply startup scan: %v", err)
 	}
@@ -103,6 +159,13 @@ func main() {
 	mux.Handle("/sub/", apiSrv.Handler())
 	mux.Handle("/", frontendHandler())
 
+	if certHolder != nil {
+		// ACME mode: the panel serves HTTPS only (the plain :12889
+		// listener is NOT started — a session cookie over plain HTTP
+		// would defeat the point of the certificate).
+		serveACME(mux, certHolder, tlsAddr, httpChallengeAddr, acmeCfg)
+		return
+	}
 	srv := &http.Server{
 		Addr:         *addr,
 		Handler:      mux,
@@ -118,6 +181,82 @@ func main() {
 	}
 	log.Printf("health: http://127.0.0.1%s/api/v1/health", strings.TrimPrefix(*addr, ":"))
 	if err := srv.ListenAndServe(); err != nil {
+		log.Fatalf("serve: %v", err)
+	}
+}
+
+// envBool reads a boolean env var with a default.
+func envBool(key string, def bool) bool {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "false", "0", "no", "off":
+		return false
+	case "true", "1", "yes", "on":
+		return true
+	default:
+		log.Printf("warning: invalid %s %q, treating as %v", key, v, def)
+		return def
+	}
+}
+
+// getSetting reads one settings row; ok=false when unset (or on error,
+// which is logged — a settings read failure must not kill startup).
+func getSetting(st store.Store, key string) (string, bool) {
+	v, ok, err := st.GetSetting(context.Background(), key)
+	if err != nil {
+		log.Printf("warning: read setting %s: %v", key, err)
+		return "", false
+	}
+	return v, ok
+}
+
+// serveACME serves the Master over HTTPS with autocert.
+//
+//   - :80 (httpChallengeAddr) runs the HTTP-01 challenge handler. If
+//     it cannot bind, startup continues with a warning: TLS-ALPN-01
+//     on the TLS port still works, so issuance can still succeed.
+//   - tlsAddr (default :443) serves the panel + API + Agent wss://.
+//     A bind failure here is fatal: the usual cause is an Xray inbound
+//     already on 443 — move the inbound to another port, or point
+//     QIMING_TLS_ADDR at a free port (and put a TLS terminator in front
+//     if the panel must stay on 443).
+func serveACME(mux http.Handler, holder *cert.Holder, tlsAddr, httpChallengeAddr string, cfg cert.Config) {
+	if ln, err := net.Listen("tcp", httpChallengeAddr); err != nil {
+		log.Printf("WARNING: ACME HTTP-01 listener on %s failed: %v — HTTP-01 challenges will not work; TLS-ALPN-01 on %s still applies", httpChallengeAddr, err, tlsAddr)
+	} else {
+		go func() {
+			// ChallengeHandler delegates per-request to the current
+			// Manager, so a live domain swap keeps HTTP-01 working.
+			if err := http.Serve(ln, holder.ChallengeHandler()); err != nil {
+				log.Printf("ACME HTTP-01 listener stopped: %v", err)
+			}
+		}()
+		log.Printf("ACME HTTP-01 challenge listener on %s", httpChallengeAddr)
+	}
+	tlsLn, err := net.Listen("tcp", tlsAddr)
+	if err != nil {
+		log.Fatalf("ACME TLS listener on %s failed: %v — the port is already in use (an Xray inbound on 443 is the usual cause: move the inbound to another port, or set QIMING_TLS_ADDR to a free port)", tlsAddr, err)
+	}
+	srv := &http.Server{
+		Handler:      mux,
+		TLSConfig:    holder.TLSConfig(),
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 30 * time.Second,
+	}
+	ca := "Let's Encrypt production"
+	if cfg.Staging {
+		ca = "Let's Encrypt staging (not publicly trusted — set QIMING_ACME_STAGING=false for production)"
+	}
+	if cfg.DirectoryURL != "" {
+		ca = "custom ACME directory " + cfg.DirectoryURL
+	}
+	log.Printf("qiming %s listening on %s with ACME (domain %s, %s)", version, tlsAddr, cfg.Domain, ca)
+	log.Printf("panel: https://%s/ — Agent: qiming-agent -master https://%s -token ...", cfg.Domain, cfg.Domain)
+	log.Printf("health: https://%s/api/v1/health", cfg.Domain)
+	if err := srv.ServeTLS(tlsLn, "", ""); err != nil {
 		log.Fatalf("serve: %v", err)
 	}
 }

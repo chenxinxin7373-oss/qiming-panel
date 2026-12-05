@@ -22,6 +22,7 @@ type Store interface {
 	TrafficStore
 	SubscriptionStore
 	CertificateStore
+	SettingStore
 	AuditStore
 	// Migrate applies versioned migrations; Close releases the handle.
 	Migrate(ctx context.Context) error
@@ -132,6 +133,17 @@ type CertificateStore interface {
 	// v0.2 (ACME). Kept in the interface now so v0.2 adds rows, not a redesign.
 	CreateCertificate(ctx context.Context, c *core.Certificate) error
 	ListCertificates(ctx context.Context) ([]core.Certificate, error)
+}
+
+// SettingStore is the key/value settings surface (migration 006).
+// ACME operator settings live here: acme.domain, acme.email,
+// acme.staging, acme.enabled, acme.directory_url. A setting, when
+// present, overrides the corresponding environment variable.
+type SettingStore interface {
+	// GetSetting returns (value, true, nil) when the key exists,
+	// ("", false, nil) when it does not.
+	GetSetting(ctx context.Context, key string) (string, bool, error)
+	SetSetting(ctx context.Context, key, value string) error
 }
 
 type AuditStore interface {

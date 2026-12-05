@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/cert"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/store"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/sub"
@@ -38,7 +39,31 @@ type Server struct {
 	agentMu          sync.Mutex
 	agentConns       map[int64]*agentConn
 	agentSweeperStop chan struct{}
+	// certHolder is the live-swappable ACME Manager (internal/api/cert.go,
+	// v0.2). Nil when ACME is off. certFactory builds a Manager from a
+	// config (set by main, which owns the store recorder); the admin API
+	// uses it to swap the domain at runtime.
+	certHolder      *cert.Holder
+	certFactory     func(cert.Config) (*cert.Manager, error)
+	certCacheDir    string
+	// secureCookies marks the session cookie Secure (only when the
+	// Master itself serves HTTPS, i.e. ACME is on — main sets it).
+	secureCookies bool
 }
+
+// SetCertHolder installs the ACME holder (nil disables the cert API).
+func (s *Server) SetCertHolder(h *cert.Holder) { s.certHolder = h }
+
+// SetCertFactory installs the Manager factory used for live domain swaps.
+func (s *Server) SetCertFactory(f func(cert.Config) (*cert.Manager, error)) {
+	s.certFactory = f
+}
+
+// SetCertCacheDir records where certificates are cached (shown in status).
+func (s *Server) SetCertCacheDir(dir string) { s.certCacheDir = dir }
+
+// SetSecureCookies makes the session cookie Secure (HTTPS only).
+func (s *Server) SetSecureCookies(v bool) { s.secureCookies = v }
 
 // NewServer builds the API server. Version is the build version string.
 func NewServer(st store.Store, version string) *Server {
@@ -145,6 +170,9 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("POST /servers", s.handleRegisterServer)
 	admin.HandleFunc("POST /servers/{id}/revoke", s.handleRevokeServerToken)
 	admin.HandleFunc("DELETE /servers/{id}", s.handleDeleteServer)
+	admin.HandleFunc("GET /cert/status", s.handleCertStatus)
+	admin.HandleFunc("POST /cert/domain", s.handleSetCertDomain)
+	admin.HandleFunc("POST /cert/renew", s.handleCertRenew)
 	admin.HandleFunc("GET /inbounds/{id}/desired-config", s.handleDesiredConfig)
 	admin.HandleFunc("POST /inbounds/{id}/sync-status", s.handleSyncStatus)
 	admin.HandleFunc("POST /inbounds/{id}/apply", s.handleApplyInbound)
@@ -196,6 +224,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := map[string]any{
 		"status": status, "auto_apply": s.autoApplyNote,
+	}
+	if tls, domain := s.certStatusForHealth(); tls != "off" {
+		resp["tls"] = tls
+		resp["domain"] = domain
+	} else {
+		resp["tls"] = "off"
 	}
 	if s.syncer != nil {
 		// ADR-004: report the Xray process state, and degrade when
@@ -281,7 +315,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   false, // TODO: set Secure=true when served behind HTTPS (doc §8).
+		Secure:   s.secureCookies, // true only when the Master serves HTTPS (ACME on).
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   86400,
 	})

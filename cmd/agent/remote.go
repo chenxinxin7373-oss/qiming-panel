@@ -19,6 +19,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -40,7 +41,10 @@ import (
 
 // remoteConfig wires the remote Agent. MasterURL is the Master's
 // HTTP(S) base URL; the WS URL is derived from it (http->ws,
-// https->wss).
+// https->wss). InsecureTLS skips TLS verification against the Master
+// — test-only (local Pebble / self-signed masters). Never use it in
+// production: it lets anyone impersonate the Master and feed the
+// Agent arbitrary Xray configs.
 type remoteConfig struct {
 	MasterURL         string
 	Token             string
@@ -50,6 +54,7 @@ type remoteConfig struct {
 	HeartbeatInterval time.Duration
 	PullInterval      time.Duration
 	DisableWS         bool
+	InsecureTLS       bool
 }
 
 // stateEntry is one inbound's applied desired state.
@@ -62,22 +67,36 @@ type stateEntry struct {
 // remoteAgent is the long-running Agent. It is not safe for
 // concurrent use except through its own goroutines.
 type remoteAgent struct {
-	cfg    remoteConfig
-	mgr    *xrayconf.Manager
-	pm     *xrayconf.ProcessManager
-	client *http.Client
+	cfg      remoteConfig
+	mgr      *xrayconf.Manager
+	pm       *xrayconf.ProcessManager
+	client   *http.Client
+	wsDialer *websocket.Dialer
 
 	mu      sync.Mutex
 	entries map[int64]stateEntry
 }
 
 func newRemoteAgent(cfg remoteConfig) *remoteAgent {
+	client := &http.Client{Timeout: 15 * time.Second}
+	wsDialer := websocket.DefaultDialer
+	if cfg.InsecureTLS {
+		// Test-only: skip verification for both the HTTP pull client
+		// and the WebSocket dialer (same Master, same trust decision).
+		transport := &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // test-only, gated by -insecure-tls
+		}
+		client = &http.Client{Timeout: 15 * time.Second, Transport: transport}
+		d := *websocket.DefaultDialer
+		d.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // test-only, gated by -insecure-tls
+		wsDialer = &d
+	}
 	return &remoteAgent{
-		cfg:     cfg,
-		mgr:     &xrayconf.Manager{ConfigDir: cfg.ConfigDir, XrayBin: cfg.XrayBin},
-		pm:      xrayconf.NewProcessManager(cfg.XrayBin, cfg.ConfigDir),
-		client:  &http.Client{Timeout: 15 * time.Second},
-		entries: map[int64]stateEntry{},
+		cfg: cfg, mgr: &xrayconf.Manager{ConfigDir: cfg.ConfigDir, XrayBin: cfg.XrayBin},
+		pm:       xrayconf.NewProcessManager(cfg.XrayBin, cfg.ConfigDir),
+		client:   client,
+		wsDialer: wsDialer,
+		entries:  map[int64]stateEntry{},
 	}
 }
 
@@ -379,7 +398,7 @@ func (a *remoteAgent) runWS(ctx context.Context) error {
 	defer cancel()
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+a.cfg.Token)
-	conn, _, err := websocket.DefaultDialer.DialContext(dialCtx, wsURL, header)
+	conn, _, err := a.wsDialer.DialContext(dialCtx, wsURL, header)
 	if err != nil {
 		return fmt.Errorf("dial master ws: %w", err)
 	}
@@ -516,6 +535,9 @@ func (a *remoteAgent) wsSend(conn *websocket.Conn, msgType string, v any) error 
 func (a *remoteAgent) run(ctx context.Context) {
 	a.loadState()
 	log.Printf("agent: remote mode, master %s (websocket=%v)", a.cfg.MasterURL, !a.cfg.DisableWS)
+	if a.cfg.InsecureTLS {
+		log.Printf("WARNING: -insecure-tls is on — TLS verification of the Master is disabled (test-only, never use in production)")
+	}
 	for {
 		select {
 		case <-ctx.Done():

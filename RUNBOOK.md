@@ -124,6 +124,8 @@ make build   # 产物 ./bin/qiming-agent
   -token <注册时返回的 token> \
   -config-dir /opt/qiming-panel/agent-xray \
   -xray-bin /opt/qiming-panel/xray
+# Master 开了 ACME 后改用 https：-master https://panel.example.com
+# （Agent 自动走 wss://；-insecure-tls 只用于本地自签测试，生产禁止）
 # 可选参数：-heartbeat-interval 30s（默认 30s）、-pull-interval 30s（默认 30s）、
 #   -disable-websocket（只走 HTTP 拉取，用于排障或纯 HTTP 环境）
 ```
@@ -164,10 +166,81 @@ cat /opt/qiming-panel/agent-xray/config.json
 | Agent 重启后重复下发 | 不应发生：已应用版本存在 `agent-state.json`；若该文件丢失，hello 报空版本，Master 会把最终状态重发一次（幂等，无害） |
 | token 泄露 | 立即吊销重签；每台服务器的 token 独立，泄露一台不影响其他服务器 |
 
-> **安全提醒**：当前 Master 默认是明文 HTTP，Agent token 以 Bearer 头
-> 明文传输——只应在可信网络（内网/VPC）内使用，或放在反向代理的 TLS
-> 后面；不要把 Master 的 Agent 端口暴露到公网明文传输。ACME 自动证书
-> 是 v0.2 的下一个切片，届时 Agent 走 `https://` / `wss://`。
+> **安全提醒**：ACME 未开启时 Master 是明文 HTTP，Agent token 以
+> Bearer 头明文传输——只应在可信网络（内网/VPC）内使用，或放在反向
+> 代理的 TLS 后面；不要把 Master 的 Agent 端口暴露到公网明文传输。
+> 开启 ACME（下节）后 Agent 走 `https://` / `wss://`，token 不再明文。
+
+## ACME 自动证书（v0.2）
+
+Master 用 Let's Encrypt 自动证书后，面板走 HTTPS、Agent 走 wss://。
+设计与验证见 `docs/adr/ADR-006.md`，端到端验证见
+`scripts/e2e-acme.sh`（本地 Pebble v1.0.1）。
+
+### 1. 前置要求
+
+- 一个解析到 Master 公网 IP 的域名，例如 `panel.example.com`
+  （DNS A 记录；不要用 IP——ACME 不给 IP 发证，域名校验也会拒绝）。
+- Master 的 `80` 与 `443` 端口从公网可达：`80` 供 HTTP-01 挑战，
+  `443` 供 TLS-ALPN-01 挑战与面板本身。两个挑战由 autocert 自动
+  选择，有一个通即可签发。
+- `443` 不能被 Xray 入站占用：入站若已在 443，先把它移到别的端口，
+  或给面板换端口（`QIMING_TLS_ADDR=:8443`，但那样 Agent 也要连
+  `https://panel.example.com:8443`）。
+
+### 2. 开启
+
+```bash
+# 先用 staging 验证流程（staging 证书浏览器不信任，但签发流程与 production 一样）
+QIMING_ACME_ENABLED=true \
+QIMING_DOMAIN=panel.example.com \
+QIMING_ACME_EMAIL=admin@example.com \
+QIMING_ACME_STAGING=true \
+./bin/qiming -data-dir ./data
+# 日志应出现：ACME TLS listener on :443 与
+#   panel: https://panel.example.com/ — Agent: qiming-agent -master https://panel.example.com -token ...
+# 浏览器/ curl 打开 https://panel.example.com/ ：staging 证书会报不受信任，这是正常的。
+# 确认健康检查：curl -k https://panel.example.com/api/v1/health
+#   应返回 {"status":"ok", ..., "tls":"acme", "domain":"panel.example.com"}
+
+# 确认无误后切 production：停掉 Master，改一个变量再启动
+QIMING_ACME_STAGING=false ./bin/qiming -data-dir ./data
+# 首次 TLS 握手时即签发 production 证书；之后浏览器不再报不受信任。
+```
+
+域名/邮箱/staging 也可以事后在面板「证书 / ACME」页修改（写进
+数据库，热切换，下次握手按新域名签发，无需改启动参数；但数据库的
+值会覆盖环境变量——改过一次后，再改环境变量就不生效了）。
+
+### 3. 看状态与手动续期
+
+（以下 `BASE=https://panel.example.com`，`cookies.txt` 为登录后保存的 cookie）
+
+```bash
+# 证书状态：域名、颁发者、过期时间、剩余天数、是否自动续期
+curl -s -b cookies.txt $BASE/api/v1/admin/cert/status | python3 -m json.tool
+# 手动续期检查：未到期返回 renewed:false（不真的重签）；到期窗口内强制重签
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/cert/renew \
+  -H 'Content-Type: application/json' -d '{}'
+# 换域名：
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/cert/domain \
+  -H 'Content-Type: application/json' -d '{"domain":"panel2.example.com","staging":false}'
+```
+
+自动续期：过期前 30 天 autocert 自动续期，无需干预。证书与 ACME
+账户密钥在 `<data-dir>/acme`——**不要删除该目录**（删了会重新注册
+账户、重新签发，并计入限流）。
+
+### 4. 排障
+
+| 现象 | 排查 |
+|---|---|
+| 启动即退出，`ACME TLS listener on :443 failed` | 443 被占：最常见是 Xray 入站占了 443，移走入站或设 `QIMING_TLS_ADDR` 换面板端口 |
+| `ACME HTTP-01 listener on :80 failed`（WARNING，能启动） | 80 被占：HTTP-01 不可用，TLS-ALPN-01 仍可签发；若签发失败，再处理 80 |
+| 一直没签发证书、握手失败 | 域名是否解析到 Master 公网 IP（`dig panel.example.com`）；80/443 是否从公网可达（云厂商安全组/防火墙放行）；是否被 CDN/反代挡住（ACME 挑战要直达 Master） |
+| production 限流（`too many certificates already issued`） | 每周同域名 5 张：调试一律用 staging；等窗口过去或换子域名 |
+| Agent 连不上 https Master | Master 证书是否 production（staging 证书 Agent 会拒绝校验）；Agent 启动参数是否 `https://` 开头；不要用 `-insecure-tls` 绕过（仅本地测试用） |
+| 换域名后还是旧证书 | 旧证书缓存在 `<data-dir>/acme`，按 SNI 现场签发：确认请求用的就是新域名（SNI），并看 `/cert/status` 的 domain 是否已变 |
 
 ## 写接口完整流程（curl）
 
