@@ -26,8 +26,8 @@ import (
 	"os"
 	"time"
 
-	"github.com/hayashi/qiming-panel/internal/agentproto"
-	"github.com/hayashi/qiming-panel/internal/xrayconf"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/agentproto"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 )
 
 var version = "v0.1.0-skeleton"

@@ -51,9 +51,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hayashi/qiming-panel/internal/core"
-	"github.com/hayashi/qiming-panel/internal/store"
-	"github.com/hayashi/qiming-panel/internal/xrayconf"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/store"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 )
 
 // emptyAppliedDetail is the sync_detail written when an apply

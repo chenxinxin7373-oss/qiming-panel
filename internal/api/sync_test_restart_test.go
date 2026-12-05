@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hayashi/qiming-panel/internal/core"
-	"github.com/hayashi/qiming-panel/internal/xrayconf"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 )
 
 // --- ADR-004: restart restores service -----------------------------------

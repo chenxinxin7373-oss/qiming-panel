@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hayashi/qiming-panel/internal/core"
-	"github.com/hayashi/qiming-panel/internal/store"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/store"
 	_ "github.com/mattn/go-sqlite3"
 )
 

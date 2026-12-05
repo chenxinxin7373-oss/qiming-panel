@@ -1,4 +1,4 @@
-module github.com/hayashi/qiming-panel
+module github.com/chenxinxin7373-oss/qiming-panel
 
 go 1.23
 

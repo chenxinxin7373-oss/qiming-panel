@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hayashi/qiming-panel/internal/core"
-	"github.com/hayashi/qiming-panel/internal/store"
-	"github.com/hayashi/qiming-panel/internal/sub"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/store"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/sub"
 )
 
 // Server wires the store to HTTP handlers.

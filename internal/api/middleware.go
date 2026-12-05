@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hayashi/qiming-panel/internal/core"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
 )
 
 type ctxKey string

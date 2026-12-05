@@ -17,10 +17,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hayashi/qiming-panel/internal/api"
-	"github.com/hayashi/qiming-panel/internal/core"
-	"github.com/hayashi/qiming-panel/internal/store"
-	webassets "github.com/hayashi/qiming-panel/web"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/api"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/store"
+	webassets "github.com/chenxinxin7373-oss/qiming-panel/web"
 )
 
 var version = "v0.1.0-skeleton"

@@ -17,8 +17,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/hayashi/qiming-panel/internal/core"
-	"github.com/hayashi/qiming-panel/internal/xrayconf"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 )
 
 // activeClientsForInbound returns the grants that belong in the desired

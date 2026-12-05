@@ -7,7 +7,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/hayashi/qiming-panel/internal/core"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
 )
 
 // Store is the full persistence surface. Split into focused interfaces
