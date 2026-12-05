@@ -27,6 +27,7 @@ type Store interface {
 	AuditStore
 	BackupStore
 	ProbeStore
+	RoutingStore
 	// Migrate applies versioned migrations; Close releases the handle.
 	Migrate(ctx context.Context) error
 	Close() error
@@ -239,6 +240,36 @@ type ProbeStore interface {
 	// caps each target at maxPerTarget newest rows. It returns the
 	// total rows deleted.
 	PruneProbeHistory(ctx context.Context, olderThan time.Time, maxPerTarget int) (int64, error)
+}
+
+// RoutingStore is the routing / outbound / forwarding-chain surface
+// (v0.2 P2, ADR-016). Lists are in match / display order (sort, id).
+// ReorderRoutingRules renumbers one server's rules 1..N in the given
+// id order; the caller validates the id set first.
+type RoutingStore interface {
+	CreateOutbound(ctx context.Context, o *core.Outbound) error
+	GetOutboundByID(ctx context.Context, id int64) (*core.Outbound, error)
+	ListOutboundsByServer(ctx context.Context, serverID int64) ([]core.Outbound, error)
+	UpdateOutbound(ctx context.Context, o *core.Outbound) error
+	DeleteOutbound(ctx context.Context, id int64) error
+	// CountOutboundReferences returns how many routing rules and
+	// inbound chains target the outbound — the API refuses to
+	// delete or disable a referenced outbound (409).
+	CountOutboundReferences(ctx context.Context, id int64) (rules, chains int, err error)
+
+	CreateRoutingRule(ctx context.Context, r *core.RoutingRule) error
+	GetRoutingRuleByID(ctx context.Context, id int64) (*core.RoutingRule, error)
+	ListRoutingRulesByServer(ctx context.Context, serverID int64) ([]core.RoutingRule, error)
+	UpdateRoutingRule(ctx context.Context, r *core.RoutingRule) error
+	DeleteRoutingRule(ctx context.Context, id int64) error
+	ReorderRoutingRules(ctx context.Context, serverID int64, ruleIDs []int64) error
+
+	// UpsertInboundChain creates the chain for an inbound or
+	// replaces the existing one (at most one chain per inbound).
+	UpsertInboundChain(ctx context.Context, c *core.InboundChain) error
+	GetInboundChain(ctx context.Context, inboundID int64) (*core.InboundChain, error)
+	ListInboundChainsByServer(ctx context.Context, serverID int64) ([]core.InboundChain, error)
+	DeleteInboundChain(ctx context.Context, inboundID int64) error
 }
 
 // BackupStore is the database backup / restore surface (v0.2 P0).

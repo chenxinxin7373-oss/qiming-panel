@@ -138,7 +138,40 @@ func (s *Server) tlsSpecForInbound(ctx context.Context, in *core.Inbound, stream
 	return xrayconf.TLSSpec{ServerName: domain, CertFile: crt, KeyFile: key}, nil
 }
 
-// inbound, merging the active clients from the clients table into
+// desiredConfigForInbound builds one inbound's desired config and
+// injects the server's routing spec into it (v0.2 P2, ADR-016): the
+// enabled rules, chains and custom outbounds of the inbound's
+// server, identical in every inbound's config on that server. The
+// injection is skipped when the inbound is empty (disabled / zero
+// active clients — the canonical empty config never carries
+// routing) and when the server has no routing state at all (the
+// config keeps its plain freedom-outbound shape). A spec that
+// fails to build (e.g. a broken outbound row) fails the desired
+// build: the apply fails loudly instead of shipping a config
+// without the routing the operator configured (ADR-008 §4).
+func (s *Server) desiredConfigForInbound(ctx context.Context, inboundID int64) ([]byte, *core.Inbound, bool, error) {
+	cfg, in, empty, err := s.buildDesiredConfigForInbound(ctx, inboundID)
+	if err != nil || empty {
+		return cfg, in, empty, err
+	}
+	spec, err := s.serverRoutingSpec(ctx, in.ServerID)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if spec.IsEmpty() {
+		return cfg, in, empty, nil
+	}
+	cfg, err = xrayconf.InjectRouting(cfg, spec)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return cfg, in, empty, nil
+}
+
+// buildDesiredConfigForInbound is the per-protocol config builder
+// (see desiredConfigForInbound for the routing injection that wraps
+// it). It builds one inbound's config from the stored settings,
+// merging the active clients from the clients table into
 // settings.clients. It returns empty=true with the canonical empty
 // config (ADR-003) when the inbound is disabled or has no active
 // client — an empty VLESS inbound must never be applied, so the
@@ -156,7 +189,7 @@ func (s *Server) tlsSpecForInbound(ctx context.Context, in *core.Inbound, stream
 // take the panel-domain TLS parameters (tlsSpecForInbound) — the
 // certificate paths, never the certificate itself, which travels
 // through the distribution, not the config.
-func (s *Server) desiredConfigForInbound(ctx context.Context, inboundID int64) ([]byte, *core.Inbound, bool, error) {
+func (s *Server) buildDesiredConfigForInbound(ctx context.Context, inboundID int64) ([]byte, *core.Inbound, bool, error) {
 	in, err := s.Store.GetInboundByID(ctx, inboundID)
 	if err != nil {
 		return nil, nil, false, err

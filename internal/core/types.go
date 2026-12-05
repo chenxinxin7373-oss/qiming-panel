@@ -224,6 +224,65 @@ func (s *Subscription) DeriveStatus(now time.Time) {
 	}
 }
 
+// Outbound — outbounds table (v0.2 P2, ADR-016): one custom
+// remote outbound on a server. Freedom and blackhole are built-ins,
+// never rows. Settings is the protocol's client JSON (address,
+// port, credential, security); it is admin-only, like the clients
+// table's password — the API never puts it in a subscription, and
+// the frontend only shows it on the admin outbound form.
+type Outbound struct {
+	ID        int64     `json:"id"`
+	ServerID  int64     `json:"server_id"`
+	Name      string    `json:"name"`
+	Kind      string    `json:"kind"`     // vless | trojan | shadowsocks | vmess
+	Settings  string    `json:"settings"` // JSON
+	Enabled   bool      `json:"enabled"`
+	Sort      int       `json:"sort"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// RoutingRule — routing_rules table (v0.2 P2, ADR-016): one routing
+// rule on a server, matched in Sort order (first match wins).
+// Kind is the match dimension: domain, ip, port, protocol or
+// inbound. MatchText holds the kind's value (comma-separated
+// patterns / IPs / port spec / protocol names); for kind=inbound
+// the match is InboundID and MatchText is empty. Networks is ""
+// (any) or a comma-separated subset of tcp/udp. TargetKind is
+// freedom, blackhole or outbound (TargetOutboundID then holds the
+// outbounds row).
+type RoutingRule struct {
+	ID               int64     `json:"id"`
+	ServerID         int64     `json:"server_id"`
+	Name             string    `json:"name,omitempty"`
+	Kind             string    `json:"kind"` // domain | ip | port | protocol | inbound
+	MatchText        string    `json:"match_text"`
+	InboundID        *int64    `json:"inbound_id,omitempty"`
+	Networks         string    `json:"networks,omitempty"`
+	TargetKind       string    `json:"target_kind"` // freedom | blackhole | outbound
+	TargetOutboundID *int64    `json:"target_outbound_id,omitempty"`
+	Enabled          bool      `json:"enabled"`
+	Sort             int       `json:"sort"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// InboundChain — inbound_chains table (v0.2 P2, ADR-016): the
+// forwarding chain of one inbound — its traffic leaves through the
+// target instead of the default freedom outbound. At most one chain
+// per inbound (UNIQUE inbound_id); a chain to freedom is the same
+// as no chain and is not stored. TargetKind is blackhole or
+// outbound.
+type InboundChain struct {
+	ID               int64     `json:"id"`
+	InboundID        int64     `json:"inbound_id"`
+	TargetKind       string    `json:"target_kind"` // blackhole | outbound
+	TargetOutboundID *int64    `json:"target_outbound_id,omitempty"`
+	Enabled          bool      `json:"enabled"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
 // Certificate — certificates table. v0.2 only (ACME); kept in the schema
 // from day one so v0.2 does not need a reshaping migration.
 type Certificate struct {

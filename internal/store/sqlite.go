@@ -1127,6 +1127,295 @@ func (s *SQLiteStore) PruneProbeHistory(ctx context.Context, olderThan time.Time
 	return total, nil
 }
 
+// --- routing / outbounds / chains (v0.2 P2, ADR-016) ---
+
+func scanOutbound(row *sql.Row) (*core.Outbound, error) {
+	var o core.Outbound
+	var enabled int
+	err := row.Scan(&o.ID, &o.ServerID, &o.Name, &o.Kind, &o.Settings, &enabled, &o.Sort, &o.CreatedAt, &o.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	o.Enabled = enabled != 0
+	return &o, nil
+}
+
+func scanOutboundRows(rows *sql.Rows) (core.Outbound, error) {
+	var o core.Outbound
+	var enabled int
+	err := rows.Scan(&o.ID, &o.ServerID, &o.Name, &o.Kind, &o.Settings, &enabled, &o.Sort, &o.CreatedAt, &o.UpdatedAt)
+	if err != nil {
+		return o, err
+	}
+	o.Enabled = enabled != 0
+	return o, nil
+}
+
+const outboundCols = `id,server_id,name,kind,settings,enabled,sort,created_at,updated_at`
+
+func (s *SQLiteStore) CreateOutbound(ctx context.Context, o *core.Outbound) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO outbounds (server_id,name,kind,settings,enabled,sort) VALUES (?,?,?,?,?,?)`,
+		o.ServerID, o.Name, o.Kind, o.Settings, boolToInt(o.Enabled), o.Sort)
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	o.ID = id
+	_ = s.db.QueryRowContext(ctx,
+		`SELECT created_at, updated_at FROM outbounds WHERE id=?`, id).Scan(&o.CreatedAt, &o.UpdatedAt)
+	return nil
+}
+
+func (s *SQLiteStore) GetOutboundByID(ctx context.Context, id int64) (*core.Outbound, error) {
+	return scanOutbound(s.db.QueryRowContext(ctx,
+		`SELECT `+outboundCols+` FROM outbounds WHERE id=?`, id))
+}
+
+func (s *SQLiteStore) ListOutboundsByServer(ctx context.Context, serverID int64) ([]core.Outbound, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+outboundCols+` FROM outbounds WHERE server_id=? ORDER BY sort, id`, serverID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Outbound{}
+	for rows.Next() {
+		o, err := scanOutboundRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) UpdateOutbound(ctx context.Context, o *core.Outbound) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE outbounds SET server_id=?,name=?,kind=?,settings=?,enabled=?,sort=?,updated_at=datetime('now') WHERE id=?`,
+		o.ServerID, o.Name, o.Kind, o.Settings, boolToInt(o.Enabled), o.Sort, o.ID)
+	return err
+}
+
+func (s *SQLiteStore) DeleteOutbound(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM outbounds WHERE id=?`, id)
+	return err
+}
+
+// CountOutboundReferences counts the routing rules and inbound
+// chains targeting one outbound. The API refuses to delete or
+// disable a referenced outbound — a live config referencing a
+// missing outbound tag fails `xray -test` and takes the whole
+// server dark, so the reference must be removed first.
+func (s *SQLiteStore) CountOutboundReferences(ctx context.Context, id int64) (rules, chains int, err error) {
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM routing_rules WHERE target_outbound_id=?`, id).Scan(&rules); err != nil {
+		return 0, 0, err
+	}
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM inbound_chains WHERE target_outbound_id=?`, id).Scan(&chains); err != nil {
+		return 0, 0, err
+	}
+	return rules, chains, nil
+}
+
+func scanRoutingRule(row *sql.Row) (*core.RoutingRule, error) {
+	var r core.RoutingRule
+	var inboundID, targetOutboundID sql.NullInt64
+	var enabled int
+	err := row.Scan(&r.ID, &r.ServerID, &r.Name, &r.Kind, &r.MatchText, &inboundID, &r.Networks,
+		&r.TargetKind, &targetOutboundID, &enabled, &r.Sort, &r.CreatedAt, &r.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	r.InboundID = ptrInt64(inboundID)
+	r.TargetOutboundID = ptrInt64(targetOutboundID)
+	r.Enabled = enabled != 0
+	return &r, nil
+}
+
+func scanRoutingRuleRows(rows *sql.Rows) (core.RoutingRule, error) {
+	var r core.RoutingRule
+	var inboundID, targetOutboundID sql.NullInt64
+	var enabled int
+	err := rows.Scan(&r.ID, &r.ServerID, &r.Name, &r.Kind, &r.MatchText, &inboundID, &r.Networks,
+		&r.TargetKind, &targetOutboundID, &enabled, &r.Sort, &r.CreatedAt, &r.UpdatedAt)
+	if err != nil {
+		return r, err
+	}
+	r.InboundID = ptrInt64(inboundID)
+	r.TargetOutboundID = ptrInt64(targetOutboundID)
+	r.Enabled = enabled != 0
+	return r, nil
+}
+
+const routingRuleCols = `id,server_id,name,kind,match_text,inbound_id,networks,target_kind,target_outbound_id,enabled,sort,created_at,updated_at`
+
+func (s *SQLiteStore) CreateRoutingRule(ctx context.Context, r *core.RoutingRule) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO routing_rules (server_id,name,kind,match_text,inbound_id,networks,target_kind,target_outbound_id,enabled,sort) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		r.ServerID, r.Name, r.Kind, r.MatchText, nullInt64(r.InboundID), r.Networks,
+		r.TargetKind, nullInt64(r.TargetOutboundID), boolToInt(r.Enabled), r.Sort)
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	r.ID = id
+	_ = s.db.QueryRowContext(ctx,
+		`SELECT created_at, updated_at FROM routing_rules WHERE id=?`, id).Scan(&r.CreatedAt, &r.UpdatedAt)
+	return nil
+}
+
+func (s *SQLiteStore) GetRoutingRuleByID(ctx context.Context, id int64) (*core.RoutingRule, error) {
+	return scanRoutingRule(s.db.QueryRowContext(ctx,
+		`SELECT `+routingRuleCols+` FROM routing_rules WHERE id=?`, id))
+}
+
+func (s *SQLiteStore) ListRoutingRulesByServer(ctx context.Context, serverID int64) ([]core.RoutingRule, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+routingRuleCols+` FROM routing_rules WHERE server_id=? ORDER BY sort, id`, serverID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.RoutingRule{}
+	for rows.Next() {
+		r, err := scanRoutingRuleRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) UpdateRoutingRule(ctx context.Context, r *core.RoutingRule) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE routing_rules SET server_id=?,name=?,kind=?,match_text=?,inbound_id=?,networks=?,target_kind=?,target_outbound_id=?,enabled=?,sort=?,updated_at=datetime('now') WHERE id=?`,
+		r.ServerID, r.Name, r.Kind, r.MatchText, nullInt64(r.InboundID), r.Networks,
+		r.TargetKind, nullInt64(r.TargetOutboundID), boolToInt(r.Enabled), r.Sort, r.ID)
+	return err
+}
+
+func (s *SQLiteStore) DeleteRoutingRule(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM routing_rules WHERE id=?`, id)
+	return err
+}
+
+// ReorderRoutingRules renumbers one server's rules 1..N in the
+// given id order, in a single transaction: a half-renumbered order
+// would change which rule wins first. The caller validates that
+// ruleIDs are exactly the server's rule ids.
+func (s *SQLiteStore) ReorderRoutingRules(ctx context.Context, serverID int64, ruleIDs []int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for i, id := range ruleIDs {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE routing_rules SET sort=?,updated_at=datetime('now') WHERE id=? AND server_id=?`,
+			i+1, id, serverID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("routing rule %d not found on server %d", id, serverID)
+		}
+	}
+	return tx.Commit()
+}
+
+func scanInboundChain(row *sql.Row) (*core.InboundChain, error) {
+	var c core.InboundChain
+	var targetOutboundID sql.NullInt64
+	var enabled int
+	err := row.Scan(&c.ID, &c.InboundID, &c.TargetKind, &targetOutboundID, &enabled, &c.CreatedAt, &c.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	c.TargetOutboundID = ptrInt64(targetOutboundID)
+	c.Enabled = enabled != 0
+	return &c, nil
+}
+
+func scanInboundChainRows(rows *sql.Rows) (core.InboundChain, error) {
+	var c core.InboundChain
+	var targetOutboundID sql.NullInt64
+	var enabled int
+	err := rows.Scan(&c.ID, &c.InboundID, &c.TargetKind, &targetOutboundID, &enabled, &c.CreatedAt, &c.UpdatedAt)
+	if err != nil {
+		return c, err
+	}
+	c.TargetOutboundID = ptrInt64(targetOutboundID)
+	c.Enabled = enabled != 0
+	return c, nil
+}
+
+const inboundChainCols = `id,inbound_id,target_kind,target_outbound_id,enabled,created_at,updated_at`
+
+// UpsertInboundChain creates the chain for an inbound or replaces
+// the existing one (at most one chain per inbound — the UNIQUE on
+// inbound_id is the backstop, the upsert is the path).
+func (s *SQLiteStore) UpsertInboundChain(ctx context.Context, c *core.InboundChain) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO inbound_chains (inbound_id,target_kind,target_outbound_id,enabled) VALUES (?,?,?,?)
+		 ON CONFLICT(inbound_id) DO UPDATE SET
+		 target_kind=excluded.target_kind, target_outbound_id=excluded.target_outbound_id,
+		 enabled=excluded.enabled, updated_at=datetime('now')`,
+		c.InboundID, c.TargetKind, nullInt64(c.TargetOutboundID), boolToInt(c.Enabled))
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	if id == 0 {
+		// The row already existed: re-read its id.
+		existing, err := s.GetInboundChain(ctx, c.InboundID)
+		if err != nil {
+			return err
+		}
+		c.ID = existing.ID
+		return nil
+	}
+	c.ID = id
+	_ = s.db.QueryRowContext(ctx,
+		`SELECT created_at, updated_at FROM inbound_chains WHERE id=?`, id).Scan(&c.CreatedAt, &c.UpdatedAt)
+	return nil
+}
+
+func (s *SQLiteStore) GetInboundChain(ctx context.Context, inboundID int64) (*core.InboundChain, error) {
+	return scanInboundChain(s.db.QueryRowContext(ctx,
+		`SELECT `+inboundChainCols+` FROM inbound_chains WHERE inbound_id=?`, inboundID))
+}
+
+func (s *SQLiteStore) ListInboundChainsByServer(ctx context.Context, serverID int64) ([]core.InboundChain, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+inboundChainCols+` FROM inbound_chains
+		 WHERE inbound_id IN (SELECT id FROM inbounds WHERE server_id=?) ORDER BY inbound_id`, serverID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.InboundChain{}
+	for rows.Next() {
+		c, err := scanInboundChainRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) DeleteInboundChain(ctx context.Context, inboundID int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM inbound_chains WHERE inbound_id=?`, inboundID)
+	return err
+}
+
 // --- subscriptions ---
 
 func (s *SQLiteStore) CreateSubscription(ctx context.Context, sub *core.Subscription) error {

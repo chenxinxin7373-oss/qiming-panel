@@ -4,13 +4,15 @@ import type { Me } from './types'
 import { ErrorBox, Loading } from './ui'
 import InboundsPage from './pages/InboundsPage'
 import ProbePage from './pages/ProbePage'
+import RoutingPage from './pages/RoutingPage'
+import OutboundsPage from './pages/OutboundsPage'
 import ServersPage from './pages/ServersPage'
 import UsersPage from './pages/UsersPage'
 import UserDetailPage from './pages/UserDetailPage'
 import CertPage from './pages/CertPage'
 import AuditPage from './pages/AuditPage'
 
-type View = 'inbounds' | 'probe' | 'servers' | 'users' | 'userDetail' | 'cert' | 'audit'
+type View = 'inbounds' | 'routing' | 'outbounds' | 'probe' | 'servers' | 'users' | 'userDetail' | 'cert' | 'audit'
 
 export default function App() {
   const [health, setHealth] = useState('检查中…')
@@ -171,6 +173,24 @@ export default function App() {
           入站管理
         </button>
         <button
+          className={view === 'routing' ? 'nav-btn active' : 'nav-btn'}
+          onClick={() => {
+            setView('routing')
+            setSelectedUser(null)
+          }}
+        >
+          路由规则
+        </button>
+        <button
+          className={view === 'outbounds' ? 'nav-btn active' : 'nav-btn'}
+          onClick={() => {
+            setView('outbounds')
+            setSelectedUser(null)
+          }}
+        >
+          出站管理
+        </button>
+        <button
           className={view === 'servers' ? 'nav-btn active' : 'nav-btn'}
           onClick={() => {
             setView('servers')
@@ -217,6 +237,8 @@ export default function App() {
         </button>
       </nav>
       {view === 'inbounds' && <InboundsPage onAuthError={handleAuthError} />}
+      {view === 'routing' && <RoutingPage onAuthError={handleAuthError} />}
+      {view === 'outbounds' && <OutboundsPage onAuthError={handleAuthError} />}
       {view === 'probe' && <ProbePage onAuthError={handleAuthError} />}
       {view === 'servers' && <ServersPage onAuthError={handleAuthError} />}
       {view === 'cert' && <CertPage onAuthError={handleAuthError} />}

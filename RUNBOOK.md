@@ -329,6 +329,32 @@ curl -s -o /dev/null -w '%{http_code}\n' "$BASE/sub/$TOKEN?client=clash"  # 404
 - 入站创建/修改时先由 `xrayconf` 生成期望配置并结构校验，校验失败返回 400 且不落库；端口冲突 409；vless / trojan / shadowsocks / vmess / hysteria2 以外的协议 400；缺 shortId 400；SS2022 用了 2022-blake3-chacha20-poly1305（Xray 多用户不支持）400；TLS 入站（Trojan+TLS / Hysteria2）要求 ACME 已开启且 serverName 为空或等于面板域名，否则 400；VMess 的 network 只支持 tcp / ws，加密方式只支持 auto / none / zero / aes-128-gcm / chacha20-poly1305。
 - 订阅 token 明文只在签发响应里出现一次，库里只存 SHA-256 哈希；用户停用时其订阅 token 会被吊销、clients 被禁用（`audit_logs` 可查）。
 - 节点没有创建接口：建入站时自动同步创建，改名/开关/排序走 `POST /admin/nodes/{id}/toggle` 与 `PATCH /admin/nodes/{id}`。
+- 路由 / 出站（v0.2 P2，ADR-016）：先建出站、再建规则或链引用它。示例——Trojan 远端出站 +
+  域名走出站规则 + 域名拦截规则 + 测试 + 转发链（服务器 1、入站 1）：
+  ```bash
+  curl -s -b cookies.txt -X POST $BASE/api/v1/admin/servers/1/outbounds \
+    -H 'Content-Type: application/json' \
+    -d '{"name":"relay-1","kind":"trojan","settings":{"address":"203.0.113.10","port":443,"password":"<远端密码>","security":"tls","serverName":"example.com"}}'
+  curl -s -b cookies.txt -X POST $BASE/api/v1/admin/servers/1/routing/rules \
+    -H 'Content-Type: application/json' \
+    -d '{"kind":"domain","match_text":"example.org","target_kind":"outbound","target_outbound_id":1}'
+  curl -s -b cookies.txt -X POST $BASE/api/v1/admin/servers/1/routing/rules \
+    -H 'Content-Type: application/json' \
+    -d '{"kind":"domain","match_text":"domain:ads.example.com","target_kind":"blackhole"}'
+  curl -s -b cookies.txt -X POST $BASE/api/v1/admin/servers/1/routing/test \
+    -H 'Content-Type: application/json' -d '{"domain":"mail.ads.example.com"}'  # 应返回 blackhole
+  curl -s -b cookies.txt -X POST $BASE/api/v1/admin/inbounds/1/chain \
+    -H 'Content-Type: application/json' \
+    -d '{"target_kind":"outbound","target_outbound_id":1}'
+  ```
+  改动后该服务器全部入站标 pending、约 1 秒后自动下发；live 配置
+  `./data/xray/config.json` 里看 `routing.rules`（链规则在最前）与
+  `outbounds`（freedom 第一、自定义出站 `qm-out-<id>`、被引用时才有
+  blackhole）。排障：规则写错（非法 IP/端口/`geosite:`）在创建时 400；
+  出站 settings 写错同样 400；被引用的出站删/停用 409（先删规则或链）；
+  下发失败时看入站 `sync_detail` 与 `audit_logs`（`routing.rule.*` /
+  `outbound.*` / `inbound.chain.*`）；测试接口只反映已保存状态，live
+  落后时以入站 sync_status 为准。
 
 ## 下发到真实 Xray（端到端）
 
@@ -515,6 +541,8 @@ cd .. && make build-go                    # Go embed 嵌进新产物
 | 用户与套餐 | `GET/POST /api/v1/admin/users`、`GET/POST /api/v1/admin/plans`、`GET/PATCH/DELETE /api/v1/admin/plans/{id}`、`PATCH /api/v1/admin/users/{id}`、`POST /api/v1/admin/users/{id}/password`、`DELETE /api/v1/admin/users/{id}` |
 | 用户详情 / 订阅 | `GET /api/v1/users/{id}`、`GET /api/v1/admin/users/{id}/clients`、`GET /api/v1/admin/users/{id}/subscriptions`、`POST /api/v1/admin/users/{id}/clients`、`POST /api/v1/admin/users/{id}/subscriptions`、`POST /api/v1/admin/subscriptions/{id}/revoke` |
 | 审计日志 | `GET /api/v1/admin/audit-logs`（`limit` / `offset` / `actor` / `action` / `resource_type` 筛选） |
+| 路由规则 | `GET/POST /api/v1/admin/servers/{id}/routing/rules`、`PATCH/DELETE /api/v1/admin/routing/rules/{id}`、`POST /api/v1/admin/servers/{id}/routing/rules/reorder`、`POST /api/v1/admin/servers/{id}/routing/test`（纯演算）、`GET /api/v1/admin/servers/{id}/chains`、`POST/DELETE /api/v1/admin/inbounds/{id}/chain` |
+| 出站管理 | `GET/POST /api/v1/admin/servers/{id}/outbounds`、`PATCH/DELETE /api/v1/admin/outbounds/{id}`（被引用时 409） |
 | 备份 / 恢复 | `POST /api/v1/admin/backup`（流式下载 SQLite）、`POST /api/v1/admin/restore`（multipart 字段 `file`，恢复后需重启 Master 生效） |
 
 管理页使用流程与上面 curl 流程完全一致：登录 → 建套餐 → 建用户 → 建入站 → 开通 → 签发订阅 → 在详情页看到 Clash / SingBox / Surge / Loon / 通用链接地址 → 吊销。订阅 token 明文只在签发当次的页面上显示一次，关闭或离开后无法再找回，只能吊销重签。详情页还能签发临时订阅（最大次数 / 过期时间，至少填一个），列表里看剩余次数与状态；临时订阅用完或过期后地址返回 410。

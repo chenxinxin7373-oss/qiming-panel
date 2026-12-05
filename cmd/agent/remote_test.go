@@ -63,7 +63,9 @@ func TestMergeConfigs(t *testing.T) {
 		t.Fatalf("mergeConfigs: %v", err)
 	}
 	var cfg struct {
-		Inbounds  []struct{ Port int `json:"port"` } `json:"inbounds"`
+		Inbounds []struct {
+			Port int `json:"port"`
+		} `json:"inbounds"`
 		Outbounds []struct {
 			Protocol string `json:"protocol"`
 		} `json:"outbounds"`
@@ -180,5 +182,127 @@ func TestApplyCommandIdempotent(t *testing.T) {
 	})
 	if !res.OK {
 		t.Fatalf("re-delivery of v2 failed: %s", res.Error)
+	}
+}
+
+// routedDesired injects a routing spec into a fake desired config:
+// one blackhole domain rule, optionally one trojan outbound behind
+// it. The settings are test-only values, never real credentials.
+func routedDesired(t *testing.T, port int, withOutbound bool) json.RawMessage {
+	t.Helper()
+	cfg := fakeDesired(t, port)
+	out, err := xrayconf.BuildOutbound("qm-out-2", "trojan",
+		json.RawMessage(`{"address":"203.0.113.10","port":443,"password":"test-only-password","security":"tls","serverName":"example.com"}`))
+	if err != nil {
+		t.Fatalf("BuildOutbound: %v", err)
+	}
+	spec := xrayconf.RoutingSpec{
+		Rules: []xrayconf.RoutingRule{
+			{ID: 1, Source: "rule", Domains: []string{"domain:example.com"}, OutboundTag: "blackhole"},
+		},
+	}
+	if withOutbound {
+		spec.Outbounds = []xrayconf.OutboundConfig{out}
+		spec.Rules = append(spec.Rules, xrayconf.RoutingRule{
+			ID: 2, Source: "rule", Domains: []string{"example.org"}, OutboundTag: "qm-out-2",
+		})
+	}
+	routed, err := xrayconf.InjectRouting(cfg, spec)
+	if err != nil {
+		t.Fatalf("InjectRouting: %v", err)
+	}
+	return routed
+}
+
+func TestMergeConfigsMismatchedRouting(t *testing.T) {
+	// Two serving entries whose routing specs disagree (a stale
+	// Agent entry + a fresh command) must fail the merge loudly,
+	// never mix old and new rules.
+	entries := map[int64]stateEntry{
+		1: {ConfigVersion: 1, Config: routedDesired(t, 24443, false)},
+		2: {ConfigVersion: 2, Config: routedDesired(t, 24444, true)},
+	}
+	if _, err := mergeConfigs(entries, 0); err == nil {
+		t.Fatal("merge of configs with different routing specs should fail")
+	}
+}
+
+func TestMergeConfigsRoutedPlusEmpty(t *testing.T) {
+	// A routed serving entry plus an empty entry (disabled / zero
+	// clients) merges fine: the empty entry contributes nothing,
+	// not even its (absent) routing spec.
+	entries := map[int64]stateEntry{
+		1: {ConfigVersion: 1, Config: routedDesired(t, 24443, true)},
+		2: {ConfigVersion: 2, Config: xrayconf.EmptyConfig(), Empty: true},
+	}
+	merged, err := mergeConfigs(entries, 0)
+	if err != nil {
+		t.Fatalf("mergeConfigs routed + empty: %v", err)
+	}
+	var cfg struct {
+		Inbounds []struct {
+			Port int `json:"port"`
+		} `json:"inbounds"`
+		Routing struct {
+			Rules []struct {
+				OutboundTag string `json:"outboundTag"`
+			} `json:"rules"`
+		} `json:"routing"`
+		Outbounds []struct {
+			Tag string `json:"tag"`
+		} `json:"outbounds"`
+	}
+	if err := json.Unmarshal(merged, &cfg); err != nil {
+		t.Fatalf("decode merged: %v", err)
+	}
+	if len(cfg.Inbounds) != 1 || cfg.Inbounds[0].Port != 24443 {
+		t.Fatalf("merged inbounds = %+v", cfg.Inbounds)
+	}
+	if len(cfg.Routing.Rules) != 2 {
+		t.Fatalf("merged routing rules = %+v", cfg.Routing.Rules)
+	}
+	tags := map[string]bool{}
+	for _, o := range cfg.Outbounds {
+		tags[o.Tag] = true
+	}
+	if !tags["freedom"] || !tags["qm-out-2"] || !tags["blackhole"] {
+		t.Fatalf("merged outbounds = %+v", cfg.Outbounds)
+	}
+}
+
+func TestRestampRouting(t *testing.T) {
+	// The Agent holds a stale entry (old spec: one rule) and a
+	// plain entry; a new command carrying the current spec (two
+	// rules) restamps both, so the next merge sees one spec.
+	oldCfg := routedDesired(t, 24443, false)
+	entries := map[int64]stateEntry{
+		1: {ConfigVersion: 1, Config: oldCfg},
+		2: {ConfigVersion: 1, Config: fakeDesired(t, 24444)},
+	}
+	newCfg := routedDesired(t, 24443, true)
+	if err := restampRouting(entries, newCfg); err != nil {
+		t.Fatalf("restampRouting: %v", err)
+	}
+	// After the restamp both entries carry the new spec: the merge
+	// must succeed and show the new rules.
+	if _, err := mergeConfigs(entries, 0); err != nil {
+		t.Fatalf("merge after restamp: %v", err)
+	}
+	// An empty command never restamps: stamping the canonical
+	// empty config would strip the serving entries' rules.
+	stale := map[int64]stateEntry{
+		1: {ConfigVersion: 1, Config: routedDesired(t, 24443, true)},
+	}
+	routingBefore, _, err := xrayconf.ExtractRoutingSections(stale[1].Config)
+	if err != nil || routingBefore == nil {
+		t.Fatalf("setup: no routing in entry: %v", err)
+	}
+	// restampRouting is only called for non-empty commands (see
+	// applyCommand); calling it with an empty config directly is
+	// the misuse the guard exists for — verify the merge still
+	// sees the old spec when the caller skips the call, i.e. the
+	// entries are untouched by the empty command path.
+	if _, err := mergeConfigs(stale, 0); err != nil {
+		t.Fatalf("merge of untouched stale entry: %v", err)
 	}
 }

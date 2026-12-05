@@ -302,3 +302,63 @@ export interface ProbeRunResult {
   failed: number
   pruned: number
 }
+
+// Outbound mirrors internal/core/types.go Outbound (v0.2 P2,
+// ADR-016): one custom remote outbound on a server. settings is
+// the protocol's client JSON (address, port, credential, security)
+// as a JSON string; the form pages parse it into fields and
+// serialize it back. Freedom / blackhole are built-ins, never rows.
+export interface Outbound {
+  id: number
+  server_id: number
+  name: string
+  kind: 'vless' | 'trojan' | 'shadowsocks' | 'vmess'
+  settings: string
+  enabled: boolean
+  sort: number
+  created_at: string
+  updated_at: string
+}
+
+// RoutingRule mirrors internal/core/types.go RoutingRule (v0.2 P2,
+// ADR-016). sort is the match order (first match wins); match_text
+// is kind-specific (domain patterns / IPs / port spec / protocol
+// names; empty for kind=inbound, where inbound_id is the match).
+export interface RoutingRule {
+  id: number
+  server_id: number
+  name?: string
+  kind: 'domain' | 'ip' | 'port' | 'protocol' | 'inbound'
+  match_text: string
+  inbound_id?: number | null
+  networks?: string
+  target_kind: 'freedom' | 'blackhole' | 'outbound'
+  target_outbound_id?: number | null
+  enabled: boolean
+  sort: number
+  created_at: string
+  updated_at: string
+}
+
+// InboundChain mirrors internal/core/types.go InboundChain (v0.2
+// P2, ADR-016): one inbound's forwarding chain. No row means the
+// inbound goes direct (freedom).
+export interface InboundChain {
+  id: number
+  inbound_id: number
+  target_kind: 'blackhole' | 'outbound'
+  target_outbound_id?: number | null
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+// RouteTestResult mirrors xrayconf.MatchResult: the outbound a
+// test input would leave through, and what sent it there.
+export interface RouteTestResult {
+  outbound_tag: string
+  matched: boolean
+  source: 'chain' | 'rule' | 'default'
+  rule_id?: number
+  inbound_id?: number
+}

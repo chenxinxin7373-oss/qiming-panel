@@ -58,6 +58,8 @@ Xray-core 版本：**v26.11.9**（XTLS/Xray-core，2026-11-09），见 `.tools/x
 - **入站管理**：列表（协议、端口、客户端数、config_version、sync_status——pending 显示“待下发到 Xray”，syncing 显示“下发中…”，failed 显示失败原因 + “重试下发”按钮；每行“复制链接”“测延迟”“克隆”）、新建默认**简易模式**（先选协议：VLESS+REALITY / Trojan（REALITY 或 TLS）/ VMess（TCP 或 WS）/ Hysteria2（UDP + TLS）/ Shadowsocks，再只填服务器、节点名、端口、REALITY 域名、指纹——SS 只选加密方法，默认 2022-blake3-aes-256-gcm；VMess 的 WS 只填路径和 Host；Hysteria2 与 Trojan+TLS 用面板域名的 ACME 证书，不用填域名和密钥；密钥对与 shortId 由服务器自动生成；端口提交前预检占用、域名可探测延迟选最优）、**专家模式**保留手写 settings / stream_settings JSON（协议下拉 vless / trojan / vmess / hysteria2 / shadowsocks）、编辑（简易模板建的入站用简易表单改，换域名不换密钥，SS 编辑不丢服务端密钥；保存后 version+1、自动下发）、停用、节点开关、每行“立即下发”按钮（手动触发一次下发）。入站是节点的唯一事实来源，没有单独创建节点的入口。入站变 pending 后约 1 秒内自动下发，列表每 2 秒静默刷新直到状态落定（synced/failed），无需手动轮询。
 - **用户与套餐**：用户列表与创建（密码至少 8 位）、改状态/套餐/到期/流量、改密码、停用（级联禁用 clients、吊销订阅）；重新启用会恢复 grants（订阅 token 不恢复，需重新签发）。套餐列表与创建、编辑、删除（仍有用户引用时拒绝删除）。列表里永远不出现 `password_hash`。
 - **审计日志**：全部写操作与扫描器状态变更的列表，按操作者（用户 ID）/ 操作 / 对象类型筛选，分页查看；只追加、不删除。
+- **路由规则**：按服务器的路由规则列表（域名 / IP / 端口 / 协议 / 入站分流，目标直连 / 拦截 / 自定义出站），新建、编辑、删除、启用/停用、上下移动改匹配顺序（第一条命中的规则生效）；内置规则测试器（给域名/IP/端口，算出会走哪个出站，不发真实流量）；转发链（每条入站选直连 / 拦截 / 指定出站，链优先于全部规则）。改动后该服务器入站标记待下发、自动重新下发。
+- **出站管理**：按服务器的自定义远端出站列表（VLESS / Trojan / Shadowsocks / VMess，填远端地址、端口、凭据与传输安全），新建、编辑、启用/停用、删除；被规则或转发链引用的出站无法停用或删除。未被引用的出站不进 live 配置。
 - **用户详情 / 订阅**：开通入站（生成 UUID，重复开通 409）、签发订阅（token 明文**只显示一次**，带复制按钮和 Clash / SingBox / Surge / Loon / 通用链接五个地址）、签发临时订阅（限次 `max_uses` 和/或限时 `expires_at`，用完或过期后订阅地址返回 410）、吊销（吊销后订阅地址立即 404）。订阅列表含剩余次数 / 过期时间 / 状态，只含元数据，明文与哈希都不展示。
 
 前端是 React 18 + Vite 5 + TypeScript，不用重型组件库（原生 CSS + system-ui），构建产物由 Go embed 进 `qiming` 二进制。
@@ -145,6 +147,18 @@ server_id / port / dest / fingerprint，密钥对与 shortId 省略即自动生�
 client 时 404）、`POST /api/v1/admin/inbounds/{id}/ping`（拨入站端口测延迟）。
 探针页接口（v0.2 P1，ADR-015）：`GET /api/v1/admin/probe`（服务器在线快照 + 入站最近延迟汇总）、
 `POST /api/v1/admin/probe/run`（手动立即探测）、`GET /api/v1/admin/probe/history?target=inbound:<id>|server:<id>&limit=100`（探测历史）。
+路由 / 出站 / 转发链（v0.2 P2，ADR-016）：出站 `GET /api/v1/admin/servers/{id}/outbounds`、
+`POST /api/v1/admin/servers/{id}/outbounds`（settings 写时经 BuildOutbound 校验）、
+`PATCH /api/v1/admin/outbounds/{id}`、`DELETE /api/v1/admin/outbounds/{id}`（被引用时 409）；
+规则 `GET /api/v1/admin/servers/{id}/routing/rules`、`POST /api/v1/admin/servers/{id}/routing/rules`、
+`PATCH /api/v1/admin/routing/rules/{id}`、`DELETE /api/v1/admin/routing/rules/{id}`、
+`POST /api/v1/admin/servers/{id}/routing/rules/reorder`（`rule_ids` 须是该服务器全部规则、恰好一次）、
+`POST /api/v1/admin/servers/{id}/routing/test`（纯匹配演算，不发流量）；
+转发链 `GET /api/v1/admin/servers/{id}/chains`、`POST /api/v1/admin/inbounds/{id}/chain`
+（`target_kind` 只接受 blackhole / outbound，链到 freedom 请 DELETE）、
+`DELETE /api/v1/admin/inbounds/{id}/chain`。路由改动会把该服务器全部入站标 pending 并触发
+自动下发（防抖合并一次）；只改名不触发。规则目标出站须是同服务器已启用的出站；
+`geosite:` / `geoip:` 匹配值写时拒绝（面板不带 geo 数据文件）。
 分组（v0.2 P1，ADR-015）：`POST /inbounds` 与 `POST /inbounds/simple` 接受 `group`（自由文本，空为未分组）；
 `PATCH /inbounds/{id}` 接受 `group`（只改展示，不 bump `config_version`、不触发下发）；
 `GET /inbounds?group=<标签>` 按分组筛选（空值 = 未分组）；克隆继承源入站的分组。
@@ -252,6 +266,21 @@ Agent 在每次心跳前采集，随心跳回传（WebSocket 与 HTTP 拉取模�
   端口（`scripts/e2e-agent.sh` 用 10086）。
 - 验证见 `scripts/e2e-traffic.sh`（真实 Xray 客户端握手 → 流量接
   口露出增长 → 超限停服全流程）。
+
+### 路由 / 出站 / 转发链（v0.2 P2，ADR-016）
+
+路由是服务器级状态：同一服务器上所有入站共享同一套规则与出站，嵌进每个入站的
+期望配置、随合并下发一起生效。匹配顺序是转发链（入站级，排最前）→ 用户规则
+（按 sort，第一条命中生效）→ 未命中走默认直连（freedom）。规则类型：域名
+（普通精确、`domain:` 后缀、`keyword:` 子串、`regexp:` 正则）、IP（单个 IP 或
+CIDR）、端口（`443`、`80,443`、`1000-2000`）、协议（http / tls / bittorrent）、
+入站（按来源入站分流）；另可叠加 tcp/udp 网络过滤。目标出站：直连 freedom、
+拦截 blackhole、自定义出站（VLESS / Trojan / Shadowsocks / VMess 远端出站，
+出站管理页建，凭据只对管理员可见）。未被规则或链引用的出站不进 live 配置；
+被引用的出站无法停用或删除。规则测试器是纯演算（不发流量），读已保存状态——
+待下发的改动在测试里已生效、live 配置里要等下发完成。远端服务器同样生效：
+Agent 收到的每条命令自带当前 spec，旧条目会被重写（restamp）后再合并，无需
+改 Agent 协议。验证见 `scripts/e2e-routing.sh`。
 
 ### 审计日志查看（v0.2，ADR-010）
 

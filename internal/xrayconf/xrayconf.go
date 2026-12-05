@@ -235,9 +235,58 @@ func ValidateStructural(raw []byte) error {
 				} `json:"clients"`
 			} `json:"settings"`
 		} `json:"inbounds"`
+		Outbounds []struct {
+			Tag      string `json:"tag"`
+			Protocol string `json:"protocol"`
+		} `json:"outbounds"`
+		Routing struct {
+			Rules []struct {
+				Type        string `json:"type"`
+				OutboundTag string `json:"outboundTag"`
+			} `json:"rules"`
+		} `json:"routing"`
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return fmt.Errorf("xrayconf: %w", err)
+	}
+	// Outbounds (ADR-016): the protocol must be one Qiming emits,
+	// and every routing rule's outboundTag must resolve to an
+	// outbound in this config. A tag-less freedom outbound counts
+	// as "freedom" (the pre-routing shape); a tag-less blackhole
+	// counts as "blackhole" — the stats "api" outbound is always
+	// tagged, so it resolves by its own tag. This is the structural
+	// backstop for a rule pointing at a deleted outbound; the
+	// strict check is `xray -test` in ValidateWithXray.
+	knownTags := map[string]bool{}
+	for _, o := range cfg.Outbounds {
+		switch o.Protocol {
+		case "freedom", "blackhole", "vless", "trojan", "shadowsocks", "vmess":
+		default:
+			return fmt.Errorf("xrayconf: unsupported outbound protocol %q (only freedom, blackhole, vless, trojan, shadowsocks, vmess)", o.Protocol)
+		}
+		if o.Tag != "" {
+			if knownTags[o.Tag] {
+				return fmt.Errorf("xrayconf: duplicate outbound tag %q", o.Tag)
+			}
+			knownTags[o.Tag] = true
+		}
+		if o.Protocol == "freedom" {
+			knownTags[FreedomOutboundTag] = true
+		}
+		if o.Protocol == "blackhole" {
+			knownTags[BlackholeOutboundTag] = true
+		}
+	}
+	for _, r := range cfg.Routing.Rules {
+		if r.Type != "" && r.Type != "field" {
+			return fmt.Errorf("xrayconf: unsupported routing rule type %q (only field)", r.Type)
+		}
+		if r.OutboundTag == "" {
+			return fmt.Errorf("xrayconf: routing rule without outboundTag")
+		}
+		if !knownTags[r.OutboundTag] {
+			return fmt.Errorf("xrayconf: routing rule targets unknown outbound %q", r.OutboundTag)
+		}
 	}
 	if len(cfg.Inbounds) == 0 {
 		// The empty config: no listeners. Valid by design (ADR-003).
@@ -382,6 +431,19 @@ func ValidateWithXray(xrayBin string, raw []byte) error {
 // (the create-time port check normally prevents this; the merge check
 // is the backstop for rows that got in any other way).
 //
+// Routing (v0.2 P2, ADR-016): each per-inbound config carries the
+// server's full routing spec (rules + custom outbounds, injected by
+// InjectRouting), so the merged config takes the routing.rules and
+// outbounds sections from the inputs — they must agree across
+// configs (MergeRoutingSections fails the merge when they do not:
+// a stale Agent entry must never mix old and new rules). A config
+// without a routing section counts as "no user rules". The stats
+// rule (api inbound -> api blackhole) is appended after the user
+// rules when apiPort > 0: it only matches the "api" inbound tag, so
+// its position after the user rules cannot shadow them, and the
+// chain rules (first in the user list) keep their priority over
+// everything else.
+//
 // apiPort is the localhost port of the Xray stats API (ADR-012).
 // When it is > 0 and at least one inbound is serving, the merged
 // config gains the stats / policy / api sections, a dokodemo-door
@@ -431,10 +493,25 @@ func MergeConfigs(configs [][]byte, apiPort int) ([]byte, error) {
 	if logRaw == nil {
 		logRaw = json.RawMessage(`{"loglevel":"warning"}`)
 	}
+	routingRaw, outboundsRaw, err := MergeRoutingSections(configs)
+	if err != nil {
+		return nil, err
+	}
+	var outbounds []any
+	if err := json.Unmarshal(outboundsRaw, &outbounds); err != nil {
+		return nil, fmt.Errorf("xrayconf: merge: unparsable outbounds: %w", err)
+	}
 	merged := map[string]any{
 		"log":       logRaw,
 		"inbounds":  inbounds,
-		"outbounds": []any{map[string]any{"protocol": "freedom"}},
+		"outbounds": outbounds,
+	}
+	if routingRaw != nil {
+		var routing map[string]any
+		if err := json.Unmarshal(routingRaw, &routing); err != nil {
+			return nil, fmt.Errorf("xrayconf: merge: unparsable routing: %w", err)
+		}
+		merged["routing"] = routing
 	}
 	if apiPort > 0 {
 		// Stats API (ADR-012): the api inbound must not collide
@@ -465,16 +542,21 @@ func MergeConfigs(configs [][]byte, apiPort int) ([]byte, error) {
 // live), and the api inbound + routing rule expose StatsService on
 // 127.0.0.1:port. The api inbound's own traffic is excluded from
 // inbound aggregation by tag (StatsAPITag).
+//
+// The api outbound and rule are APPENDED to whatever the merge
+// already produced (ADR-016): a server with user routing rules
+// keeps them, and the stats rule goes last — it only matches the
+// "api" inbound tag, so it cannot shadow a user rule, and the
+// chain rules at the head of the list keep their priority.
 func injectStatsAPI(merged map[string]any, apiPort int) error {
 	inbounds, _ := merged["inbounds"].([]json.RawMessage)
 	inbounds = append(inbounds, json.RawMessage(fmt.Sprintf(
 		`{"port":%d,"listen":"127.0.0.1","protocol":"dokodemo-door","settings":{"address":"127.0.0.1"},"tag":%q}`,
 		apiPort, StatsAPITag)))
 	merged["inbounds"] = inbounds
-	merged["outbounds"] = []any{
-		map[string]any{"protocol": "freedom"},
-		map[string]any{"protocol": "blackhole", "tag": StatsAPITag},
-	}
+	outbounds, _ := merged["outbounds"].([]any)
+	outbounds = append(outbounds, map[string]any{"protocol": "blackhole", "tag": StatsAPITag})
+	merged["outbounds"] = outbounds
 	merged["stats"] = map[string]any{}
 	merged["policy"] = map[string]any{
 		"levels": map[string]any{
@@ -483,10 +565,14 @@ func injectStatsAPI(merged map[string]any, apiPort int) error {
 		"system": map[string]any{"statsInboundUplink": true, "statsInboundDownlink": true},
 	}
 	merged["api"] = map[string]any{"tag": StatsAPITag, "services": []string{"StatsService"}}
-	merged["routing"] = map[string]any{
-		"rules": []any{
-			map[string]any{"type": "field", "inboundTag": []string{StatsAPITag}, "outboundTag": StatsAPITag},
-		},
+	statsRule := map[string]any{"type": "field", "inboundTag": []string{StatsAPITag}, "outboundTag": StatsAPITag}
+	if existing, ok := merged["routing"].(map[string]any); ok {
+		rules, _ := existing["rules"].([]any)
+		existing["rules"] = append(rules, statsRule)
+	} else {
+		merged["routing"] = map[string]any{
+			"rules": []any{statsRule},
+		}
 	}
 	return nil
 }

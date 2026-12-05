@@ -247,6 +247,14 @@ func (a *remoteAgent) appliedVersions() []agentproto.AppliedVersion {
 // merged state — Xray runs with no listeners (ADR-003). apiPort is
 // the Xray stats API port injected into the merged config (ADR-012);
 // 0 disables the injection.
+//
+// Entries marked Empty (disabled / zero active clients) contribute
+// nothing to the merge — not even their routing sections: their
+// stored config is the canonical empty config, which carries no
+// routing, and including it would make MergeConfigs see a spec
+// disagreement with the serving entries (ADR-016 §5). The local
+// applier does the same (buildMerged only passes serving configs),
+// so the two paths still agree.
 func mergeConfigs(entries map[int64]stateEntry, apiPort int) ([]byte, error) {
 	ids := make([]int64, 0, len(entries))
 	for id := range entries {
@@ -255,9 +263,40 @@ func mergeConfigs(entries map[int64]stateEntry, apiPort int) ([]byte, error) {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	configs := make([][]byte, 0, len(ids))
 	for _, id := range ids {
+		if entries[id].Empty {
+			continue
+		}
 		configs = append(configs, entries[id].Config)
 	}
 	return xrayconf.MergeConfigs(configs, apiPort)
+}
+
+// restampRouting stamps the routing / outbounds sections of cfg
+// onto every stored entry. Routing is server-wide state (ADR-016
+// §5): the newest command carries the current spec, so a routing
+// change must not wait for every inbound to be re-pushed before
+// the merge agrees — the first re-pushed command already carries
+// the new spec, and the stale entries are restamped to it. An
+// empty command (cmd.Empty) never restamps: its config is the
+// canonical empty config, which carries no routing, and stamping
+// that onto serving entries would strip their rules.
+func restampRouting(entries map[int64]stateEntry, cfg json.RawMessage) error {
+	routing, outbounds, err := xrayconf.ExtractRoutingSections(cfg)
+	if err != nil {
+		return err
+	}
+	if outbounds == nil {
+		outbounds = json.RawMessage(`[{"protocol":"freedom"}]`)
+	}
+	for id, e := range entries {
+		restamped, err := xrayconf.WithRoutingSections(e.Config, routing, outbounds)
+		if err != nil {
+			return err
+		}
+		e.Config = restamped
+		entries[id] = e
+	}
+	return nil
 }
 
 // applyCommand applies one Command and returns its Result. It is the
@@ -285,6 +324,17 @@ func (a *remoteAgent) applyCommand(cmd agentproto.Command) agentproto.Result {
 		next[id] = e
 	}
 	next[cmd.InboundID] = stateEntry{ConfigVersion: cmd.ConfigVersion, Config: cmd.DesiredConfig, Empty: cmd.Empty}
+	// Routing restamp (ADR-016 §5): a non-empty command carries
+	// the server's current routing spec — stamp it onto every
+	// stored entry so the merge sees one spec, not a mix of the
+	// new command and stale entries. An empty command carries no
+	// routing (the canonical empty config), so it never restamps.
+	if !cmd.Empty {
+		if err := restampRouting(next, cmd.DesiredConfig); err != nil {
+			res.Error = err.Error()
+			return res
+		}
+	}
 	// TLS certificates first (ADR-014 §4): the desired config only
 	// references the files — they must exist before `xray -test`
 	// runs, or the apply fails on a missing file. A bundle that is

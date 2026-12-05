@@ -1,0 +1,607 @@
+import { useCallback, useEffect, useState } from 'react'
+import { api, AuthError } from '../api'
+import type { Inbound, InboundChain, Outbound, RouteTestResult, RoutingRule, Server } from '../types'
+import { ErrorBox, Loading, errText } from '../ui'
+
+type RuleKind = RoutingRule['kind']
+type TargetKind = RoutingRule['target_kind']
+
+const KIND_LABEL: Record<RuleKind, string> = {
+  domain: '域名',
+  ip: 'IP',
+  port: '端口',
+  protocol: '协议',
+  inbound: '入站',
+}
+
+const KIND_HELP: Record<RuleKind, string> = {
+  domain:
+    '多个用英文逗号分隔。普通域名精确匹配；domain:example.com 匹配该域名及子域名；keyword:xxx 子串匹配；regexp:... 正则匹配。不支持 geosite:（面板不带 geo 数据文件）。',
+  ip: '多个用英文逗号分隔。单个 IP 精确匹配，或 CIDR（如 10.0.0.0/8）。不支持 geoip:。',
+  port: 'Xray 端口写法：单个端口（443）、多个（80,443）、范围（1000-2000），可混用。',
+  protocol: '多个用英文逗号分隔，取值为 Xray 可嗅探的协议名：http、tls、bittorrent。',
+  inbound: '按流量来源的入站分流：选中一个入站，它的全部流量走目标出站（等价于一条转发链的单规则版）。',
+}
+
+function matchSummary(r: RoutingRule): string {
+  if (r.kind === 'inbound') return `入站 #${r.inbound_id ?? '?'}` + (r.networks ? ` · ${r.networks}` : '')
+  const base = r.match_text || '—'
+  return r.networks ? `${base} · ${r.networks}` : base
+}
+
+function targetLabel(r: RoutingRule, outbounds: Outbound[]): string {
+  if (r.target_kind === 'freedom') return '直连（freedom）'
+  if (r.target_kind === 'blackhole') return '拦截（blackhole）'
+  const o = outbounds.find((x) => x.id === r.target_outbound_id)
+  return o ? `出站 ${o.name}` : `出站 #${r.target_outbound_id ?? '?'}（已删除？）`
+}
+
+export default function RoutingPage({ onAuthError }: { onAuthError: () => void }) {
+  const [servers, setServers] = useState<Server[]>([])
+  const [serverId, setServerId] = useState<number>(1)
+  const [rules, setRules] = useState<RoutingRule[]>([])
+  const [outbounds, setOutbounds] = useState<Outbound[]>([])
+  const [inbounds, setInbounds] = useState<Inbound[]>([])
+  const [chains, setChains] = useState<InboundChain[]>([])
+  const [loading, setLoading] = useState(true)
+  const [err, setErr] = useState('')
+  const [notice, setNotice] = useState('')
+
+  // Rule form.
+  const [editing, setEditing] = useState<RoutingRule | null>(null)
+  const [creating, setCreating] = useState(false)
+  const [ruleName, setRuleName] = useState('')
+  const [ruleKind, setRuleKind] = useState<RuleKind>('domain')
+  const [matchText, setMatchText] = useState('')
+  const [ruleInboundId, setRuleInboundId] = useState('')
+  const [netTCP, setNetTCP] = useState(false)
+  const [netUDP, setNetUDP] = useState(false)
+  const [targetKind, setTargetKind] = useState<TargetKind>('freedom')
+  const [targetOutboundId, setTargetOutboundId] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  // Tester.
+  const [testDomain, setTestDomain] = useState('')
+  const [testIP, setTestIP] = useState('')
+  const [testPort, setTestPort] = useState('')
+  const [testNetwork, setTestNetwork] = useState('')
+  const [testProtocol, setTestProtocol] = useState('')
+  const [testInboundId, setTestInboundId] = useState('')
+  const [testResult, setTestResult] = useState<RouteTestResult | null>(null)
+  const [testing, setTesting] = useState(false)
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    setErr('')
+    try {
+      const [svs, rs, obs, ibs, chs] = await Promise.all([
+        api.get<Server[]>('/api/v1/admin/servers'),
+        api.get<RoutingRule[]>(`/api/v1/admin/servers/${serverId}/routing/rules`),
+        api.get<Outbound[]>(`/api/v1/admin/servers/${serverId}/outbounds`),
+        api.get<Inbound[]>(`/api/v1/admin/inbounds?server_id=${serverId}`),
+        api.get<InboundChain[]>(`/api/v1/admin/servers/${serverId}/chains`),
+      ])
+      setServers(svs)
+      setRules(rs)
+      setOutbounds(obs)
+      setInbounds(ibs)
+      setChains(chs)
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [onAuthError, serverId])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  function networksValue(): string {
+    if (netTCP && netUDP) return 'tcp,udp'
+    if (netTCP) return 'tcp'
+    if (netUDP) return 'udp'
+    return ''
+  }
+
+  function startCreate() {
+    setEditing(null)
+    setCreating(true)
+    setRuleName('')
+    setRuleKind('domain')
+    setMatchText('')
+    setRuleInboundId('')
+    setNetTCP(false)
+    setNetUDP(false)
+    setTargetKind('freedom')
+    setTargetOutboundId('')
+    setErr('')
+  }
+
+  function startEdit(r: RoutingRule) {
+    setCreating(false)
+    setEditing(r)
+    setRuleName(r.name ?? '')
+    setRuleKind(r.kind)
+    setMatchText(r.match_text)
+    setRuleInboundId(r.inbound_id != null ? String(r.inbound_id) : '')
+    const nets = (r.networks ?? '').split(',').map((x) => x.trim())
+    setNetTCP(nets.includes('tcp'))
+    setNetUDP(nets.includes('udp'))
+    setTargetKind(r.target_kind)
+    setTargetOutboundId(r.target_outbound_id != null ? String(r.target_outbound_id) : '')
+    setErr('')
+  }
+
+  function cancelForm() {
+    setCreating(false)
+    setEditing(null)
+  }
+
+  async function saveRule() {
+    setSaving(true)
+    setErr('')
+    try {
+      const body = {
+        name: ruleName.trim(),
+        kind: ruleKind,
+        match_text: ruleKind === 'inbound' ? '' : matchText.trim(),
+        inbound_id: ruleKind === 'inbound' && ruleInboundId ? Number(ruleInboundId) : null,
+        networks: networksValue(),
+        target_kind: targetKind,
+        target_outbound_id: targetKind === 'outbound' && targetOutboundId ? Number(targetOutboundId) : null,
+      }
+      if (creating) {
+        await api.post<RoutingRule>(`/api/v1/admin/servers/${serverId}/routing/rules`, body)
+        setNotice('路由规则已创建，该服务器的入站已标记待下发（自动下发会把新规则写进 live 配置）。')
+      } else if (editing) {
+        await api.patch<RoutingRule>(`/api/v1/admin/routing/rules/${editing.id}`, body)
+        setNotice('路由规则已保存，该服务器的入站已标记待下发。')
+      }
+      cancelForm()
+      await load()
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function toggleRule(r: RoutingRule) {
+    setErr('')
+    try {
+      await api.patch<RoutingRule>(`/api/v1/admin/routing/rules/${r.id}`, { enabled: !r.enabled })
+      await load()
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    }
+  }
+
+  async function removeRule(r: RoutingRule) {
+    if (!window.confirm(`确定删除规则「${r.name || matchSummary(r)}」吗？`)) return
+    setErr('')
+    try {
+      await api.del(`/api/v1/admin/routing/rules/${r.id}`)
+      setNotice('路由规则已删除，该服务器的入站已标记待下发。')
+      await load()
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    }
+  }
+
+  async function moveRule(idx: number, dir: -1 | 1) {
+    const next = [...rules]
+    const j = idx + dir
+    if (j < 0 || j >= next.length) return
+    ;[next[idx], next[j]] = [next[j], next[idx]]
+    setErr('')
+    try {
+      await api.post<RoutingRule[]>(`/api/v1/admin/servers/${serverId}/routing/rules/reorder`, {
+        rule_ids: next.map((r) => r.id),
+      })
+      setNotice('匹配顺序已调整，该服务器的入站已标记待下发。')
+      await load()
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    }
+  }
+
+  async function runTest() {
+    setTesting(true)
+    setErr('')
+    setTestResult(null)
+    try {
+      const res = await api.post<RouteTestResult>(`/api/v1/admin/servers/${serverId}/routing/test`, {
+        domain: testDomain.trim() || undefined,
+        ip: testIP.trim() || undefined,
+        port: testPort ? Number(testPort) : undefined,
+        network: testNetwork || undefined,
+        protocol: testProtocol.trim() || undefined,
+        inbound_id: testInboundId ? Number(testInboundId) : undefined,
+      })
+      setTestResult(res)
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  const chainByInbound = new Map(chains.map((c) => [c.inbound_id, c]))
+
+  async function setChain(inboundId: number, value: string) {
+    setErr('')
+    try {
+      if (value === 'freedom') {
+        await api.del(`/api/v1/admin/inbounds/${inboundId}/chain`)
+        setNotice('转发链已删除：该入站恢复直连。')
+      } else if (value === 'blackhole') {
+        await api.post(`/api/v1/admin/inbounds/${inboundId}/chain`, { target_kind: 'blackhole' })
+        setNotice('转发链已设置：该入站的流量将被拦截。')
+      } else {
+        await api.post(`/api/v1/admin/inbounds/${inboundId}/chain`, {
+          target_kind: 'outbound',
+          target_outbound_id: Number(value),
+        })
+        setNotice('转发链已设置，该服务器的入站已标记待下发。')
+      }
+      await load()
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    }
+  }
+
+  if (loading) return <Loading />
+
+  const showForm = creating || editing !== null
+  const enabledOutbounds = outbounds.filter((o) => o.enabled)
+
+  return (
+    <section>
+      <div className="page-head">
+        <h2>路由规则</h2>
+        <button className="btn" onClick={startCreate}>
+          新建规则
+        </button>
+      </div>
+      <ErrorBox msg={err} onClose={() => setErr('')} />
+      {notice && (
+        <div className="ok">
+          {notice}{' '}
+          <button className="btn btn-ghost btn-sm" onClick={() => setNotice('')}>
+            关闭
+          </button>
+        </div>
+      )}
+      <p className="muted">
+        路由规则决定流量从哪个出站离开：按顺序逐条匹配，第一条命中的规则生效，未命中任何规则的走默认直连（freedom）。
+        转发链是入站级的——一条入站的全部流量经指定出站转发，优先级高于所有规则。规则与转发链按服务器生效，当前服务器：
+        <select
+          value={serverId}
+          onChange={(e) => setServerId(Number(e.target.value))}
+          aria-label="服务器"
+          style={{ marginLeft: 8 }}
+        >
+          {servers.map((sv) => (
+            <option key={sv.id} value={sv.id}>
+              {sv.name}
+              {sv.is_local ? '（本机）' : ''}
+            </option>
+          ))}
+        </select>
+      </p>
+
+      <div className="card">
+        <h3>规则测试器</h3>
+        <p className="muted">
+          <small>
+            只做规则匹配演算，不发真实流量。按当前已保存的规则（含转发链）计算：给定流量会命中哪个出站。
+            测试读的是已保存的状态——待下发的改动在这里已生效，live 配置里要等下发完成。
+          </small>
+        </p>
+        <div className="form-grid">
+          <label className="field">
+            <span>域名</span>
+            <input value={testDomain} onChange={(e) => setTestDomain(e.target.value)} placeholder="www.example.com" />
+          </label>
+          <label className="field">
+            <span>IP</span>
+            <input value={testIP} onChange={(e) => setTestIP(e.target.value)} placeholder="203.0.113.10" />
+          </label>
+          <label className="field">
+            <span>端口</span>
+            <input
+              value={testPort}
+              onChange={(e) => setTestPort(e.target.value)}
+              placeholder="443"
+              inputMode="numeric"
+            />
+          </label>
+          <label className="field">
+            <span>网络</span>
+            <select value={testNetwork} onChange={(e) => setTestNetwork(e.target.value)}>
+              <option value="">（不限）</option>
+              <option value="tcp">TCP</option>
+              <option value="udp">UDP</option>
+            </select>
+          </label>
+          <label className="field">
+            <span>嗅探协议</span>
+            <input
+              value={testProtocol}
+              onChange={(e) => setTestProtocol(e.target.value)}
+              placeholder="http / tls / bittorrent"
+            />
+          </label>
+          <label className="field">
+            <span>来源入站</span>
+            <select value={testInboundId} onChange={(e) => setTestInboundId(e.target.value)}>
+              <option value="">（不限）</option>
+              {inbounds.map((ib) => (
+                <option key={ib.id} value={ib.id}>
+                  :{ib.port}（{ib.protocol}）
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <div className="row">
+          <button className="btn" onClick={() => void runTest()} disabled={testing}>
+            {testing ? '计算中…' : '测试匹配'}
+          </button>
+          {testResult && (
+            <span>
+              结果：
+              {testResult.matched ? (
+                <>
+                  命中
+                  {testResult.source === 'chain'
+                    ? `转发链（入站 #${testResult.inbound_id}）`
+                    : `规则 #${testResult.rule_id}`}
+                  ，走出站 <code>{testResult.outbound_tag}</code>
+                </>
+              ) : (
+                <>
+                  未命中任何规则，走默认出站 <code>{testResult.outbound_tag}</code>
+                </>
+              )}
+            </span>
+          )}
+        </div>
+      </div>
+
+      <h3>路由规则（按匹配顺序）</h3>
+      {rules.length === 0 ? (
+        <p className="muted">这台服务器还没有路由规则，全部流量默认直连。</p>
+      ) : (
+        <table className="table">
+          <thead>
+            <tr>
+              <th>顺序</th>
+              <th>名称</th>
+              <th>类型</th>
+              <th>匹配</th>
+              <th>目标出站</th>
+              <th>启用</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rules.map((r, idx) => (
+              <tr key={r.id}>
+                <td>{r.sort}</td>
+                <td>{r.name || <span className="muted">—</span>}</td>
+                <td>{KIND_LABEL[r.kind]}</td>
+                <td>
+                  <code>{matchSummary(r)}</code>
+                </td>
+                <td>{targetLabel(r, outbounds)}</td>
+                <td>
+                  {r.enabled ? (
+                    <span className="badge badge-ok">启用</span>
+                  ) : (
+                    <span className="badge badge-bad">停用</span>
+                  )}
+                </td>
+                <td>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => void moveRule(idx, -1)}
+                    disabled={idx === 0}
+                    title="上移（更优先）"
+                  >
+                    ↑
+                  </button>{' '}
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => void moveRule(idx, 1)}
+                    disabled={idx === rules.length - 1}
+                    title="下移"
+                  >
+                    ↓
+                  </button>{' '}
+                  <button className="btn btn-ghost btn-sm" onClick={() => startEdit(r)}>
+                    编辑
+                  </button>{' '}
+                  <button className="btn btn-ghost btn-sm" onClick={() => void toggleRule(r)}>
+                    {r.enabled ? '停用' : '启用'}
+                  </button>{' '}
+                  <button className="btn btn-ghost btn-sm" onClick={() => void removeRule(r)}>
+                    删除
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+
+      {showForm && (
+        <div className="card">
+          <h3>{creating ? '新建路由规则' : `编辑规则 #${editing?.id}`}</h3>
+          <div className="form-grid">
+            <label className="field">
+              <span>名称（可选）</span>
+              <input value={ruleName} onChange={(e) => setRuleName(e.target.value)} placeholder="如 屏蔽广告域名" />
+            </label>
+            <label className="field">
+              <span>规则类型</span>
+              <select value={ruleKind} onChange={(e) => setRuleKind(e.target.value as RuleKind)}>
+                {(Object.keys(KIND_LABEL) as RuleKind[]).map((k) => (
+                  <option key={k} value={k}>
+                    {KIND_LABEL[k]}
+                  </option>
+                ))}
+              </select>
+              <small>{KIND_HELP[ruleKind]}</small>
+            </label>
+            {ruleKind === 'inbound' ? (
+              <label className="field">
+                <span>入站</span>
+                <select value={ruleInboundId} onChange={(e) => setRuleInboundId(e.target.value)}>
+                  <option value="">请选择入站…</option>
+                  {inbounds.map((ib) => (
+                    <option key={ib.id} value={ib.id}>
+                      :{ib.port}（{ib.protocol}
+                      {ib.enabled ? '' : ' · 已停用'}）
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <label className="field">
+                <span>匹配值</span>
+                <input
+                  value={matchText}
+                  onChange={(e) => setMatchText(e.target.value)}
+                  placeholder={
+                    ruleKind === 'domain'
+                      ? 'domain:example.com,keyword:ads'
+                      : ruleKind === 'ip'
+                        ? '10.0.0.0/8,203.0.113.10'
+                        : ruleKind === 'port'
+                          ? '80,443,1000-2000'
+                          : 'http,tls'
+                  }
+                />
+                <small>{KIND_HELP[ruleKind]}</small>
+              </label>
+            )}
+            <label className="field">
+              <span>网络（可空 = 不限）</span>
+              <span className="row">
+                <label className="field-check">
+                  <span>
+                    <input type="checkbox" checked={netTCP} onChange={(e) => setNetTCP(e.target.checked)} /> TCP
+                  </span>
+                </label>
+                <label className="field-check">
+                  <span>
+                    <input type="checkbox" checked={netUDP} onChange={(e) => setNetUDP(e.target.checked)} /> UDP
+                  </span>
+                </label>
+              </span>
+            </label>
+            <label className="field">
+              <span>目标出站</span>
+              <select value={targetKind} onChange={(e) => setTargetKind(e.target.value as TargetKind)}>
+                <option value="freedom">直连（freedom）</option>
+                <option value="blackhole">拦截（blackhole）</option>
+                <option value="outbound">自定义出站…</option>
+              </select>
+            </label>
+            {targetKind === 'outbound' && (
+              <label className="field">
+                <span>出站</span>
+                <select value={targetOutboundId} onChange={(e) => setTargetOutboundId(e.target.value)}>
+                  <option value="">请选择出站…</option>
+                  {enabledOutbounds.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.name}（{o.kind}）
+                    </option>
+                  ))}
+                </select>
+                {enabledOutbounds.length === 0 && <small>没有已启用的自定义出站，先去出站管理新建。</small>}
+              </label>
+            )}
+          </div>
+          <div className="row">
+            <button className="btn" onClick={() => void saveRule()} disabled={saving}>
+              {saving ? '保存中…' : '保存'}
+            </button>
+            <button className="btn btn-ghost" onClick={cancelForm}>
+              取消
+            </button>
+          </div>
+        </div>
+      )}
+
+      <h3>转发链（入站 → 出站）</h3>
+      <p className="muted">
+        <small>
+          一条入站的全部流量经指定出站转发（中转）；不设链时走默认直连。转发链规则排在所有路由规则之前，
+          所以一条已设链的入站不受路由规则影响。改动后该服务器的入站标记待下发。
+        </small>
+      </p>
+      {inbounds.length === 0 ? (
+        <p className="muted">这台服务器还没有入站。</p>
+      ) : (
+        <table className="table">
+          <thead>
+            <tr>
+              <th>入站</th>
+              <th>协议 / 端口</th>
+              <th>转发到</th>
+            </tr>
+          </thead>
+          <tbody>
+            {inbounds.map((ib) => {
+              const chain = chainByInbound.get(ib.id)
+              const value =
+                !chain || !chain.enabled
+                  ? 'freedom'
+                  : chain.target_kind === 'blackhole'
+                    ? 'blackhole'
+                    : String(chain.target_outbound_id ?? 'freedom')
+              return (
+                <tr key={ib.id}>
+                  <td>
+                    <strong>:{ib.port}</strong>
+                    {ib.group ? <span className="muted"> · {ib.group}</span> : null}
+                  </td>
+                  <td>
+                    {ib.protocol}
+                    {!ib.enabled && <span className="badge badge-bad">已停用</span>}
+                  </td>
+                  <td>
+                    <select
+                      value={value}
+                      onChange={(e) => void setChain(ib.id, e.target.value)}
+                      aria-label={`入站 :${ib.port} 的转发目标`}
+                    >
+                      <option value="freedom">直连（freedom）</option>
+                      <option value="blackhole">拦截（blackhole）</option>
+                      {enabledOutbounds.map((o) => (
+                        <option key={o.id} value={o.id}>
+                          出站 {o.name}（{o.kind}）
+                        </option>
+                      ))}
+                    </select>
+                    {chain && !chain.enabled && <span className="muted"> （链已停用，实际直连）</span>}
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      )}
+    </section>
+  )
+}
