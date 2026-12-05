@@ -317,7 +317,9 @@ curl -s -o /dev/null -w '%{http_code}\n' "$BASE/sub/$TOKEN?client=clash"  # 404
 
 入站变 pending 后约 1 秒内 Master 自动下发到本机 Xray，全程不需要跑
 `qiming-agent -apply`。正常流程就是：建入站 → 开通 → 签发订阅 → 等几秒，
-入站页状态变成 `synced`，Xray 已在监听。规则见 README.md「自动下发」：
+入站页状态变成 `synced`，Xray 已在监听。下发的单位是一台服务器
+（ADR-008）：一次下发把该服务器上的全部入站合并成一份 live 配置，删
+一个入站不会停掉同服务器的其余入站。规则见 README.md「自动下发」：
 防抖 1 秒合并、失败退避重试（初试 + 最多 3 次，间隔 2s/5s/10s）、重试耗尽
 停在 `failed`、版本守卫防过期误标。
 
@@ -344,9 +346,10 @@ Xray 重新监听；已在 sync 的入站跳过，不会无故重启 Xray。零 
 `scripts/e2e-restart.sh`。
 
 > **关闭自动下发时重启不自动恢复**：`QIMING_AUTO_APPLY=false` 时启动
-> 扫描不做任何事，重启后 Xray 不会自动拉起。此时重启后需对每个入站手动
-> 下发一次（入站页「立即下发」或 `POST /inbounds/{id}/apply`），否则面
-> 板显示 `synced` 但端口不通。`GET /api/v1/health` 会报 `degraded` +
+> 扫描不做任何事，重启后 Xray 不会自动拉起。此时重启后需对每个服务器手动
+> 下发一次（任选其一个入站，入站页「立即下发」或
+> `POST /inbounds/{id}/apply`——一次手动下发覆盖整台服务器的合并配置），
+> 否则面板显示 `synced` 但端口不通。`GET /api/v1/health` 会报 `degraded` +
 > `xray: stopped`，不要忽略它。
 
 ### 1. 生成 REALITY 密钥对

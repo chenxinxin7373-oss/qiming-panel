@@ -208,6 +208,65 @@ func ValidateWithXray(xrayBin string, raw []byte) error {
 	return TestConfig(xrayBin, raw)
 }
 
+// MergeConfigs builds the single live Xray config from per-inbound
+// desired configs: every config contributes its inbounds, and the
+// outbounds collapse to one freedom outbound (all per-inbound configs
+// already carry the same one). With no serving inbounds the canonical
+// empty config is the merged state — Xray runs with no listeners
+// (ADR-003). This is the ONE merge implementation for both the
+// same-machine applier (internal/api/sync.go) and the remote Agent
+// (cmd/agent/remote.go): two copies would drift, and a drift here is
+// a live-config bug. Two configs that listen on the same port fail
+// the whole merge — a merged config with a port clash can never be
+// applied, and failing here keeps the bad config off disk entirely
+// (the create-time port check normally prevents this; the merge check
+// is the backstop for rows that got in any other way).
+func MergeConfigs(configs [][]byte) ([]byte, error) {
+	var inbounds []json.RawMessage
+	var logRaw json.RawMessage
+	ports := map[int]bool{}
+	for _, raw := range configs {
+		var cfg struct {
+			Log      json.RawMessage   `json:"log"`
+			Inbounds []json.RawMessage `json:"inbounds"`
+		}
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return nil, fmt.Errorf("xrayconf: merge: unparsable desired config: %w", err)
+		}
+		if logRaw == nil && cfg.Log != nil {
+			logRaw = cfg.Log
+		}
+		for _, inRaw := range cfg.Inbounds {
+			var in struct {
+				Port int `json:"port"`
+			}
+			if err := json.Unmarshal(inRaw, &in); err != nil {
+				return nil, fmt.Errorf("xrayconf: merge: unparsable inbound: %w", err)
+			}
+			if ports[in.Port] {
+				return nil, fmt.Errorf("xrayconf: merge: duplicate inbound port %d", in.Port)
+			}
+			ports[in.Port] = true
+			inbounds = append(inbounds, inRaw)
+		}
+	}
+	if len(inbounds) == 0 {
+		return EmptyConfig(), nil
+	}
+	if logRaw == nil {
+		logRaw = json.RawMessage(`{"loglevel":"warning"}`)
+	}
+	merged, err := json.Marshal(map[string]any{
+		"log":       logRaw,
+		"inbounds":  inbounds,
+		"outbounds": []any{map[string]any{"protocol": "freedom"}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return merged, nil
+}
+
 // GenerateShortID returns a hex short-id of the given byte length.
 func GenerateShortID(n int) string {
 	b := make([]byte, n)

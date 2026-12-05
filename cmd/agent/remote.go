@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -148,41 +149,22 @@ func (a *remoteAgent) appliedVersions() []agentproto.AppliedVersion {
 }
 
 // mergeConfigs builds the single live Xray config from all applied
-// entries: every entry contributes its inbounds, and the outbounds
-// collapse to one freedom outbound (all entries already carry the
-// same one). With no entries the canonical empty config is the
+// entries. It is a thin adapter over xrayconf.MergeConfigs — the same
+// merge the same-machine applier uses — so the two paths cannot drift
+// (ADR-008). Entries are merged in inbound-id order, so the live file
+// is deterministic. With no entries the canonical empty config is the
 // merged state — Xray runs with no listeners (ADR-003).
 func mergeConfigs(entries map[int64]stateEntry) ([]byte, error) {
-	var inbounds []json.RawMessage
-	var logRaw json.RawMessage
-	for _, e := range entries {
-		var cfg struct {
-			Log      json.RawMessage   `json:"log"`
-			Inbounds []json.RawMessage `json:"inbounds"`
-		}
-		if err := json.Unmarshal(e.Config, &cfg); err != nil {
-			return nil, fmt.Errorf("merge: unparsable desired config: %w", err)
-		}
-		if logRaw == nil && cfg.Log != nil {
-			logRaw = cfg.Log
-		}
-		inbounds = append(inbounds, cfg.Inbounds...)
+	ids := make([]int64, 0, len(entries))
+	for id := range entries {
+		ids = append(ids, id)
 	}
-	if len(inbounds) == 0 {
-		return xrayconf.EmptyConfig(), nil
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	configs := make([][]byte, 0, len(ids))
+	for _, id := range ids {
+		configs = append(configs, entries[id].Config)
 	}
-	if logRaw == nil {
-		logRaw = json.RawMessage(`{"loglevel":"warning"}`)
-	}
-	merged, err := json.Marshal(map[string]any{
-		"log":       logRaw,
-		"inbounds":  inbounds,
-		"outbounds": []any{map[string]any{"protocol": "freedom"}},
-	})
-	if err != nil {
-		return nil, err
-	}
-	return merged, nil
+	return xrayconf.MergeConfigs(configs)
 }
 
 // applyCommand applies one Command and returns its Result. It is the

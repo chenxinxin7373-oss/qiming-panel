@@ -374,8 +374,13 @@ func TestManualApplyEndpoint(t *testing.T) {
 	}
 	stub.setFail(false)
 
-	// 200: a fresh inbound with no clients applies the empty config
-	// (ADR-003) — zero clients is an applicable state, not a failure.
+	// 200: a fresh inbound with no clients applies and returns 200
+	// synced (ADR-003) — zero clients is an applicable state, not a
+	// failure. The apply is merged (ADR-008): the live config still
+	// carries the serving first inbound, and the empty second
+	// inbound contributes no listener — it ends synced with the
+	// empty: marker, and the previously failed first inbound is
+	// revived by the same merged apply.
 	code, body, _ = doReq(t, h, "POST", "/api/v1/admin/inbounds",
 		fmt.Sprintf(`{"server_id":1,"protocol":"vless","port":24444,"name":"启明-测试-02","settings":{"clients":[],"decryption":"none"},"stream_settings":%s}`, realitySettings), cookie)
 	expectCode(t, "create second inbound", code, http.StatusCreated, body)
@@ -396,8 +401,16 @@ func TestManualApplyEndpoint(t *testing.T) {
 	if err := json.Unmarshal(stub.lastCfg(), &cfgMap); err != nil {
 		t.Fatalf("last apply config is not JSON: %v", err)
 	}
-	if ins, ok := cfgMap["inbounds"].([]any); !ok || len(ins) != 0 {
-		t.Fatalf("zero-client apply config inbounds=%v, want []", cfgMap["inbounds"])
+	ins, ok := cfgMap["inbounds"].([]any)
+	if !ok || len(ins) != 1 {
+		t.Fatalf("merged apply config inbounds=%v, want exactly the serving inbound", cfgMap["inbounds"])
+	}
+	if port, _ := ins[0].(map[string]any)["port"].(float64); port != 24443 {
+		t.Fatalf("merged apply config inbound port=%v, want 24443 (the serving one)", port)
+	}
+	first, _ := st.GetInboundByID(context.Background(), id)
+	if first.SyncStatus != "synced" || first.SyncDetail != "" {
+		t.Fatalf("first inbound after merged apply: status=%q detail=%q, want synced with a clear detail", first.SyncStatus, first.SyncDetail)
 	}
 
 	// 404 for an unknown inbound.
