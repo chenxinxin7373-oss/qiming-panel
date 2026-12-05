@@ -17,15 +17,24 @@ import (
 // inbound: the password of a granted client. Entries come from the
 // clients table (merged by the caller), never from the inbound's
 // stored settings JSON.
+//
+// Email is the client's UUID (v0.2, ADR-012): Xray's stats API keys
+// user counters by the client's email field, so it is the attribution
+// key that maps a counter back to the clients row.
 type TrojanClientEntry struct {
 	Password string `json:"password"`
+	Email    string `json:"email,omitempty"`
 }
 
 // TrojanSpec is the input to GenerateTrojanReality. Clients is the
 // full merged list of active grants for this inbound; it must not be
 // empty (a zero-client inbound is served by EmptyConfig, ADR-003).
+// Tag is the inbound's Xray tag (xrayconf.InboundTag); the stats API
+// keys inbound counters by it. Empty means "no tag" — only tests that
+// build a config without a server context leave it empty.
 type TrojanSpec struct {
 	Port    int                 `json:"port"`
+	Tag     string              `json:"tag,omitempty"`
 	Clients []TrojanClientEntry `json:"clients"`
 	Reality RealityParams       `json:"reality"`
 }
@@ -62,7 +71,11 @@ func GenerateTrojanReality(spec TrojanSpec) ([]byte, error) {
 			return nil, fmt.Errorf("xrayconf: duplicate trojan client password")
 		}
 		seen[c.Password] = true
-		clients = append(clients, map[string]any{"password": c.Password})
+		entry := map[string]any{"password": c.Password}
+		if c.Email != "" {
+			entry["email"] = c.Email
+		}
+		clients = append(clients, entry)
 	}
 	if spec.Reality.PublicKey == "" || spec.Reality.PrivateKey == "" {
 		return nil, fmt.Errorf("xrayconf: reality key pair is required")
@@ -71,33 +84,35 @@ func GenerateTrojanReality(spec TrojanSpec) ([]byte, error) {
 	if spec.Reality.ShortID == "" {
 		return nil, fmt.Errorf("xrayconf: reality shortId is required")
 	}
-	cfg := map[string]any{
-		"log": map[string]any{"loglevel": "warning"},
-		"inbounds": []any{
-			map[string]any{
-				"port":     spec.Port,
-				"protocol": "trojan",
-				"settings": map[string]any{
-					"clients": clients,
-				},
-				"streamSettings": map[string]any{
-					"network":  "tcp",
-					"security": "reality",
-					"realitySettings": map[string]any{
-						"dest":        spec.Reality.Dest,
-						"serverNames": spec.Reality.ServerNames,
-						"privateKey":  spec.Reality.PrivateKey,
-						"publicKey":   spec.Reality.PublicKey,
-						"shortId":     spec.Reality.ShortID,
-						"shortIds":    []string{spec.Reality.ShortID},
-						"fingerprint": spec.Reality.Fingerprint,
-					},
-				},
+	inbound := map[string]any{
+		"port":     spec.Port,
+		"protocol": "trojan",
+		"settings": map[string]any{
+			"clients": clients,
+		},
+		"streamSettings": map[string]any{
+			"network":  "tcp",
+			"security": "reality",
+			"realitySettings": map[string]any{
+				"dest":        spec.Reality.Dest,
+				"serverNames": spec.Reality.ServerNames,
+				"privateKey":  spec.Reality.PrivateKey,
+				"publicKey":   spec.Reality.PublicKey,
+				"shortId":     spec.Reality.ShortID,
+				"shortIds":    []string{spec.Reality.ShortID},
+				"fingerprint": spec.Reality.Fingerprint,
 			},
 		},
-		"outbounds": []any{
-			map[string]any{"protocol": "freedom"},
-		},
+	}
+	// Same tag rule as VLESS (ADR-012): a missing tag is only built
+	// by tests that predate tags; production always sets it.
+	if spec.Tag != "" {
+		inbound["tag"] = spec.Tag
+	}
+	cfg := map[string]any{
+		"log":       map[string]any{"loglevel": "warning"},
+		"inbounds":  []any{inbound},
+		"outbounds": []any{map[string]any{"protocol": "freedom"}},
 	}
 	return json.MarshalIndent(cfg, "", "  ")
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, AuthError } from '../api'
 import type { Plan, User } from '../types'
-import { GB, fmtDate, fmtGB, fromDatetimeLocal, toDatetimeLocal } from '../lib'
+import { GB, fmtBytes, fmtDate, fmtGB, fromDatetimeLocal, toDatetimeLocal } from '../lib'
 import { ErrorBox, Loading, errText } from '../ui'
 
 export default function UsersPage({
@@ -394,6 +394,7 @@ export default function UsersPage({
               <th>套餐</th>
               <th>到期</th>
               <th>流量上限</th>
+              <th>30 天用量</th>
               <th>操作</th>
             </tr>
           </thead>
@@ -416,6 +417,9 @@ export default function UsersPage({
                 <td>{planName(u.plan_id)}</td>
                 <td>{fmtDate(u.expires_at)}</td>
                 <td>{fmtGB(u.traffic_limit_bytes)}</td>
+                {/* 30-day usage (ADR-012): the same window the
+                    scanner's quota check uses. */}
+                <td>{fmtBytes(u.traffic_30d_bytes ?? 0)}</td>
                 <td className="row">
                   <button className="btn btn-ghost btn-sm" onClick={() => onSelectUser(u.id)}>
                     详情 / 订阅

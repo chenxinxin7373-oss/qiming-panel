@@ -453,6 +453,12 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			s.touchAgent(r.Context(), sv, hb.AgentVersion, &hb.XrayRunning)
+			// Traffic rides on the heartbeat (ADR-012): the Agent
+			// collected its local Xray's deltas just before
+			// sending. Recording never fails the heartbeat — the
+			// recorder logs and moves on.
+			s.recordTrafficSamples(r.Context(), sv.ID, hb.Traffic)
+			s.recordInboundSamples(r.Context(), sv.ID, hb.InboundTraffic)
 			if err := s.agentSendMissing(r.Context(), sv.ID, hb.Applied); err != nil {
 				log.Printf("agent: server %d heartbeat diff: %v", sv.ID, err)
 			}
@@ -550,6 +556,8 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.touchAgent(r.Context(), sv, hb.AgentVersion, &hb.XrayRunning)
+	s.recordTrafficSamples(r.Context(), sv.ID, hb.Traffic)
+	s.recordInboundSamples(r.Context(), sv.ID, hb.InboundTraffic)
 	cmds, err := s.agentCommandsForServer(r.Context(), sv.ID, hb.Applied)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)

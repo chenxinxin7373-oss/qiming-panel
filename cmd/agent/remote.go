@@ -38,6 +38,7 @@ import (
 
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/agentproto"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/xraystats"
 )
 
 // remoteConfig wires the remote Agent. MasterURL is the Master's
@@ -47,10 +48,14 @@ import (
 // production: it lets anyone impersonate the Master and feed the
 // Agent arbitrary Xray configs.
 type remoteConfig struct {
-	MasterURL         string
-	Token             string
-	ConfigDir         string
-	XrayBin           string
+	MasterURL string
+	Token     string
+	ConfigDir string
+	XrayBin   string
+	// StatsAPIPort is the localhost port of this Agent's Xray stats
+	// API (ADR-012), injected into the merged live config and polled
+	// by the Agent's traffic collector. 0 disables both (tests).
+	StatsAPIPort      int
 	ProbeTimeout      time.Duration
 	HeartbeatInterval time.Duration
 	PullInterval      time.Duration
@@ -76,6 +81,16 @@ type remoteAgent struct {
 
 	mu      sync.Mutex
 	entries map[int64]stateEntry
+	// trafficPoller polls this Agent's Xray stats API (ADR-012).
+	// Nil when StatsAPIPort is 0 (no stats API, no collection).
+	// trafficMu serializes polls: the WS heartbeat ticker and the
+	// HTTP heartbeat path both collect, and must never poll twice
+	// for one interval (the second poll would see zero deltas and
+	// the samples would be split across two heartbeats — harmless,
+	// but the mutex keeps it to one poll per heartbeat).
+	trafficMu      sync.Mutex
+	trafficPoller  *xraystats.Poller
+	trafficLastErr string
 }
 
 func newRemoteAgent(cfg remoteConfig) *remoteAgent {
@@ -94,11 +109,86 @@ func newRemoteAgent(cfg remoteConfig) *remoteAgent {
 	}
 	return &remoteAgent{
 		cfg: cfg, mgr: &xrayconf.Manager{ConfigDir: cfg.ConfigDir, XrayBin: cfg.XrayBin},
-		pm:       xrayconf.NewProcessManager(cfg.XrayBin, cfg.ConfigDir),
-		client:   client,
-		wsDialer: wsDialer,
-		entries:  map[int64]stateEntry{},
+		pm:            xrayconf.NewProcessManager(cfg.XrayBin, cfg.ConfigDir),
+		client:        client,
+		wsDialer:      wsDialer,
+		entries:       map[int64]stateEntry{},
+		trafficPoller: newTrafficPoller(cfg),
 	}
+}
+
+// newTrafficPoller builds the Agent's stats poller, or nil when the
+// Agent runs without a stats API port (no collection, no error).
+func newTrafficPoller(cfg remoteConfig) *xraystats.Poller {
+	if cfg.StatsAPIPort <= 0 {
+		return nil
+	}
+	return xraystats.NewPoller(cfg.XrayBin,
+		fmt.Sprintf("127.0.0.1:%d", cfg.StatsAPIPort))
+}
+
+// heartbeat builds one heartbeat report, collecting the local Xray's
+// traffic deltas first (ADR-012). The samples ride on the heartbeat
+// — the Master records them — so no separate traffic endpoint is
+// needed, on either channel. The first poll after an Agent restart
+// only seeds the poller's baselines and returns empty samples.
+func (a *remoteAgent) heartbeat() agentproto.Heartbeat {
+	traffic, inbound := a.collectTraffic()
+	return agentproto.Heartbeat{
+		AgentVersion: version, XrayRunning: a.pm.IsRunning(),
+		Applied: a.appliedVersions(), Traffic: traffic, InboundTraffic: inbound,
+		ReportedAt: time.Now().UTC(),
+	}
+}
+
+// collectTraffic polls the local Xray's stats API once and shapes
+// the deltas into heartbeat samples. User samples are keyed by the
+// client's UUID (the email in the generated config); the Master
+// resolves it to (user, node). Inbound samples carry the inbound id
+// parsed from the counter tag. The stats API's own "api" inbound is
+// skipped: it only carries the collector's own queries. A failed
+// poll is logged only on the reachable -> unreachable transition —
+// an Agent whose Xray runs the empty config (no API inbound) must
+// not log every 30 seconds.
+func (a *remoteAgent) collectTraffic() ([]agentproto.TrafficSample, []agentproto.InboundTrafficSample) {
+	a.trafficMu.Lock()
+	defer a.trafficMu.Unlock()
+	if a.trafficPoller == nil {
+		return nil, nil
+	}
+	snap, err := a.trafficPoller.Poll(context.Background())
+	if err != nil {
+		if a.trafficLastErr == "" {
+			log.Printf("agent: traffic collect failed: %v (will retry)", err)
+		}
+		a.trafficLastErr = err.Error()
+		return nil, nil
+	}
+	if a.trafficLastErr != "" {
+		log.Printf("agent: traffic collector recovered")
+		a.trafficLastErr = ""
+	}
+	traffic := make([]agentproto.TrafficSample, 0, len(snap.Users))
+	for email, d := range snap.Users {
+		traffic = append(traffic, agentproto.TrafficSample{
+			UUID: email, UpBytes: d.Up, DownBytes: d.Down,
+		})
+	}
+	inbound := make([]agentproto.InboundTrafficSample, 0, len(snap.Inbounds))
+	for tag, d := range snap.Inbounds {
+		if tag == xrayconf.StatsAPITag {
+			continue
+		}
+		id, ok := xrayconf.ParseInboundTag(tag)
+		if !ok {
+			log.Printf("agent: skipping inbound counter with foreign tag %q", tag)
+			continue
+		}
+		inbound = append(inbound, agentproto.InboundTrafficSample{
+			InboundID: id, UpBytes: d.Up, DownBytes: d.Down,
+		})
+	}
+	return traffic, inbound
 }
 
 func (a *remoteAgent) statePath() string {
@@ -153,8 +243,10 @@ func (a *remoteAgent) appliedVersions() []agentproto.AppliedVersion {
 // merge the same-machine applier uses — so the two paths cannot drift
 // (ADR-008). Entries are merged in inbound-id order, so the live file
 // is deterministic. With no entries the canonical empty config is the
-// merged state — Xray runs with no listeners (ADR-003).
-func mergeConfigs(entries map[int64]stateEntry) ([]byte, error) {
+// merged state — Xray runs with no listeners (ADR-003). apiPort is
+// the Xray stats API port injected into the merged config (ADR-012);
+// 0 disables the injection.
+func mergeConfigs(entries map[int64]stateEntry, apiPort int) ([]byte, error) {
 	ids := make([]int64, 0, len(entries))
 	for id := range entries {
 		ids = append(ids, id)
@@ -164,7 +256,7 @@ func mergeConfigs(entries map[int64]stateEntry) ([]byte, error) {
 	for _, id := range ids {
 		configs = append(configs, entries[id].Config)
 	}
-	return xrayconf.MergeConfigs(configs)
+	return xrayconf.MergeConfigs(configs, apiPort)
 }
 
 // applyCommand applies one Command and returns its Result. It is the
@@ -192,7 +284,7 @@ func (a *remoteAgent) applyCommand(cmd agentproto.Command) agentproto.Result {
 		next[id] = e
 	}
 	next[cmd.InboundID] = stateEntry{ConfigVersion: cmd.ConfigVersion, Config: cmd.DesiredConfig, Empty: cmd.Empty}
-	merged, err := mergeConfigs(next)
+	merged, err := mergeConfigs(next, a.cfg.StatsAPIPort)
 	if err != nil {
 		res.Error = err.Error()
 		return res
@@ -318,10 +410,7 @@ func (a *remoteAgent) pullOnce(ctx context.Context) {
 // sendHeartbeatHTTP posts a heartbeat and applies any Commands the
 // Master returns in the answer.
 func (a *remoteAgent) sendHeartbeatHTTP(ctx context.Context) {
-	hb := agentproto.Heartbeat{
-		AgentVersion: version, XrayRunning: a.pm.IsRunning(),
-		Applied: a.appliedVersions(), ReportedAt: time.Now().UTC(),
-	}
+	hb := a.heartbeat()
 	body, _ := json.Marshal(hb)
 	req, err := a.authReq(ctx, http.MethodPost, "/api/v1/agent/heartbeat", body)
 	if err != nil {
@@ -456,11 +545,7 @@ func (a *remoteAgent) runWS(ctx context.Context) error {
 			case <-stopHB:
 				return
 			case <-hbTicker.C:
-				hb := agentproto.Heartbeat{
-					AgentVersion: version, XrayRunning: a.pm.IsRunning(),
-					Applied: a.appliedVersions(), ReportedAt: time.Now().UTC(),
-				}
-				_ = wsSend("heartbeat", hb)
+				_ = wsSend("heartbeat", a.heartbeat())
 			}
 		}
 	}()

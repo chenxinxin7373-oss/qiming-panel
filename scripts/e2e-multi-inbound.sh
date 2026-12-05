@@ -42,9 +42,11 @@ sys.exit(0 if items and all(x["sync_status"] == "synced" for x in items) else 1)
   return 1
 }
 
-# live_ports: the listener ports in the live config, comma-joined.
+# live_ports: the serving listener ports in the live config,
+# comma-joined. The stats API inbound (tag "api", ADR-012) is not a
+# serving inbound and is excluded.
 live_ports() {
-  python3 -c 'import json,sys;print(",".join(str(x["port"]) for x in json.load(open(sys.argv[1]))["inbounds"]))' "$DATA/xray/config.json"
+  python3 -c 'import json,sys;print(",".join(str(x["port"]) for x in json.load(open(sys.argv[1]))["inbounds"] if x.get("tag") != "api"))' "$DATA/xray/config.json"
 }
 
 expect_live_ports() {

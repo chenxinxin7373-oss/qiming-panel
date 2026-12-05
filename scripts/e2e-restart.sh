@@ -182,14 +182,20 @@ LIVE_SHA_AFTER=$(sha256sum "$DATA/xray/config.json" | cut -d' ' -f1)
 [ "$LIVE_SHA_AFTER" = "$LIVE_SHA_BEFORE" ] || fail "live config changed across restart"
 echo "version=$VERSION_AFTER (unchanged), live config byte-identical"
 grep -q "auto-apply: inbound 1" "$E2E/master2.log" || fail "no auto-apply ensure in master2.log"
-# desired-config must equal the live config, and pass xray -test.
+# desired-config must equal the live config (minus the stats API
+# sections MergeConfigs injects, ADR-012), and pass xray -test.
 curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/inbounds/1/desired-config" -o "$E2E/desired.json"
 python3 - "$E2E/desired.json" "$DATA/xray/config.json" <<'EOF'
 import json, sys
 d = json.load(open(sys.argv[1]))["config"]
 live = json.load(open(sys.argv[2]))
-assert d == live, "desired != live after restart"
-print("desired-config == live config after restart")
+for k in ("stats", "policy", "api", "routing"):
+    assert k in live, f"live config lacks {k} (stats API)"
+    live.pop(k)
+live["inbounds"] = [i for i in live["inbounds"] if i.get("tag") != "api"]
+live["outbounds"] = [o for o in live["outbounds"] if o.get("tag") != "api"]
+assert d == live, "desired != live after restart (after stripping stats sections)"
+print("desired-config == live config after restart (+ stats API sections)")
 EOF
 "$XRAY" -test -config "$DATA/xray/config.json" | grep -q "Configuration OK." || fail "xray -test failed after restart"
 curl -fsS "$BASE/api/v1/health" | python3 -c 'import sys,json;d=json.load(sys.stdin);assert d["status"]=="ok" and d["xray"]=="running", d;print("health after restore:", d)'

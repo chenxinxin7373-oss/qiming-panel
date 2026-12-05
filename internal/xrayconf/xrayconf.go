@@ -14,6 +14,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -33,17 +35,70 @@ type RealityParams struct {
 // from the clients table (merged by the caller), never from the inbound's
 // stored settings JSON — settings.clients in the DB is only a template
 // for the flow, the live membership lives in clients.
+//
+// Email is the client's UUID (v0.2, ADR-012): Xray's stats API keys
+// user counters by the client's email field
+// ("user>>><email>>>>traffic>>>uplink"), so the email is the
+// attribution key that maps a counter back to the clients row. It is
+// the UUID for every protocol (Trojan / Shadowsocks rows carry a UUID
+// too), never a username or anything identifying the person.
 type ClientEntry struct {
-	ID   string `json:"id"`
-	Flow string `json:"flow"` // "xtls-rprx-vision"
+	ID    string `json:"id"`
+	Flow  string `json:"flow"` // "xtls-rprx-vision"
+	Email string `json:"email,omitempty"`
 }
 
 // InboundSpec is the input to GenerateVLESSReality. Clients is the full
 // merged list of active grants for this inbound; it must not be empty.
+// Tag is the inbound's Xray tag (xrayconf.InboundTag); the stats API
+// keys inbound counters by it
+// ("inbound>>><tag>>>>traffic>>>uplink"). Empty means "no tag" —
+// only tests that build a config without a server context leave it
+// empty; production always sets it.
 type InboundSpec struct {
 	Port    int           `json:"port"`
+	Tag     string        `json:"tag,omitempty"`
 	Clients []ClientEntry `json:"clients"`
 	Reality RealityParams `json:"reality"`
+}
+
+// DefaultStatsAPIPort is the localhost port the Xray stats API
+// (dokodemo-door "api" inbound) listens on when the caller does not
+// configure another one (ADR-012). It is bound on 127.0.0.1 only, so
+// no firewall or Docker mapping is involved — but it must still be
+// reserved from inbound port suggestions (ADR-011): an inbound
+// squatting on it would make Xray fail to start and take the whole
+// server dark.
+const DefaultStatsAPIPort = 10085
+
+// StatsAPITag is the tag of the dokodemo-door inbound that serves the
+// Xray StatsService, and of the blackhole outbound its traffic is
+// routed to. The collector skips this tag when aggregating inbound
+// traffic: it only carries the collector's own stats queries, not
+// user traffic.
+const StatsAPITag = "api"
+
+// InboundTagPrefix prefixes every serving inbound's tag, so the stats
+// counter name "inbound>>><tag>>>>traffic>>>uplink" maps back to the
+// inbound id (ADR-012).
+const InboundTagPrefix = "qiming-"
+
+// InboundTag returns the Xray tag for one inbound id.
+func InboundTag(id int64) string { return fmt.Sprintf("%s%d", InboundTagPrefix, id) }
+
+// ParseInboundTag recovers the inbound id from a stats counter tag.
+// ok=false for the stats API's own tag ("api") and for any tag that
+// is not ours — the collector skips those instead of guessing.
+func ParseInboundTag(tag string) (int64, bool) {
+	idStr, ok := strings.CutPrefix(tag, InboundTagPrefix)
+	if !ok || idStr == "" {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
 }
 
 // EmptyConfig returns the canonical empty Xray config: no listeners,
@@ -86,7 +141,11 @@ func GenerateVLESSReality(spec InboundSpec) ([]byte, error) {
 		if flow != "xtls-rprx-vision" {
 			return nil, fmt.Errorf("xrayconf: unsupported flow %q (v0.1 only supports xtls-rprx-vision)", flow)
 		}
-		clients = append(clients, map[string]any{"id": c.ID, "flow": flow})
+		entry := map[string]any{"id": c.ID, "flow": flow}
+		if c.Email != "" {
+			entry["email"] = c.Email
+		}
+		clients = append(clients, entry)
 	}
 	if spec.Reality.PublicKey == "" || spec.Reality.PrivateKey == "" {
 		return nil, fmt.Errorf("xrayconf: reality key pair is required")
@@ -97,34 +156,39 @@ func GenerateVLESSReality(spec InboundSpec) ([]byte, error) {
 	if spec.Reality.ShortID == "" {
 		return nil, fmt.Errorf("xrayconf: reality shortId is required")
 	}
-	cfg := map[string]any{
-		"log": map[string]any{"loglevel": "warning"},
-		"inbounds": []any{
-			map[string]any{
-				"port":     spec.Port,
-				"protocol": "vless",
-				"settings": map[string]any{
-					"clients":    clients,
-					"decryption": "none",
-				},
-				"streamSettings": map[string]any{
-					"network":  "tcp",
-					"security": "reality",
-					"realitySettings": map[string]any{
-						"dest":        spec.Reality.Dest,
-						"serverNames": spec.Reality.ServerNames,
-						"privateKey":  spec.Reality.PrivateKey,
-						"publicKey":   spec.Reality.PublicKey,
-						"shortId":     spec.Reality.ShortID,
-						"shortIds":    []string{spec.Reality.ShortID},
-						"fingerprint": spec.Reality.Fingerprint,
-					},
-				},
+	inbound := map[string]any{
+		"port":     spec.Port,
+		"protocol": "vless",
+		"settings": map[string]any{
+			"clients":    clients,
+			"decryption": "none",
+		},
+		"streamSettings": map[string]any{
+			"network":  "tcp",
+			"security": "reality",
+			"realitySettings": map[string]any{
+				"dest":        spec.Reality.Dest,
+				"serverNames": spec.Reality.ServerNames,
+				"privateKey":  spec.Reality.PrivateKey,
+				"publicKey":   spec.Reality.PublicKey,
+				"shortId":     spec.Reality.ShortID,
+				"shortIds":    []string{spec.Reality.ShortID},
+				"fingerprint": spec.Reality.Fingerprint,
 			},
 		},
-		"outbounds": []any{
-			map[string]any{"protocol": "freedom"},
-		},
+	}
+	// The tag is what the stats API keys the inbound's counters by
+	// (ADR-012). A tag-less inbound is only built by tests that
+	// predate tags: Xray accepts a missing tag, and the collector
+	// simply cannot attribute that inbound's counters. Production
+	// always sets the tag.
+	if spec.Tag != "" {
+		inbound["tag"] = spec.Tag
+	}
+	cfg := map[string]any{
+		"log":       map[string]any{"loglevel": "warning"},
+		"inbounds":  []any{inbound},
+		"outbounds": []any{map[string]any{"protocol": "freedom"}},
 	}
 	return json.MarshalIndent(cfg, "", "  ")
 }
@@ -140,13 +204,18 @@ func GenerateVLESSReality(spec InboundSpec) ([]byte, error) {
 // (ADR-009); the per-protocol client shape is checked too: VLESS
 // clients carry a uuid, Trojan clients a password, Shadowsocks
 // clients a password (plus a method for legacy methods, empty for
-// SS2022 — Xray rejects anything else).
+// SS2022 — Xray rejects anything else). The stats API inbound
+// (tag "api", dokodemo-door, injected by MergeConfigs, ADR-012) is
+// skipped: it is not a serving inbound — it has no clients by
+// design — and its Xray validity is still checked by the `xray
+// -test` half of ValidateWithXray.
 func ValidateStructural(raw []byte) error {
 	if !json.Valid(raw) {
 		return fmt.Errorf("xrayconf: config is not valid JSON")
 	}
 	var cfg struct {
 		Inbounds []struct {
+			Tag      string `json:"tag"`
 			Protocol string `json:"protocol"`
 			Port     int    `json:"port"`
 			Settings struct {
@@ -168,6 +237,11 @@ func ValidateStructural(raw []byte) error {
 		return nil
 	}
 	for _, in := range cfg.Inbounds {
+		if in.Tag == StatsAPITag {
+			// The injected stats API inbound (ADR-012): not a
+			// serving inbound, no clients by design.
+			continue
+		}
 		switch in.Protocol {
 		case "vless":
 			if len(in.Settings.Clients) == 0 {
@@ -274,7 +348,22 @@ func ValidateWithXray(xrayBin string, raw []byte) error {
 // applied, and failing here keeps the bad config off disk entirely
 // (the create-time port check normally prevents this; the merge check
 // is the backstop for rows that got in any other way).
-func MergeConfigs(configs [][]byte) ([]byte, error) {
+//
+// apiPort is the localhost port of the Xray stats API (ADR-012).
+// When it is > 0 and at least one inbound is serving, the merged
+// config gains the stats / policy / api sections, a dokodemo-door
+// "api" inbound on 127.0.0.1:apiPort, a blackhole "api" outbound and
+// the routing rule that sends API traffic to it. The stats sections
+// live here — at merge time, not in the per-inbound generators —
+// because they belong to the live file (one Xray, one API), not to
+// any single inbound: a per-inbound config carrying its own api
+// inbound would collide on the port the moment two inbounds merged.
+// apiPort <= 0 means "no stats API" (unit tests of pure merge
+// semantics); the empty config never carries the API either, so a
+// zero-client server runs Xray with no listeners and no stats — the
+// collector treats the unreachable API as "nothing to collect this
+// round", not as an error to retry loudly.
+func MergeConfigs(configs [][]byte, apiPort int) ([]byte, error) {
 	var inbounds []json.RawMessage
 	var logRaw json.RawMessage
 	ports := map[int]bool{}
@@ -309,15 +398,64 @@ func MergeConfigs(configs [][]byte) ([]byte, error) {
 	if logRaw == nil {
 		logRaw = json.RawMessage(`{"loglevel":"warning"}`)
 	}
-	merged, err := json.Marshal(map[string]any{
+	merged := map[string]any{
 		"log":       logRaw,
 		"inbounds":  inbounds,
 		"outbounds": []any{map[string]any{"protocol": "freedom"}},
-	})
+	}
+	if apiPort > 0 {
+		// Stats API (ADR-012): the api inbound must not collide
+		// with a serving inbound's port — the merge already failed
+		// above on duplicates, and the port is reserved from
+		// inbound suggestions (ADR-011), so this is a backstop,
+		// not the only guard.
+		if ports[apiPort] {
+			return nil, fmt.Errorf("xrayconf: merge: stats api port %d collides with a serving inbound", apiPort)
+		}
+		if err := injectStatsAPI(merged, apiPort); err != nil {
+			return nil, err
+		}
+	}
+	out, err := json.Marshal(merged)
 	if err != nil {
 		return nil, err
 	}
-	return merged, nil
+	return out, nil
+}
+
+// injectStatsAPI adds the Xray stats sections to a merged config
+// (ADR-012). The shape is the canonical one from Xray's own docs,
+// verified against xray-core 26.11.9: "stats": {} enables the
+// service, policy level 0 turns on per-user uplink/downlink
+// counters, policy.system turns on the per-inbound counters (the
+// level-0 statsInbound* flags alone do NOT create them — verified
+// live), and the api inbound + routing rule expose StatsService on
+// 127.0.0.1:port. The api inbound's own traffic is excluded from
+// inbound aggregation by tag (StatsAPITag).
+func injectStatsAPI(merged map[string]any, apiPort int) error {
+	inbounds, _ := merged["inbounds"].([]json.RawMessage)
+	inbounds = append(inbounds, json.RawMessage(fmt.Sprintf(
+		`{"port":%d,"listen":"127.0.0.1","protocol":"dokodemo-door","settings":{"address":"127.0.0.1"},"tag":%q}`,
+		apiPort, StatsAPITag)))
+	merged["inbounds"] = inbounds
+	merged["outbounds"] = []any{
+		map[string]any{"protocol": "freedom"},
+		map[string]any{"protocol": "blackhole", "tag": StatsAPITag},
+	}
+	merged["stats"] = map[string]any{}
+	merged["policy"] = map[string]any{
+		"levels": map[string]any{
+			"0": map[string]any{"statsUserUplink": true, "statsUserDownlink": true},
+		},
+		"system": map[string]any{"statsInboundUplink": true, "statsInboundDownlink": true},
+	}
+	merged["api"] = map[string]any{"tag": StatsAPITag, "services": []string{"StatsService"}}
+	merged["routing"] = map[string]any{
+		"rules": []any{
+			map[string]any{"type": "field", "inboundTag": []string{StatsAPITag}, "outboundTag": StatsAPITag},
+		},
+	}
+	return nil
 }
 
 // GenerateShortID returns a hex short-id of the given byte length.
@@ -427,11 +565,15 @@ func (m *Manager) rollbackAfterFailedReload(backupPath string) error {
 }
 
 // InboundPorts parses the inbound ports out of a desired config, for
-// liveness probing after an apply.
+// liveness probing after an apply. The stats API inbound (tag "api",
+// ADR-012) is skipped: it is a localhost-only control listener, not a
+// serving inbound, and probing it would only prove the collector's own
+// endpoint answers.
 func InboundPorts(raw []byte) ([]int, error) {
 	var cfg struct {
 		Inbounds []struct {
-			Port int `json:"port"`
+			Port int    `json:"port"`
+			Tag  string `json:"tag"`
 		} `json:"inbounds"`
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
@@ -439,6 +581,9 @@ func InboundPorts(raw []byte) ([]int, error) {
 	}
 	ports := make([]int, 0, len(cfg.Inbounds))
 	for _, in := range cfg.Inbounds {
+		if in.Tag == StatsAPITag {
+			continue
+		}
 		ports = append(ports, in.Port)
 	}
 	return ports, nil

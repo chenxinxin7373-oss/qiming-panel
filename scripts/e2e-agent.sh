@@ -142,7 +142,7 @@ UUID=$(echo "$CLIENT" | python3 -c 'import sys,json;print(json.load(sys.stdin)["
 
 step "8. 启动 Agent（WebSocket 模式），等它上线 + 入站 synced"
 "$BIN/qiming-agent" -master "$BASE" -token "$TOKEN" \
-  -config-dir "$AGENT_DIR" -xray-bin "$XRAY" \
+  -config-dir "$AGENT_DIR" -xray-bin "$XRAY" -stats-api-port 10086 \
   -heartbeat-interval 2s -pull-interval 2s >"$E2E/agent.log" 2>&1 &
 AGENT_PID=$!
 wait_server_online 30 || fail "agent did not come online"
@@ -163,8 +163,20 @@ EOF
 python3 - "$E2E/desired-raw.json" "$AGENT_DIR/config.json" <<'EOF'
 import json, sys
 a = json.load(open(sys.argv[1])); b = json.load(open(sys.argv[2]))
-assert a == b, "agent live config differs from desired config"
-print("agent live config.json is byte-equal (as JSON) to the desired config")
+# ADR-012: the Agent's live config is the desired config PLUS the
+# stats API sections MergeConfigs injects. Strip those before
+# comparing, then assert they are present (api inbound on the Agent's
+# stats port 10086 — distinct from the Master's 10085, the two share
+# this machine in this test).
+for k in ("stats", "policy", "api", "routing"):
+    assert k in b, f"agent live config lacks {k} (stats API)"
+    b.pop(k)
+api = [i for i in b["inbounds"] if i.get("tag") == "api"]
+assert len(api) == 1 and api[0]["port"] == 10086 and api[0]["listen"] == "127.0.0.1", api
+b["inbounds"] = [i for i in b["inbounds"] if i.get("tag") != "api"]
+b["outbounds"] = [o for o in b["outbounds"] if o.get("tag") != "api"]
+assert a == b, "agent live config differs from desired config (after stripping stats sections)"
+print("agent live config.json == desired config + stats API sections (api inbound on 127.0.0.1:10086)")
 EOF
 
 step "10. 真实客户端握手：Xray 作客户端 → VLESS+REALITY → Agent 的 Xray"
@@ -230,7 +242,7 @@ echo "OFFLINE OK: no fake sync while the Agent is down"
 
 step "13. Agent 以纯 HTTP 拉取模式重启 → 停用同步（空配置），再启用恢复"
 "$BIN/qiming-agent" -master "$BASE" -token "$TOKEN" \
-  -config-dir "$AGENT_DIR" -xray-bin "$XRAY" -disable-websocket \
+  -config-dir "$AGENT_DIR" -xray-bin "$XRAY" -disable-websocket -stats-api-port 10086 \
   -heartbeat-interval 2s -pull-interval 2s >"$E2E/agent-pull.log" 2>&1 &
 AGENT_PID=$!
 wait_status 2 synced 60 || fail "agent did not sync over HTTP pull"
@@ -246,7 +258,7 @@ echo "PULL RESTORE OK: re-enabled user synced over HTTP pull, serving 24444 agai
 step "14. Agent 切回 WebSocket：重连对齐最终状态，不重复下发"
 kill $AGENT_PID 2>/dev/null; wait $AGENT_PID 2>/dev/null || true; unset AGENT_PID
 "$BIN/qiming-agent" -master "$BASE" -token "$TOKEN" \
-  -config-dir "$AGENT_DIR" -xray-bin "$XRAY" \
+  -config-dir "$AGENT_DIR" -xray-bin "$XRAY" -stats-api-port 10086 \
   -heartbeat-interval 2s -pull-interval 2s >"$E2E/agent2.log" 2>&1 &
 AGENT_PID=$!
 wait_server_online 30 || fail "agent did not come back online over WebSocket"

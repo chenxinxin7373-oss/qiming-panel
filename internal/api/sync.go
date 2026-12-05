@@ -95,9 +95,15 @@ var ErrNoDesiredConfig = errors.New("no desired config can be built")
 // Apply, when set, replaces the real xray apply (tests inject a stub);
 // nil means "apply for real" and requires XrayBin + ConfigDir.
 type AutoApplyConfig struct {
-	Enabled      bool
-	XrayBin      string
-	ConfigDir    string
+	Enabled   bool
+	XrayBin   string
+	ConfigDir string
+	// StatsAPIPort is the localhost port of the Xray stats API
+	// (ADR-012), injected into every merged live config by
+	// xrayconf.MergeConfigs. 0 means "no stats API" (tests that
+	// build a config without a local Xray); production passes
+	// xrayconf.DefaultStatsAPIPort or QIMING_STATS_API_PORT.
+	StatsAPIPort int
 	Debounce     time.Duration
 	MaxRetries   int
 	RetryDelays  []time.Duration
@@ -111,11 +117,14 @@ type AutoApplyConfig struct {
 
 // AutoApplier debounces, serializes and retries applies per server.
 type AutoApplier struct {
-	store        store.Store
-	build        func(ctx context.Context, id int64) ([]byte, *core.Inbound, bool, error)
-	enabled      bool
-	xrayBin      string
-	configDir    string
+	store     store.Store
+	build     func(ctx context.Context, id int64) ([]byte, *core.Inbound, bool, error)
+	enabled   bool
+	xrayBin   string
+	configDir string
+	// statsAPIPort is the Xray stats API port injected into merged
+	// live configs (ADR-012); 0 disables the injection.
+	statsAPIPort int
 	debounce     time.Duration
 	maxRetries   int
 	retryDelays  []time.Duration
@@ -176,7 +185,8 @@ func NewAutoApplier(st store.Store, build func(ctx context.Context, id int64) ([
 	a := &AutoApplier{
 		store: st, build: build,
 		enabled: cfg.Enabled, xrayBin: cfg.XrayBin, configDir: cfg.ConfigDir,
-		debounce: debounce, maxRetries: maxRetries, retryDelays: delays,
+		statsAPIPort: cfg.StatsAPIPort,
+		debounce:     debounce, maxRetries: maxRetries, retryDelays: delays,
 		probeTimeout: probeTimeout,
 		timers:       map[int64]*time.Timer{},
 		locks:        map[int64]*sync.Mutex{},
@@ -368,7 +378,7 @@ func (a *AutoApplier) buildMerged(ctx context.Context, serverID int64) ([]byte, 
 			serving = append(serving, cfg)
 		}
 	}
-	merged, err := xrayconf.MergeConfigs(serving)
+	merged, err := xrayconf.MergeConfigs(serving, a.statsAPIPort)
 	if err != nil {
 		return nil, nil, err
 	}

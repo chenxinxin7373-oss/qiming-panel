@@ -137,16 +137,30 @@ grep -q '"shortIds"' "$E2E/desired-raw.json" || fail "desired config lacks short
 python3 - "$E2E/desired-raw.json" "$UUID" <<'EOF'
 import json, sys
 c = json.load(open(sys.argv[1]))
+assert c["inbounds"][0]["tag"] == "qiming-1", c["inbounds"][0]
 clients = c["inbounds"][0]["settings"]["clients"]
 assert [x["id"] for x in clients] == [sys.argv[2]], clients
 assert clients[0]["flow"] == "xtls-rprx-vision"
-print("desired config has the granted client merged, flow xtls-rprx-vision")
+assert clients[0]["email"] == sys.argv[2], "stats attribution email must be the client uuid (ADR-012)"
+print("desired config has the granted client merged, flow xtls-rprx-vision, email=uuid, tag=qiming-1")
 EOF
 python3 - "$E2E/desired-raw.json" "$DATA/xray/config.json" <<'EOF'
 import json, sys
 a = json.load(open(sys.argv[1])); b = json.load(open(sys.argv[2]))
-assert a == b, "live config differs from desired config"
-print("live config.json is byte-equal (as JSON) to the desired config")
+# ADR-012: the live config is the desired config PLUS the stats API
+# sections MergeConfigs injects (stats/policy/api/routing, the
+# dokodemo-door "api" inbound, the blackhole "api" outbound). Strip
+# those before comparing, then assert they are present.
+for k in ("stats", "policy", "api", "routing"):
+    assert k in b, f"live config lacks {k} (stats API)"
+    b.pop(k)
+api = [i for i in b["inbounds"] if i.get("tag") == "api"]
+assert len(api) == 1 and api[0]["port"] == 10085 and api[0]["listen"] == "127.0.0.1", api
+assert api[0]["protocol"] == "dokodemo-door", api
+b["inbounds"] = [i for i in b["inbounds"] if i.get("tag") != "api"]
+b["outbounds"] = [o for o in b["outbounds"] if o.get("tag") != "api"]
+assert a == b, "live config differs from desired config (after stripping stats sections)"
+print("live config.json == desired config + stats API sections (api inbound on 127.0.0.1:10085)")
 EOF
 
 step "9. 拉 Clash 订阅，核对节点地址/pbk/sid/SNI"

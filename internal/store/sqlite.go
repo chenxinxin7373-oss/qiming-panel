@@ -850,6 +850,140 @@ func (s *SQLiteStore) SumTrafficByUser(ctx context.Context, userID int64, since 
 	return up.Int64, down.Int64, nil
 }
 
+func (s *SQLiteStore) ListTrafficDailyByUser(ctx context.Context, userID int64, since time.Time) ([]core.TrafficStat, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,user_id,node_id,date,up_bytes,down_bytes,created_at,updated_at FROM traffic_stats
+		 WHERE user_id=? AND date>=? ORDER BY date`, userID, since.Format("2006-01-02"))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.TrafficStat{}
+	for rows.Next() {
+		var t core.TrafficStat
+		if err := rows.Scan(&t.ID, &t.UserID, &t.NodeID, &t.Date, &t.UpBytes, &t.DownBytes, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) SumTrafficAllUsers(ctx context.Context, since time.Time) (map[int64]int64, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT user_id, SUM(up_bytes+down_bytes) FROM traffic_stats WHERE date>=? GROUP BY user_id`,
+		since.Format("2006-01-02"))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]int64{}
+	for rows.Next() {
+		var userID, total int64
+		if err := rows.Scan(&userID, &total); err != nil {
+			return nil, err
+		}
+		out[userID] = total
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) RecordInboundTraffic(ctx context.Context, t *core.InboundTrafficStat) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO inbound_traffic_stats (inbound_id,date,up_bytes,down_bytes) VALUES (?,?,?,?)
+		 ON CONFLICT(inbound_id,date) DO UPDATE SET
+		 up_bytes=up_bytes+excluded.up_bytes, down_bytes=down_bytes+excluded.down_bytes,
+		 updated_at=datetime('now')`,
+		t.InboundID, t.Date, t.UpBytes, t.DownBytes)
+	return err
+}
+
+func (s *SQLiteStore) SumInboundTraffic(ctx context.Context, inboundID int64, since time.Time) (int64, int64, error) {
+	var up, down sql.NullInt64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT SUM(up_bytes), SUM(down_bytes) FROM inbound_traffic_stats WHERE inbound_id=? AND date>=?`,
+		inboundID, since.Format("2006-01-02")).Scan(&up, &down)
+	if err != nil {
+		return 0, 0, err
+	}
+	return up.Int64, down.Int64, nil
+}
+
+func (s *SQLiteStore) ListInboundTrafficDaily(ctx context.Context, inboundID int64, since time.Time) ([]core.InboundTrafficStat, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,inbound_id,date,up_bytes,down_bytes,created_at,updated_at FROM inbound_traffic_stats
+		 WHERE inbound_id=? AND date>=? ORDER BY date`, inboundID, since.Format("2006-01-02"))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.InboundTrafficStat{}
+	for rows.Next() {
+		var t core.InboundTrafficStat
+		if err := rows.Scan(&t.ID, &t.InboundID, &t.Date, &t.UpBytes, &t.DownBytes, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) RecordUnattributedTraffic(ctx context.Context, t *core.UnattributedTraffic) error {
+	var inboundID any
+	if t.InboundID != nil {
+		inboundID = *t.InboundID
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO unattributed_traffic (server_id,inbound_id,counter,date,up_bytes,down_bytes) VALUES (?,?,?,?,?,?)
+		 ON CONFLICT(server_id,counter,date) DO UPDATE SET
+		 up_bytes=up_bytes+excluded.up_bytes, down_bytes=down_bytes+excluded.down_bytes,
+		 updated_at=datetime('now')`,
+		t.ServerID, inboundID, t.Counter, t.Date, t.UpBytes, t.DownBytes)
+	return err
+}
+
+func (s *SQLiteStore) ListUnattributedTraffic(ctx context.Context, serverID int64, since time.Time) ([]core.UnattributedTraffic, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,server_id,inbound_id,counter,date,up_bytes,down_bytes,created_at,updated_at FROM unattributed_traffic
+		 WHERE server_id=? AND date>=? ORDER BY date`, serverID, since.Format("2006-01-02"))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.UnattributedTraffic{}
+	for rows.Next() {
+		var t core.UnattributedTraffic
+		var inboundID sql.NullInt64
+		if err := rows.Scan(&t.ID, &t.ServerID, &inboundID, &t.Counter, &t.Date, &t.UpBytes, &t.DownBytes, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if inboundID.Valid {
+			t.InboundID = &inboundID.Int64
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// PruneTrafficBefore deletes traffic rows older than before (the
+// date is exclusive: a row dated exactly `before` is kept) from all
+// three traffic tables. Retention is a window, not a per-table age:
+// the same cutoff applies to user, inbound and unattributed rows so
+// the three views of one day disappear together.
+func (s *SQLiteStore) PruneTrafficBefore(ctx context.Context, before time.Time) (int64, error) {
+	cutoff := before.Format("2006-01-02")
+	var total int64
+	for _, table := range []string{"traffic_stats", "inbound_traffic_stats", "unattributed_traffic"} {
+		res, err := s.db.ExecContext(ctx, `DELETE FROM `+table+` WHERE date<?`, cutoff)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+	}
+	return total, nil
+}
+
 // --- subscriptions ---
 
 func (s *SQLiteStore) CreateSubscription(ctx context.Context, sub *core.Subscription) error {

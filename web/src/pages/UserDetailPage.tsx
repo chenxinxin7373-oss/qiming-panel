@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, AuthError } from '../api'
-import type { Client, Inbound, IssuedSubscription, Subscription, User } from '../types'
-import { fmtDate, copyText } from '../lib'
+import type { Client, Inbound, IssuedSubscription, Subscription, User, UserTraffic } from '../types'
+import { fmtBytes, fmtDate, fmtGB, copyText } from '../lib'
 import { ErrorBox, Loading, errText } from '../ui'
 
 export default function UserDetailPage({
@@ -17,6 +17,7 @@ export default function UserDetailPage({
   const [clients, setClients] = useState<Client[]>([])
   const [subs, setSubs] = useState<Subscription[]>([])
   const [inbounds, setInbounds] = useState<Inbound[]>([])
+  const [traffic, setTraffic] = useState<UserTraffic | null>(null)
   const [nodeNames, setNodeNames] = useState<Record<number, string>>({})
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
@@ -41,6 +42,14 @@ export default function UserDetailPage({
       setClients(c)
       setSubs(s)
       setInbounds(ib)
+      // Traffic (ADR-012): today + the 30-day quota window + the
+      // daily history. A failure here must not hide the rest of the
+      // page — the section just shows "暂无流量数据".
+      try {
+        setTraffic(await api.get<UserTraffic>(`/api/v1/admin/users/${userId}/traffic`))
+      } catch {
+        setTraffic(null)
+      }
       // Display names live on nodes (the inbound is the source of truth,
       // the node carries the subscription-facing name — doc §4).
       const names: Record<number, string> = {}
@@ -169,6 +178,64 @@ export default function UserDetailPage({
         角色 {user.role} · 状态 {user.status} · 到期 {fmtDate(user.expires_at)} · 流量上限{' '}
         {(user.traffic_limit_bytes / (1024 * 1024 * 1024)).toFixed(1)} GB
       </p>
+
+      <h3>流量（30 天套餐窗口）</h3>
+      {traffic === null ? (
+        <p className="muted">暂无流量数据：Xray 统计采集中，或该用户尚未产生流量。</p>
+      ) : (
+        <>
+          <p className="muted">
+            今日 {fmtBytes(traffic.today_up_bytes + traffic.today_down_bytes)}（上行{' '}
+            {fmtBytes(traffic.today_up_bytes)} / 下行 {fmtBytes(traffic.today_down_bytes)}）· 30 天内{' '}
+            {fmtBytes(traffic.window_up_bytes + traffic.window_down_bytes)} / 上限{' '}
+            {traffic.limit_bytes > 0 ? fmtGB(traffic.limit_bytes) : '不限量'}
+            {traffic.over_limit && (
+              <>
+                {' '}
+                <span className="badge badge-bad">已超限，已停服</span>
+              </>
+            )}
+          </p>
+          {traffic.limit_bytes > 0 && (
+            <div
+              aria-label="套餐用量进度"
+              style={{ height: 10, background: '#e5e7eb', borderRadius: 5, overflow: 'hidden', marginBottom: 8 }}
+            >
+              <div
+                style={{
+                  height: '100%',
+                  width: `${Math.min(100, ((traffic.window_up_bytes + traffic.window_down_bytes) / traffic.limit_bytes) * 100).toFixed(1)}%`,
+                  background: traffic.over_limit ? '#dc2626' : '#16a34a',
+                }}
+              />
+            </div>
+          )}
+          {traffic.daily.length === 0 ? (
+            <p className="muted">30 天内没有流量记录。</p>
+          ) : (
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>日期</th>
+                  <th>上行</th>
+                  <th>下行</th>
+                  <th>合计</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[...traffic.daily].reverse().map((d) => (
+                  <tr key={d.date}>
+                    <td>{d.date}</td>
+                    <td>{fmtBytes(d.up_bytes)}</td>
+                    <td>{fmtBytes(d.down_bytes)}</td>
+                    <td>{fmtBytes(d.up_bytes + d.down_bytes)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </>
+      )}
 
       <h3>开通入站（clients）</h3>
       {clients.length === 0 ? (

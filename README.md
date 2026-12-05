@@ -212,6 +212,33 @@ grants（与停用时禁用 grants 对称），但停用时已吊销的订阅 to
 - `QIMING_AUTO_APPLY=false` 时扫描只记录（状态 + 审计），不下发——入站
   保持原状，直到管理员手动下发（与关闭自动触发时的其余行为一致）。
 
+### 流量采集：Xray stats API（v0.2，ADR-012）
+
+Master 每 60 秒拉一次本机 Xray 的 StatsService
+（`QIMING_STATS_INTERVAL` 可配，如 `5s` / `2m`），按客户端 UUID
+归属到用户、按入站标签归属到入站，写入 `traffic_stats` /
+`inbound_traffic_stats`；查不到归属的 UUID 写入
+`unattributed_traffic`（不丢弃、不算错账）。远端服务器的流量由
+Agent 在每次心跳前采集，随心跳回传（WebSocket 与 HTTP 拉取模式
+都一样），Master 按 `clients` 表解析。超限判定用的就是这份数据：
+扫描器读 30 天窗口的用量，用户超限即重新下发相关入站（期望配置
+里剔除该用户）、订阅变空、审计 `user.over_limit`。
+
+- 入站列表显示每入站今日 / 90 天累计流量；用户列表显示 30 天用量；
+  用户详情页显示今日、30 天用量与套餐进度条、超限标记与按天历史。
+  接口：`GET /api/v1/admin/users/{id}/traffic`（今日、30 天窗口、
+  限额、`over_limit`、按天历史）与 `GET
+  /api/v1/admin/inbounds/{id}/traffic`（今日、90 天累计、按天历史）。
+- 保留 90 天（`QIMING_TRAFFIC_RETENTION_DAYS`，默认 90）：每次成功
+  采集后（最多每天一次）删除早于窗口的三张流量表行；套餐窗口仍
+  是 30 天。`QIMING_STATS_ENABLED=false` 关闭采集。
+- stats API 端口默认 10085（`QIMING_STATS_API_PORT`），只绑
+  `127.0.0.1`，并进保留端口集合（ADR-011）：不能被建为入站端口。
+  Agent 用 `-stats-api-port` 参数；与 Master 同机跑时必须改成别的
+  端口（`scripts/e2e-agent.sh` 用 10086）。
+- 验证见 `scripts/e2e-traffic.sh`（真实 Xray 客户端握手 → 流量接
+  口露出增长 → 超限停服全流程）。
+
 ### 审计日志查看（v0.2，ADR-010）
 
 `audit_logs` 自 v0.1 起只写不查；现补读接口与前端页：`GET /api/v1/admin/audit-logs?limit=&offset=&actor=&action=&resource_type=`

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, ApiError, AuthError } from '../api'
+import { fmtBytes } from '../lib'
 import type { Inbound, InboundLink, InboundPing, Node, PortCheckResult, ProbeResult, RealityKeypair, Server } from '../types'
 import { ErrorBox, Loading, errText } from '../ui'
 
@@ -1085,6 +1086,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
               <th>节点 / 端口</th>
               <th>协议</th>
               <th>客户端</th>
+              <th>流量（今日 / 累计）</th>
               <th>版本</th>
               <th>同步状态</th>
               <th>入站</th>
@@ -1106,6 +1108,15 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
                   </td>
                   <td>{ib.protocol}</td>
                   <td>{ib.client_count ?? '—'}</td>
+                  <td>
+                    {/* Traffic (ADR-012): today, and the total over
+                        the retention window (90 days by default).
+                        The total is the inbound's whole traffic —
+                        attributed users plus unattributed bytes. */}
+                    {fmtBytes(ib.traffic_today_bytes ?? 0)}
+                    <br />
+                    <span className="muted">累计 {fmtBytes(ib.traffic_total_bytes ?? 0)}</span>
+                  </td>
                   <td>v{ib.config_version}</td>
                   <td>
                     {syncBadge(ib.sync_status, ib.sync_detail)}

@@ -22,17 +22,26 @@ import (
 // SSClientEntry is one entry of settings.clients for a Shadowsocks
 // inbound. Method is set for legacy methods only; it must be empty
 // for SS2022 (Xray rejects a per-client method there).
+//
+// Email is the client's UUID (v0.2, ADR-012): Xray's stats API keys
+// user counters by the client's email field, so it is the attribution
+// key that maps a counter back to the clients row.
 type SSClientEntry struct {
 	Password string `json:"password"`
 	Method   string `json:"method,omitempty"`
+	Email    string `json:"email,omitempty"`
 }
 
 // ShadowsocksSpec is the input to GenerateShadowsocks. Password is
 // the server key: required for SS2022, ignored (and not emitted) for
 // legacy methods. Clients must not be empty (a zero-client inbound is
 // served by EmptyConfig, ADR-003).
+// Tag is the inbound's Xray tag (xrayconf.InboundTag); the stats API
+// keys inbound counters by it. Empty means "no tag" — only tests that
+// build a config without a server context leave it empty.
 type ShadowsocksSpec struct {
 	Port     int             `json:"port"`
+	Tag      string          `json:"tag,omitempty"`
 	Method   string          `json:"method"`
 	Password string          `json:"password"`
 	Clients  []SSClientEntry `json:"clients"`
@@ -104,6 +113,10 @@ func GenerateShadowsocks(spec ShadowsocksSpec) ([]byte, error) {
 			return nil, fmt.Errorf("xrayconf: duplicate shadowsocks client password")
 		}
 		seen[c.Password] = true
+		entry := map[string]any{"password": c.Password}
+		if c.Email != "" {
+			entry["email"] = c.Email
+		}
 		if is2022 {
 			if c.Method != "" {
 				return nil, fmt.Errorf("xrayconf: ss2022 clients must have an empty method")
@@ -111,7 +124,7 @@ func GenerateShadowsocks(spec ShadowsocksSpec) ([]byte, error) {
 			if err := SS2022KeyLen(spec.Method, c.Password); err != nil {
 				return nil, fmt.Errorf("xrayconf: ss2022 client key: %w", err)
 			}
-			clients = append(clients, map[string]any{"password": c.Password})
+			clients = append(clients, entry)
 		} else {
 			if c.Method == "" {
 				return nil, fmt.Errorf("xrayconf: legacy shadowsocks client method is required")
@@ -119,7 +132,8 @@ func GenerateShadowsocks(spec ShadowsocksSpec) ([]byte, error) {
 			if c.Method != spec.Method {
 				return nil, fmt.Errorf("xrayconf: legacy shadowsocks client method %q does not match inbound method %q", c.Method, spec.Method)
 			}
-			clients = append(clients, map[string]any{"password": c.Password, "method": c.Method})
+			entry["method"] = c.Method
+			clients = append(clients, entry)
 		}
 	}
 	settings := map[string]any{
@@ -129,21 +143,23 @@ func GenerateShadowsocks(spec ShadowsocksSpec) ([]byte, error) {
 	if is2022 {
 		settings["password"] = spec.Password
 	}
+	inbound := map[string]any{
+		"port":     spec.Port,
+		"protocol": "shadowsocks",
+		"settings": settings,
+		"streamSettings": map[string]any{
+			"network": "tcp",
+		},
+	}
+	// Same tag rule as VLESS / Trojan (ADR-012): a missing tag is
+	// only built by tests that predate tags; production always sets it.
+	if spec.Tag != "" {
+		inbound["tag"] = spec.Tag
+	}
 	cfg := map[string]any{
-		"log": map[string]any{"loglevel": "warning"},
-		"inbounds": []any{
-			map[string]any{
-				"port":     spec.Port,
-				"protocol": "shadowsocks",
-				"settings": settings,
-				"streamSettings": map[string]any{
-					"network": "tcp",
-				},
-			},
-		},
-		"outbounds": []any{
-			map[string]any{"protocol": "freedom"},
-		},
+		"log":       map[string]any{"loglevel": "warning"},
+		"inbounds":  []any{inbound},
+		"outbounds": []any{map[string]any{"protocol": "freedom"}},
 	}
 	return json.MarshalIndent(cfg, "", "  ")
 }

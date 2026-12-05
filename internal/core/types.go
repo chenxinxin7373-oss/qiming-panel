@@ -139,6 +139,41 @@ type TrafficStat struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+// InboundTrafficStat — inbound_traffic_stats table (v0.2 P1, ADR-012):
+// daily per-inbound totals from Xray's inbound>>>tag counters. This
+// is the inbound's whole traffic — attributed users plus unattributed
+// bytes — so it is the number the inbound list shows, and it never
+// disagrees with the sum of the user rows by more than the
+// unattributed remainder.
+type InboundTrafficStat struct {
+	ID        int64     `json:"id"`
+	InboundID int64     `json:"inbound_id"`
+	Date      string    `json:"date"` // YYYY-MM-DD
+	UpBytes   int64     `json:"up_bytes"`
+	DownBytes int64     `json:"down_bytes"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// UnattributedTraffic — unattributed_traffic table (v0.2 P1, ADR-012):
+// user-counter bytes whose email (client UUID) maps to no clients
+// row. They are kept, with the counter name and the server they came
+// from, instead of being dropped or charged to the wrong user.
+// InboundID is set when the report carried one (Agent inbound
+// samples); for a bare user counter it is nil — the counter name
+// alone cannot say which inbound it belonged to.
+type UnattributedTraffic struct {
+	ID        int64     `json:"id"`
+	ServerID  int64     `json:"server_id"`
+	InboundID *int64    `json:"inbound_id,omitempty"`
+	Counter   string    `json:"counter"`
+	Date      string    `json:"date"` // YYYY-MM-DD
+	UpBytes   int64     `json:"up_bytes"`
+	DownBytes int64     `json:"down_bytes"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 // Subscription — subscriptions table. TokenHash only; the plaintext token
 // is shown exactly once at creation time.
 type Subscription struct {

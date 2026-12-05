@@ -18,6 +18,7 @@ import (
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/store"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/sub"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/xraystats"
 )
 
 // Server wires the store to HTTP handlers.
@@ -71,6 +72,17 @@ type Server struct {
 	// secureCookies marks the session cookie Secure (only when the
 	// Master itself serves HTTPS, i.e. ACME is on — main sets it).
 	secureCookies bool
+	// trafficMu guards trafficStop, trafficCfg, trafficPoller,
+	// trafficLastErr and trafficLastPrune (internal/api/collector.go,
+	// v0.2 P1). The collector polls the local Xray's stats API on a
+	// ticker; remote servers' traffic arrives on their Agents'
+	// heartbeats instead.
+	trafficMu        sync.Mutex
+	trafficStop      chan struct{}
+	trafficCfg       TrafficCollectorConfig
+	trafficPoller    *xraystats.Poller
+	trafficLastErr   string
+	trafficLastPrune time.Time
 }
 
 // SetCertHolder installs the ACME holder (nil disables the cert API).
@@ -194,6 +206,8 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("POST /users", s.handleCreateUser)
 	admin.HandleFunc("GET /users/{id}/clients", s.handleListUserClients)
 	admin.HandleFunc("GET /users/{id}/subscriptions", s.handleListUserSubscriptions)
+	admin.HandleFunc("GET /users/{id}/traffic", s.handleUserTraffic)
+	admin.HandleFunc("GET /inbounds/{id}/traffic", s.handleInboundTraffic)
 	admin.HandleFunc("GET /inbounds/{id}/nodes", s.handleListInboundNodes)
 	admin.HandleFunc("GET /plans", s.handleListPlans)
 	admin.HandleFunc("POST /plans", s.handleCreatePlan)
@@ -379,7 +393,21 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, users)
+	// One aggregate query for the 30-day usage column (ADR-012):
+	// the same window the scanner's quota check uses.
+	used30d, _ := s.Store.SumTrafficAllUsers(r.Context(), time.Now().AddDate(0, 0, -30))
+	items := make([]userListItem, 0, len(users))
+	for i := range users {
+		items = append(items, userListItem{User: &users[i], Traffic30dBytes: used30d[users[i].ID]})
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+// userListItem is a User plus its 30-day traffic total, for the users
+// list (ADR-012). The total is up+down in the quota window.
+type userListItem struct {
+	*core.User
+	Traffic30dBytes int64 `json:"traffic_30d_bytes"`
 }
 
 func (s *Server) handleListPlans(w http.ResponseWriter, r *http.Request) {
@@ -393,10 +421,13 @@ func (s *Server) handleListPlans(w http.ResponseWriter, r *http.Request) {
 
 // inboundListItem is an Inbound plus its enabled-client count, for the
 // inbound list (simple-mode rows show how many users are on each node
-// without a second round-trip per row).
+// without a second round-trip per row), plus its traffic (ADR-012):
+// today, and the total over the retention window.
 type inboundListItem struct {
 	*core.Inbound
-	ClientCount int `json:"client_count"`
+	ClientCount       int   `json:"client_count"`
+	TrafficTodayBytes int64 `json:"traffic_today_bytes"`
+	TrafficTotalBytes int64 `json:"traffic_total_bytes"`
 }
 
 func (s *Server) handleListInbounds(w http.ResponseWriter, r *http.Request) {
@@ -425,6 +456,8 @@ func (s *Server) handleListInbounds(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	items := make([]inboundListItem, 0, len(inbounds))
+	today := todayStart()
+	totalSince := time.Now().AddDate(0, 0, -s.trafficWindowDays())
 	for i := range inbounds {
 		count := 0
 		if clients, err := s.Store.ListClientsByInbound(r.Context(), inbounds[i].ID); err == nil {
@@ -434,7 +467,14 @@ func (s *Server) handleListInbounds(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		items = append(items, inboundListItem{Inbound: &inbounds[i], ClientCount: count})
+		item := inboundListItem{Inbound: &inbounds[i], ClientCount: count}
+		if up, down, err := s.Store.SumInboundTraffic(r.Context(), inbounds[i].ID, today); err == nil {
+			item.TrafficTodayBytes = up + down
+		}
+		if up, down, err := s.Store.SumInboundTraffic(r.Context(), inbounds[i].ID, totalSince); err == nil {
+			item.TrafficTotalBytes = up + down
+		}
+		items = append(items, item)
 	}
 	writeJSON(w, http.StatusOK, items)
 }

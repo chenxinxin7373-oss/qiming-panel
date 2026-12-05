@@ -131,6 +131,35 @@ type TrafficStore interface {
 	// then aggregated by day — see doc §6).
 	RecordTraffic(ctx context.Context, t *core.TrafficStat) error
 	SumTrafficByUser(ctx context.Context, userID int64, since time.Time) (up, down int64, err error)
+	// ListTrafficDailyByUser returns one user's daily rows since the
+	// given date (inclusive), oldest first — the user detail page's
+	// history. A missing user simply has no rows.
+	ListTrafficDailyByUser(ctx context.Context, userID int64, since time.Time) ([]core.TrafficStat, error)
+	// SumTrafficAllUsers returns one total (up+down) per user since
+	// the given date — the users list's 30-day column, in one query.
+	SumTrafficAllUsers(ctx context.Context, since time.Time) (map[int64]int64, error)
+	// RecordInboundTraffic upserts one daily row of an inbound's
+	// whole traffic (ADR-012).
+	RecordInboundTraffic(ctx context.Context, t *core.InboundTrafficStat) error
+	// SumInboundTraffic sums one inbound's rows since the given date.
+	SumInboundTraffic(ctx context.Context, inboundID int64, since time.Time) (up, down int64, err error)
+	// ListInboundTrafficDaily returns one inbound's daily rows since
+	// the given date (inclusive), oldest first.
+	ListInboundTrafficDaily(ctx context.Context, inboundID int64, since time.Time) ([]core.InboundTrafficStat, error)
+	// RecordUnattributedTraffic upserts one daily row of bytes whose
+	// counter maps to no client (ADR-012): kept, never dropped,
+	// never charged to a user.
+	RecordUnattributedTraffic(ctx context.Context, t *core.UnattributedTraffic) error
+	// ListUnattributedTraffic returns one server's unattributed rows
+	// since the given date (inclusive), oldest first — the
+	// reconciliation view: bytes that arrived but belong to no
+	// client.
+	ListUnattributedTraffic(ctx context.Context, serverID int64, since time.Time) ([]core.UnattributedTraffic, error)
+	// PruneTrafficBefore deletes traffic rows older than the given
+	// date (exclusive) from all three traffic tables and returns
+	// how many rows were deleted. The retention window (ADR-012) is
+	// enforced by the collector; this is the single delete point.
+	PruneTrafficBefore(ctx context.Context, before time.Time) (int64, error)
 }
 
 type SubscriptionStore interface {

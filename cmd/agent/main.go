@@ -41,6 +41,12 @@ func main() {
 	token := flag.String("token", "", "per-server Agent token issued when the server is registered")
 	heartbeatInterval := flag.Duration("heartbeat-interval", agentproto.HeartbeatInterval, "how often to report liveness to the Master")
 	pullInterval := flag.Duration("pull-interval", agentproto.HeartbeatInterval, "how often to poll the Master over HTTP when the WebSocket is down")
+	// Stats API (ADR-012): the localhost port this Agent's Xray
+	// listens on for the StatsService. It is injected into the merged
+	// live config and polled before every heartbeat. Use a different
+	// port from the Master when the two share a machine (the e2e
+	// script does); 0 disables stats collection.
+	statsAPIPort := flag.Int("stats-api-port", xrayconf.DefaultStatsAPIPort, "localhost port of this Agent's Xray stats API (0 disables traffic collection)")
 	disableWS := flag.Bool("disable-websocket", false, "force HTTP-pull mode (no WebSocket; mainly for testing the fallback)")
 	insecureTLS := flag.Bool("insecure-tls", false, "TEST ONLY: skip TLS verification of the Master (local Pebble / self-signed masters); never use in production")
 	flag.Parse()
@@ -51,7 +57,8 @@ func main() {
 		runRemote(remoteConfig{
 			MasterURL: *masterURL, Token: *token,
 			ConfigDir: *configDir, XrayBin: *xrayBin,
-			ProbeTimeout: *probeTimeout,
+			StatsAPIPort:      *statsAPIPort,
+			ProbeTimeout:      *probeTimeout,
 			HeartbeatInterval: *heartbeatInterval, PullInterval: *pullInterval,
 			DisableWS: *disableWS, InsecureTLS: *insecureTLS,
 		})

@@ -7,6 +7,18 @@ export function fmtGB(bytes: number): string {
   return Number.isInteger(gb) ? `${gb} GB` : `${gb.toFixed(1)} GB`
 }
 
+/** Human-readable byte count for traffic figures: B / KB / MB / GB,
+ * one decimal at most, so a 88-byte handshake does not read as
+ * "0.0 GB" and a 150 GB month does not read as a raw integer. */
+export function fmtBytes(bytes: number): string {
+  if (!bytes) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < GB) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  const gb = bytes / GB
+  return Number.isInteger(gb) ? `${gb} GB` : `${gb.toFixed(1)} GB`
+}
+
 export function fmtDate(iso?: string | null): string {
   if (!iso) return '—'
   const d = new Date(iso)

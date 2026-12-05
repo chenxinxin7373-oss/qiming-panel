@@ -23,6 +23,7 @@ import (
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/cert"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/store"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 	webassets "github.com/chenxinxin7373-oss/qiming-panel/web"
 )
 
@@ -100,11 +101,54 @@ func main() {
 
 	apiSrv := api.NewServer(st, version)
 	apiSrv.SetXrayBin(*xrayBin)
+	// Xray stats API port (v0.2 P1, ADR-012): the localhost port the
+	// merged live config's dokodemo-door "api" inbound listens on.
+	// QIMING_STATS_API_PORT overrides the default 10085; the same
+	// value feeds the local collector below.
+	statsAPIPort := xrayconf.DefaultStatsAPIPort
+	if v := os.Getenv("QIMING_STATS_API_PORT"); v != "" {
+		if p, err := strconv.Atoi(strings.TrimSpace(v)); err != nil || p < 1 || p > 65535 {
+			log.Printf("warning: invalid QIMING_STATS_API_PORT %q, using %d", v, statsAPIPort)
+		} else {
+			statsAPIPort = p
+		}
+	}
 	apiSrv.ConfigureAutoApply(api.AutoApplyConfig{
 		Enabled: autoApply, XrayBin: *xrayBin, ConfigDir: configDir,
+		StatsAPIPort: statsAPIPort,
 	})
 	apiSrv.StartAgentSweeper(0) // v0.2: mark silent remote Agents offline.
 	defer apiSrv.StopAgentSweeper()
+
+	// Traffic collector (v0.2 P1, ADR-012): polls the local Xray's
+	// stats API and records the deltas. QIMING_STATS_ENABLED=false
+	// disables collection (and pruning); QIMING_STATS_INTERVAL is a
+	// Go duration (default 60s); QIMING_TRAFFIC_RETENTION_DAYS is
+	// how long daily rows are kept (default 90).
+	statsEnabled := envBool("QIMING_STATS_ENABLED", true)
+	statsInterval := time.Minute
+	if v := os.Getenv("QIMING_STATS_INTERVAL"); v != "" {
+		if d, err := time.ParseDuration(v); err != nil || d <= 0 {
+			log.Printf("warning: invalid QIMING_STATS_INTERVAL %q, using 1m", v)
+		} else {
+			statsInterval = d
+		}
+	}
+	retentionDays := 90
+	if v := os.Getenv("QIMING_TRAFFIC_RETENTION_DAYS"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err != nil || n < 1 {
+			log.Printf("warning: invalid QIMING_TRAFFIC_RETENTION_DAYS %q, using 90", v)
+		} else {
+			retentionDays = n
+		}
+	}
+	apiSrv.ConfigureTrafficCollector(api.TrafficCollectorConfig{
+		Enabled:  statsEnabled,
+		APIAddr:  fmt.Sprintf("127.0.0.1:%d", statsAPIPort),
+		Interval: statsInterval, RetentionDays: retentionDays,
+	})
+	apiSrv.StartTrafficCollector()
+	defer apiSrv.StopTrafficCollector()
 
 	// User-status scanner (v0.2 P0, ADR-010): re-checks expiry /
 	// over-limit on a ticker so a user who expires overnight is cut
@@ -199,6 +243,12 @@ func main() {
 			reserved[p] = "ACME HTTP-01 端口"
 		}
 	}
+	// The Xray stats API port (ADR-012) is a localhost listener of
+	// the Master's own Xray: an inbound squatting on it would make
+	// Xray fail to start and take the whole server dark. Reserved on
+	// the local server only — a remote Agent host runs on another
+	// machine, and its own stats port is the Agent's -stats-api-port.
+	reserved[statsAPIPort] = "Xray 流量统计 API 端口"
 	apiSrv.SetReservedPorts(reserved)
 	if !autoApply {
 		// ADR-004: with automatic triggers off, a restart does NOT

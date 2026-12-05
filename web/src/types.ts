@@ -10,6 +10,9 @@ export interface User {
   expires_at?: string | null
   traffic_limit_bytes: number
   traffic_reset_day: number
+  // 30-day traffic total (up+down), filled by the list endpoint
+  // (ADR-012): the same window the scanner's quota check uses.
+  traffic_30d_bytes?: number
   created_at: string
   updated_at: string
 }
@@ -45,6 +48,12 @@ export interface Inbound {
   // Enabled-client count on this inbound, filled by the list endpoint
   // (simple-mode rows show it; absent on single-inbound responses).
   client_count?: number
+  // Traffic (ADR-012), filled by the list endpoint: today, and the
+  // total over the retention window (90 days by default). The total
+  // is the inbound's whole traffic — attributed users plus
+  // unattributed bytes — from inbound_traffic_stats.
+  traffic_today_bytes?: number
+  traffic_total_bytes?: number
   created_at: string
   updated_at: string
 }
@@ -171,6 +180,40 @@ export interface InboundPing {
   latency_ms: number
   error?: string
   target: string
+}
+
+// TrafficDailyPoint is one day of traffic in a detail response.
+export interface TrafficDailyPoint {
+  date: string
+  up_bytes: number
+  down_bytes: number
+}
+
+// UserTraffic mirrors GET /api/v1/admin/users/{id}/traffic (ADR-012):
+// today, the 30-day quota window, the daily history, and the quota
+// verdict (the same window the scanner and the subscription gate use).
+export interface UserTraffic {
+  user_id: number
+  today_up_bytes: number
+  today_down_bytes: number
+  window_up_bytes: number
+  window_down_bytes: number
+  window_days: number
+  limit_bytes: number
+  over_limit: boolean
+  daily: TrafficDailyPoint[]
+}
+
+// InboundTraffic mirrors GET /api/v1/admin/inbounds/{id}/traffic
+// (ADR-012): today, the retention-window total, and the daily history.
+export interface InboundTraffic {
+  inbound_id: number
+  today_up_bytes: number
+  today_down_bytes: number
+  total_up_bytes: number
+  total_down_bytes: number
+  total_days: number
+  daily: TrafficDailyPoint[]
 }
 
 // AuditLog mirrors internal/core/types.go AuditLog. Rows are

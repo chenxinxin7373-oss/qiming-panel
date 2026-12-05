@@ -58,7 +58,7 @@ func TestMergeConfigs(t *testing.T) {
 		1: {ConfigVersion: 1, Config: fakeDesired(t, 24443)},
 		2: {ConfigVersion: 2, Config: fakeDesired(t, 24444)},
 	}
-	merged, err := mergeConfigs(entries)
+	merged, err := mergeConfigs(entries, 0)
 	if err != nil {
 		t.Fatalf("mergeConfigs: %v", err)
 	}
@@ -96,7 +96,7 @@ func TestMergeConfigs(t *testing.T) {
 }
 
 func TestMergeConfigsEmpty(t *testing.T) {
-	merged, err := mergeConfigs(map[int64]stateEntry{})
+	merged, err := mergeConfigs(map[int64]stateEntry{}, 0)
 	if err != nil {
 		t.Fatalf("mergeConfigs empty: %v", err)
 	}
@@ -114,7 +114,7 @@ func TestMergeConfigsEmpty(t *testing.T) {
 	entries := map[int64]stateEntry{
 		1: {ConfigVersion: 1, Config: xrayconf.EmptyConfig(), Empty: true},
 	}
-	merged, err = mergeConfigs(entries)
+	merged, err = mergeConfigs(entries, 0)
 	if err != nil {
 		t.Fatalf("mergeConfigs empty entry: %v", err)
 	}
@@ -130,7 +130,7 @@ func TestMergeConfigsBadEntry(t *testing.T) {
 	entries := map[int64]stateEntry{
 		1: {ConfigVersion: 1, Config: json.RawMessage(`{not json`)},
 	}
-	if _, err := mergeConfigs(entries); err == nil {
+	if _, err := mergeConfigs(entries, 0); err == nil {
 		t.Fatal("unparsable entry merged without error")
 	}
 }

@@ -50,7 +50,7 @@ type Report struct {
 	ServerID    int64     `json:"server_id"`
 	AgentVersion string   `json:"agent_version"`
 	Online      bool      `json:"online"`
-	// Traffic is per (user, node) bytes since the last report; the Master
+	// Traffic is per-user bytes since the last report; the Master
 	// aggregates, the Agent never decides quota (doc §6).
 	Traffic     []TrafficSample `json:"traffic,omitempty"`
 	// Host is a minimal host snapshot; detailed probing is v0.2.
@@ -59,10 +59,26 @@ type Report struct {
 	ReportedAt  time.Time `json:"reported_at"`
 }
 
+// TrafficSample is one user's traffic delta since the Agent's last
+// report (v0.2 P1, ADR-012). The Agent keys it by the client's UUID
+// — the email in the generated Xray config, which is also the stats
+// counter name — because the Agent has no user ids: it never sees the
+// Master's database. The Master resolves the UUID to (user, node)
+// via the clients table; an unresolvable UUID is recorded as
+// unattributed traffic, never dropped and never charged to a user.
 type TrafficSample struct {
-	UserID   int64 `json:"user_id"`
-	NodeID   int64 `json:"node_id"`
-	UpBytes  int64 `json:"up_bytes"`
+	UUID      string `json:"uuid"`
+	UpBytes   int64  `json:"up_bytes"`
+	DownBytes int64  `json:"down_bytes"`
+}
+
+// InboundTrafficSample is one inbound's whole-traffic delta since the
+// Agent's last report (v0.2 P1, ADR-012): the inbound>>>tag counter,
+// which includes attributed users plus unattributed bytes. The
+// Master verifies the inbound belongs to the reporting server.
+type InboundTrafficSample struct {
+	InboundID int64 `json:"inbound_id"`
+	UpBytes   int64 `json:"up_bytes"`
 	DownBytes int64 `json:"down_bytes"`
 }
 
@@ -153,10 +169,17 @@ type Hello struct {
 
 // Heartbeat is the Agent's periodic liveness report (also sent over
 // HTTP POST /api/v1/agent/heartbeat when the WebSocket is down).
+// Traffic / InboundTraffic ride on the heartbeat (v0.2 P1, ADR-012):
+// the Agent collects its local Xray's stats deltas just before
+// sending, and the Master records them. A heartbeat that carries no
+// traffic (first poll after an Agent restart seeds the baselines)
+// simply has empty lists — the absence is normal, not a gap.
 type Heartbeat struct {
 	AgentVersion string           `json:"agent_version"`
 	XrayRunning  bool             `json:"xray_running"`
 	Applied      []AppliedVersion `json:"applied,omitempty"`
+	Traffic      []TrafficSample        `json:"traffic,omitempty"`
+	InboundTraffic []InboundTrafficSample `json:"inbound_traffic,omitempty"`
 	ReportedAt   time.Time        `json:"reported_at"`
 }
 

@@ -159,10 +159,14 @@ func (s *Server) desiredConfigForInbound(ctx context.Context, inboundID int64) (
 		}
 		entries := make([]xrayconf.ClientEntry, 0, len(active))
 		for _, c := range active {
-			entries = append(entries, xrayconf.ClientEntry{ID: c.UUID, Flow: flowByUUID[c.UUID]})
+			// Email is the client's UUID (ADR-012): Xray's stats
+			// API keys user counters by it, so it is the
+			// attribution key for traffic collection.
+			entries = append(entries, xrayconf.ClientEntry{ID: c.UUID, Flow: flowByUUID[c.UUID], Email: c.UUID})
 		}
 		cfg, err := xrayconf.GenerateVLESSReality(xrayconf.InboundSpec{
 			Port:    in.Port,
+			Tag:     xrayconf.InboundTag(in.ID),
 			Clients: entries,
 			Reality: xrayconf.RealityParams{
 				Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
@@ -180,10 +184,11 @@ func (s *Server) desiredConfigForInbound(ctx context.Context, inboundID int64) (
 			if err != nil {
 				return nil, nil, false, err
 			}
-			entries = append(entries, xrayconf.TrojanClientEntry{Password: password})
+			entries = append(entries, xrayconf.TrojanClientEntry{Password: password, Email: active[i].UUID})
 		}
 		cfg, err := xrayconf.GenerateTrojanReality(xrayconf.TrojanSpec{
 			Port:    in.Port,
+			Tag:     xrayconf.InboundTag(in.ID),
 			Clients: entries,
 			Reality: xrayconf.RealityParams{
 				Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
@@ -206,17 +211,17 @@ func (s *Server) desiredConfigForInbound(ctx context.Context, inboundID int64) (
 				if err != nil {
 					return nil, nil, false, err
 				}
-				entries = append(entries, xrayconf.SSClientEntry{Password: key})
+				entries = append(entries, xrayconf.SSClientEntry{Password: key, Email: c.UUID})
 			} else {
 				password, err := s.ensureClientPassword(ctx, c)
 				if err != nil {
 					return nil, nil, false, err
 				}
-				entries = append(entries, xrayconf.SSClientEntry{Password: password, Method: settings.Method})
+				entries = append(entries, xrayconf.SSClientEntry{Password: password, Method: settings.Method, Email: c.UUID})
 			}
 		}
 		cfg, err := xrayconf.GenerateShadowsocks(xrayconf.ShadowsocksSpec{
-			Port: in.Port, Method: settings.Method, Password: settings.Password,
+			Port: in.Port, Tag: xrayconf.InboundTag(in.ID), Method: settings.Method, Password: settings.Password,
 			Clients: entries,
 		})
 		if err != nil {

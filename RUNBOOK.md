@@ -34,6 +34,17 @@ go mod tidy
 CGO_ENABLED=1 go vet ./...
 CGO_ENABLED=1 go test ./...
 
+# Master 的流量采集（ADR-012）默认开启：每 60 秒拉本机 Xray 的
+# stats API（127.0.0.1:10085）。常用环境变量：
+#   QIMING_STATS_INTERVAL=60s            采集间隔（默认 60s）
+#   QIMING_STATS_API_PORT=10085          stats API 端口（默认 10085，只绑回环；进保留端口集合，不能建入站）
+#   QIMING_TRAFFIC_RETENTION_DAYS=90     流量保留天数（默认 90）
+#   QIMING_STATS_ENABLED=false           关闭采集（同时关闭剪枝）
+#   QIMING_SCAN_INTERVAL=5m              扫描器间隔（默认 5m；超限判定用 30 天窗口的已采流量）
+# 流量一直是 0 时排查：`ss -ltn | grep 10085`（Xray 的 API 入站是否在监听）、
+# Master 日志里的 `traffic: collect failed`（只在可达→不可达切换时记一次）、
+# 入站是否 synced（未下发的入站没有 live 配置，也就没有 stats）。
+
 # 启动 Master（默认端口 12889）
 go run ./cmd/master -addr :12889 -data-dir ./data
 # 或先编译再跑：
@@ -127,7 +138,9 @@ make build   # 产物 ./bin/qiming-agent
 # Master 开了 ACME 后改用 https：-master https://panel.example.com
 # （Agent 自动走 wss://；-insecure-tls 只用于本地自签测试，生产禁止）
 # 可选参数：-heartbeat-interval 30s（默认 30s）、-pull-interval 30s（默认 30s）、
-#   -disable-websocket（只走 HTTP 拉取，用于排障或纯 HTTP 环境）
+#   -disable-websocket（只走 HTTP 拉取，用于排障或纯 HTTP 环境）、
+#   -stats-api-port 10085（默认 10085；与 Master 同机跑时必须改成别的端口，
+#   否则撞 Master 的 stats API——Agent 在每次心跳前拉本地 stats 随心跳回传）
 ```
 
 Agent 启动后立即连 Master：hello 上报已应用版本 → Master 下发落后的
@@ -164,6 +177,7 @@ cat /opt/qiming-panel/agent-xray/config.json
 | 服务器一直 offline | Agent 没连上：检查 `-master` 地址、token 是否被吊销、Master 的 12889 是否可达、Agent 日志里的 `websocket connect failed` / `pull failed` |
 | 入站一直 pending | Agent 在线但应用失败：看入站 `sync_detail`（失败原因）与 Agent 的 Xray 日志；端口被占、配置校验失败都会回滚并停在 failed |
 | Agent 重启后重复下发 | 不应发生：已应用版本存在 `agent-state.json`；若该文件丢失，hello 报空版本，Master 会把最终状态重发一次（幂等，无害） |
+| 入站/用户流量一直是 0 | 先看入站是否 synced（未下发的入站没有 stats API）；再看 `ss -ltn \| grep 10085`（Master 本机）或 Agent 的 `-stats-api-port` 端口是否在监听；Master 日志搜 `traffic: collect failed`（采集失败原因，切换时只记一次）；Agent 的流量随心跳回传，心跳间隔内才更新 |
 | token 泄露 | 立即吊销重签；每台服务器的 token 独立，泄露一台不影响其他服务器 |
 
 > **安全提醒**：ACME 未开启时 Master 是明文 HTTP，Agent token 以
