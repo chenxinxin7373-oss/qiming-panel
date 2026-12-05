@@ -1,0 +1,324 @@
+# RUNBOOK — 如何本地跑起来
+
+## 前置
+
+- Go 1.23+（本机若无 Go，可用仓库自带的安装位置，见下）
+- Node 20+ 与 npm（仅构建前端时需要；不构建也能用 `web/dist/index.html` 占位跑起来）
+- gcc（CGO，mattn/go-sqlite3 需要；`go test` / `go build` 均需 `CGO_ENABLED=1`）
+- Xray-core 二进制（真正下发/校验配置时需要；只跑面板与订阅渲染不需要）
+  - 版本：**v26.11.9**（XTLS/Xray-core，2026-11-09，commit `676eaf6`）
+  - 本地开发：`.tools/xray/install.sh`（下载官方 release 并校验 SHA-256，
+    解压到 `.tools/xray/xray`）；已装好，可直接用
+    `.tools/xray/xray version` 验证。不要装到系统目录、不要改 PATH。
+  - Docker 镜像：构建时按同样方式下载校验（见 `Dockerfile`）。
+  - 校验值见 `.tools/xray/README.md`：SHA-256
+    `b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82`
+
+本环境示例：Go 装在 `~/workspace/.tools/go/bin/go`。
+
+```bash
+export PATH=$HOME/workspace/.tools/go/bin:$PATH
+go version   # go1.23.0
+```
+
+## 方式 A：本地直接跑（开发）
+
+```bash
+cd ~/workspace/qiming-panel
+export PATH=$HOME/workspace/.tools/go/bin:$PATH
+
+# 依赖（首次）
+go mod tidy
+
+# 检查与测试
+CGO_ENABLED=1 go vet ./...
+CGO_ENABLED=1 go test ./...
+
+# 启动 Master（默认端口 12889）
+go run ./cmd/master -addr :12889 -data-dir ./data
+# 或先编译再跑：
+#   make build-go && ./bin/qiming -addr :12889 -data-dir ./data
+```
+
+打开：
+
+- 前端管理页：http://127.0.0.1:12889/ —— 用初始管理员登录后可见入站管理、用户与套餐、用户详情/订阅三个页面（登录、创建、开通、签发、吊销都在页面上完成，不用再敲 curl）
+- 健康检查：`curl http://127.0.0.1:12889/api/v1/health`
+- 版本：`curl http://127.0.0.1:12889/api/v1/version`
+
+## 初始管理员创建方式
+
+首次启动时，若数据库中尚无管理员，Master 会按以下优先级创建：
+
+1. 环境变量 `QIMING_ADMIN_USER` / `QIMING_ADMIN_PASSWORD`（见 `.env.example`）
+2. 否则生成随机密码并**只在首次启动日志里打印一次**，请立即登录后修改
+
+示例：
+
+```bash
+QIMING_ADMIN_USER=admin QIMING_ADMIN_PASSWORD='请改成强密码' \
+  go run ./cmd/master -addr :12889 -data-dir ./data
+```
+
+> 演示用的默认口令 `change-me-on-first-run` 仅作占位，生产部署必须改掉。
+
+## 方式 B：Docker Compose（单机一体）
+
+```bash
+cd ~/workspace/qiming-panel
+# 1. 改 docker-compose.yml 里的 QIMING_ADMIN_PASSWORD
+#    （Xray-core v26.11.9 已由 Dockerfile 在构建时下载并校验，无需手动放二进制）
+# 2. 入站端口：compose 里已映射 443（README 示例）。建了别的端口的入站，
+#    在 docker-compose.yml 的 ports 里再加一行（例如 "24443:24443"），
+#    再 `docker compose up -d`；或改用 network_mode: "host" 让所有端口直通。
+# 3. 启动
+docker compose up -d
+docker compose logs -f qiming
+curl http://127.0.0.1:12889/api/v1/health
+```
+
+## 写接口完整流程（curl）
+
+全部写接口仅管理员可用，写操作落 `audit_logs`。完整顺序——登录 → 建套餐 → 建用户 → 建入站（自动同步节点）→ 开通 → 签发订阅 → 拉订阅：
+
+```bash
+BASE=http://127.0.0.1:12899   # 按实际启动端口改
+curl -s -c cookies.txt -X POST $BASE/api/v1/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"AdminPass123"}'
+
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/plans \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"月卡","traffic_limit_bytes":107374182400,"duration_days":30}'
+
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"alice","password":"AlicePass123","role":"user","plan_id":1,"expires_at":"2030-01-01T00:00:00Z","traffic_limit_bytes":107374182400}'
+
+# 入站：v0.1 只接受 VLESS + REALITY。REALITY 密钥对用 `xray x25519` 生成，
+# 下例的 AAAA…/AbCd… 只是占位。shortId 必填（Xray 要求非空 shortIds）。
+# 创建后 sync_status=pending——只记录期望配置，下发见下节“下发到真实 Xray”。
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/inbounds \
+  -H 'Content-Type: application/json' \
+  -d '{"server_id":1,"protocol":"vless","port":443,"name":"启明-香港-01",
+       "settings":{"clients":[],"decryption":"none"},
+       "stream_settings":{"network":"tcp","security":"reality",
+         "realitySettings":{"dest":"www.example.com:443","serverNames":["www.example.com"],
+           "privateKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+           "publicKey":"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",
+           "shortId":"a1b2c3d4","fingerprint":"chrome"}}}'
+
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users/2/clients \
+  -H 'Content-Type: application/json' -d '{"inbound_id":1}'
+
+TOKEN=$(curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users/2/subscriptions \
+  -H 'Content-Type: application/json' -d '{}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+curl -s "$BASE/sub/$TOKEN?client=clash"   # 应看到节点 启明-香港-01
+curl -s "$BASE/sub/$TOKEN?client=singbox" # SingBox JSON
+curl -s "$BASE/sub/$TOKEN?client=links"   # 通用 vless:// 链接
+
+# 吊销后订阅立即 404：
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/subscriptions/1/revoke \
+  -H 'Content-Type: application/json' -d '{}'
+curl -s -o /dev/null -w '%{http_code}\n' "$BASE/sub/$TOKEN?client=clash"  # 404
+```
+
+要点：
+
+- 服务器的拨号地址是 `servers.address` 字段（migration 003）。启动时用
+  `QIMING_SERVER_ADDRESS=example.com`（或兼容的 `QIMING_SERVER_NAME`）设成
+  可拨号的域名/IP；`name` 只是展示名，不再当地址用。已有库在启动时会自动
+  从环境变量回填空的 address。
+- 入站创建/修改时先由 `xrayconf` 生成期望配置并结构校验，校验失败返回 400 且不落库；端口冲突 409；非 VLESS 协议 400；缺 shortId 400。
+- 订阅 token 明文只在签发响应里出现一次，库里只存 SHA-256 哈希；用户停用时其订阅 token 会被吊销、clients 被禁用（`audit_logs` 可查）。
+- 节点没有创建接口：建入站时自动同步创建，改名/开关/排序走 `POST /admin/nodes/{id}/toggle` 与 `PATCH /admin/nodes/{id}`。
+
+## 下发到真实 Xray（端到端）
+
+一键复现：`./scripts/e2e-local.sh`（临时端口 12999/24443/24501，临时数据目录
+`/tmp/qiming-e2e`，密钥现场生成，跑完自清理；下面是手动步骤）。
+
+> 环境限制：脚本里的真实客户端握手步骤（Xray 作客户端，经
+> VLESS+REALITY 访问本地 HTTP）要求本机回环 TCP 不被拦截。Muse 沙箱
+> 默认把直接 TCP（other_tcp）设为 Deny 时，客户端读到的第一个字节会
+> 是沙箱的拒绝提示而不是 TLS 握手，握手步骤会失败——这是环境限制，
+> 不是配置问题（`xray -test` 与端口监听仍可验证）。此时在 Muse 设置
+> → Permissions → Direct network protocols 里把 other_tcp 从 Deny 改
+> 为 Ask 后再跑。脚本步骤 10 有前置检查：客户端 Xray 未启动时请求
+> 必须失败，防止 `no_proxy` 绕过 SOCKS 代理造成“握手成功”的假阳性。
+
+### 0. 自动下发（默认，不用敲命令）
+
+入站变 pending 后约 1 秒内 Master 自动下发到本机 Xray，全程不需要跑
+`qiming-agent -apply`。正常流程就是：建入站 → 开通 → 签发订阅 → 等几秒，
+入站页状态变成 `synced`，Xray 已在监听。规则见 README.md「自动下发」：
+防抖 1 秒合并、失败退避重试（初试 + 最多 3 次，间隔 2s/5s/10s）、重试耗尽
+停在 `failed`、版本守卫防过期误标。
+
+```bash
+# 看状态（轮询直到 synced；失败会停在 failed 并带 sync_detail）
+curl -s -b cookies.txt $BASE/api/v1/admin/inbounds | python3 -m json.tool
+# 看 Master 日志确认下发真的发生了：
+grep "auto-apply: inbound" ./data/../qiming.log   # 启动日志里，或 journald
+# 健康接口：auto_apply=enabled；Xray 二进制缺失时会是 degraded + error:
+curl -s $BASE/api/v1/health
+```
+
+开关：`QIMING_AUTO_APPLY=false` 关闭自动触发（只剩手动下发，见下节与
+「立即下发」按钮）。关闭后已 pending 的入站不会自动下发，需手动点
+「立即下发」或调 `POST /api/v1/admin/inbounds/{id}/apply`。
+
+### 重启后恢复服务（ADR-004）
+
+Master 重启（`docker restart` / 宿主重启）后，启动扫描会对所有入站做一
+次 ensure：已 synced 的入站若 Xray 进程已死、或 live 配置与期望配置不
+一致，会按当前 `config_version` 重新下发一次（不 bump 版本），约 3 秒后
+Xray 重新监听；已在 sync 的入站跳过，不会无故重启 Xray。零 client / 已
+停用的入站重启后仍停服（不会把已停用用户放回来）。验证见
+`scripts/e2e-restart.sh`。
+
+> **关闭自动下发时重启不自动恢复**：`QIMING_AUTO_APPLY=false` 时启动
+> 扫描不做任何事，重启后 Xray 不会自动拉起。此时重启后需对每个入站手动
+> 下发一次（入站页「立即下发」或 `POST /inbounds/{id}/apply`），否则面
+> 板显示 `synced` 但端口不通。`GET /api/v1/health` 会报 `degraded` +
+> `xray: stopped`，不要忽略它。
+
+### 1. 生成 REALITY 密钥对
+
+```bash
+.tools/xray/xray x25519
+# 输出示例（每次运行都不同；下面是占位值，不是真实密钥）：
+#   PrivateKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+#   Password (PublicKey): AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd
+#   Hash32: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+```
+
+私钥填入站 `realitySettings.privateKey`，公钥填 `publicKey`（订阅里 `pbk`
+字段用公钥）。**绝不要自己用随机数造密钥对**，也不要把真实密钥写进文档
+或提交到仓库；测试用的密钥只放临时数据目录，用完删除。
+
+> 注意：v26.11.9 的 `xray -test` 要求 `realitySettings.shortIds` 非空数组。
+> 启明生成的期望配置同时写 `shortId` 与 `shortIds: ["<shortId>"]`；建入站时
+> `shortId` 必填（8 位十六进制，如 `a1b2c3d4`），缺失会 400。
+
+### 2. 取期望配置并手动下发（备用 / 调试路径）
+
+手动下发只在两种情况下用：`QIMING_AUTO_APPLY=false`，或自动下发失败后
+想在终端里复现。日常不要走这条路——自动下发与它共用同一份 live 配置
+与备份目录，混用不会冲突，但手动下发后仍需自己上报状态。
+
+期望配置是唯一可信来源：`GET /api/v1/admin/inbounds/{id}/desired-config`
+（管理员）。它由入站 + 该入站下**全部有效 clients**合并生成——只含
+enabled、用户 active、未过期、未超限的 client；停用/过期/超限的会被排除。
+有效 client 为零时返回空配置（`inbounds: []`，`"empty": true`，ADR-003），
+不是 409——空配置本身就是期望的下发目标。每次开通/停用 client、改入站、
+停用用户、改用户状态/到期/流量上限后，入站 `config_version` +1、
+`sync_status` 回到 pending，期望配置随之变化。
+
+```bash
+# 拉期望配置（示例：入站 1）
+curl -s -b cookies.txt $BASE/api/v1/admin/inbounds/1/desired-config \
+  -o /tmp/desired-1.json
+# 校验（不写入 live 配置）：
+.tools/xray/xray -test -config /tmp/desired-1.json   # 输出 Configuration OK.
+
+# 下发：Agent 校验 → 备份 → 写入 → 重启 Xray 进程 → TCP 探活入站端口
+./bin/qiming-agent -apply /tmp/desired-1.json \
+  -config-dir ./data/xray -xray-bin ./.tools/xray/xray
+# 成功：退出 0，日志 "applied config (ports [...]); xray is serving"
+# 失败：退出 1，live 配置已自动回滚，sync_status 保持 pending
+
+# 下发成功后，把 sync_status 置为 synced（走审计日志，不要直接改库）：
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/inbounds/1/sync-status \
+  -H 'Content-Type: application/json' -d '{"sync_status":"synced"}'
+# 下发失败时同样可上报：{"sync_status":"failed"}
+```
+
+验证 Xray 真在跑：
+
+```bash
+ss -ltnp | grep <入站端口>          # 监听中
+curl -s $BASE/sub/<token>?client=clash   # 节点 server/pbk/sid/SNI 与入站一致
+tail -n 20 ./data/xray/xray.log          # Agent 管理的 Xray 进程日志
+```
+
+### 3. 回滚怎么工作
+
+`Manager.Apply` 的 reload 回调就是重启托管进程；任何一步失败都会回滚：
+
+| 失败点 | 行为 |
+|---|---|
+| `xray -test` 不通过 | live 配置原样不动，返回错误，Agent 不重启进程 |
+| 进程重启失败（如端口被占） | 恢复上一份备份的 config.json，并重启旧配置上的进程 |
+| 探活失败（端口未监听） | 同上：回滚 + 重启旧配置，返回错误 |
+| 首次下发就失败（无备份） | 删除刚写入的未验证配置，不留未证明的 live 配置 |
+
+回滚测试（单元测试 `TestApplyRollbackOnReloadFailure`、
+`TestProcessManagerApplyProbeRollback` 覆盖；也可手动测）：
+
+```bash
+# 故意写坏一份配置：端口已被别的进程占用（xray -test 能通过，但启动会失败）
+python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1', 24501)); input('holding 24501, press Enter to release')"
+# 另开终端对该端口的期望配置跑 qiming-agent -apply → 应退出 1，
+# ./data/xray/config.json 仍是上一份，Xray 仍在旧端口上服务
+```
+
+### 故障排查
+
+- `xray binary not found` / `exec: "xray": executable file not found`：
+  用 `-xray-bin` 指到真实路径（`.tools/xray/xray`），或设 `QIMING_XRAY_BIN`。
+  注意：二进制缺失时健康接口会报 `degraded`，自动下发不会静默堆积 pending。
+- `empty "shortIds"`：入站 `realitySettings.shortId` 为空，重新建入站并填 shortId。
+- `address already in use`：入站端口被别的进程占用，换端口或先释放。
+- `probe timed out`：Xray 进程已启动但端口未监听，看 `data/xray/xray.log`。
+- 入站状态 `failed`：先看入站页该行的失败原因（`sync_detail`），再看 Master
+  启动日志里的 `auto-apply: inbound <id> ... failed ...` 与审计表
+  `audit_logs`（`action` 为 `inbound.auto_apply` / `inbound.apply` 的行）。
+  常见原因：端口被占（改端口或释放占用进程）、settings / stream_settings
+  解析失败。**零有效 client 不再是失败**：停用最后一名用户后入站下发空
+  配置，状态是 `synced` + `sync_detail` 以 `empty:` 开头，入站页显示
+  「无有效用户，已停服」——这是正常停服，不是失败；重新开通/启用用户后
+  自动恢复服务，不用手动下发。修正后点入站页「重试下发」，或调
+  `POST /api/v1/admin/inbounds/{id}/apply`；该接口失败返回 409（期望配置
+  无法构建）或 500（下发失败），不要当成成功处理。
+- 入站长时间 `pending` 不动：先看 `GET /api/v1/health` 的 `auto_apply`——
+  若是 `disabled`，说明启动时设了 `QIMING_AUTO_APPLY=false`，改回 true 重启
+  或手动下发；若是 `error: xray binary ... not found`，修好 `QIMING_XRAY_BIN`
+  再重启。Master 重启时会扫描所有入站并重新下发（ADR-004）。
+- 重启后端口不通但面板显示 `synced`：先看 `GET /api/v1/health` 的
+  `xray`——若是 `stopped`，说明启动 ensure 没能拉起 Xray，看 Master 启动
+  日志里的 `auto-apply: inbound <id> ... failed ...` 与 `data/xray/xray.log`；
+  常见原因同上（端口被占、配置解析失败）。临时恢复：入站页点「立即下发」
+  或调 `POST /inbounds/{id}/apply`（synced 但漂移时手动下发会真正拉起，
+  不是空操作）。若 `xray` 是 `running` 但端口仍不通，看 `ss -ltn` 与
+  `data/xray/xray.log` 是否绑定了别的端口。
+- 下发后订阅里没有新开通的 client：等 2 秒让自动下发跑完再拉订阅；若入站
+  是 `failed`，按上一条排查。不要直接改库改 `sync_status`——状态只能由下发
+  结果或 `POST /sync-status`（审计）写入。
+
+## 前端管理页
+
+```bash
+cd web && npm install && npm run build   # 产物到 web/dist/，tsc + vite
+cd .. && make build-go                    # Go embed 嵌进新产物
+```
+
+构建产物由 Go embed 进 `qiming` 二进制，`/` 返回的就是 React 管理页（不是占位页）。
+
+页面与接口对照：
+
+| 页面 | 主要接口 |
+|---|---|
+| 登录 | `POST /api/v1/login`（401 显示用户名或密码错误，429 提示限流）；`POST /api/v1/logout`（服务端删会话） |
+| 入站管理 | `GET /api/v1/admin/inbounds`、`GET /api/v1/admin/inbounds/{id}/nodes`、`POST /api/v1/admin/inbounds`、`PATCH /api/v1/admin/inbounds/{id}`、`DELETE /api/v1/admin/inbounds/{id}`、`POST /api/v1/admin/inbounds/{id}/apply`（立即下发 / 重试）、`POST /api/v1/admin/nodes/{id}/toggle` |
+| 用户与套餐 | `GET/POST /api/v1/admin/users`、`GET/POST /api/v1/admin/plans`、`PATCH /api/v1/admin/users/{id}`、`POST /api/v1/admin/users/{id}/password`、`DELETE /api/v1/admin/users/{id}` |
+| 用户详情 / 订阅 | `GET /api/v1/users/{id}`、`GET /api/v1/admin/users/{id}/clients`、`GET /api/v1/admin/users/{id}/subscriptions`、`POST /api/v1/admin/users/{id}/clients`、`POST /api/v1/admin/users/{id}/subscriptions`、`POST /api/v1/admin/subscriptions/{id}/revoke` |
+
+管理页使用流程与上面 curl 流程完全一致：登录 → 建套餐 → 建用户 → 建入站 → 开通 → 签发订阅 → 在详情页看到 Clash / SingBox / 通用链接地址 → 吊销。订阅 token 明文只在签发当次的页面上显示一次，关闭或离开后无法再找回，只能吊销重签。
+
+## 数据与备份
+
+- SQLite 文件：`./data/qiming.db`（`QIMING_DB_DSN` 可改路径）
+- Xray 配置：`./data/xray/config.json`，备份保留最近 5 份于 `./data/xray/backups/`
+- Agent 托管的 Xray 进程：`./data/xray/xray.pid`、`./data/xray/xray.log`
+- 备份整库：打包 `./data/` 即可迁移；升级前先备份，migration 失败自动中止。

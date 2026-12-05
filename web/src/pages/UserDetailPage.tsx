@@ -1,0 +1,306 @@
+import { useCallback, useEffect, useState } from 'react'
+import { api, AuthError } from '../api'
+import type { Client, Inbound, IssuedSubscription, Subscription, User } from '../types'
+import { fmtDate, copyText } from '../lib'
+import { ErrorBox, Loading, errText } from '../ui'
+
+export default function UserDetailPage({
+  userId,
+  onBack,
+  onAuthError,
+}: {
+  userId: number
+  onBack: () => void
+  onAuthError: () => void
+}) {
+  const [user, setUser] = useState<User | null>(null)
+  const [clients, setClients] = useState<Client[]>([])
+  const [subs, setSubs] = useState<Subscription[]>([])
+  const [inbounds, setInbounds] = useState<Inbound[]>([])
+  const [nodeNames, setNodeNames] = useState<Record<number, string>>({})
+  const [loading, setLoading] = useState(true)
+  const [err, setErr] = useState('')
+  const [notice, setNotice] = useState('')
+  const [grantInbound, setGrantInbound] = useState('')
+  const [grantErr, setGrantErr] = useState('')
+  const [granting, setGranting] = useState(false)
+  const [onceToken, setOnceToken] = useState<IssuedSubscription | null>(null)
+  const [copied, setCopied] = useState('')
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    setErr('')
+    try {
+      const [u, c, s, ib] = await Promise.all([
+        api.get<User>(`/api/v1/users/${userId}`),
+        api.get<Client[]>(`/api/v1/admin/users/${userId}/clients`),
+        api.get<Subscription[]>(`/api/v1/admin/users/${userId}/subscriptions`),
+        api.get<Inbound[]>('/api/v1/admin/inbounds'),
+      ])
+      setUser(u)
+      setClients(c)
+      setSubs(s)
+      setInbounds(ib)
+      // Display names live on nodes (the inbound is the source of truth,
+      // the node carries the subscription-facing name — doc §4).
+      const names: Record<number, string> = {}
+      await Promise.all(
+        ib.map(async (x) => {
+          try {
+            const ns = await api.get<{ name: string }[]>(`/api/v1/admin/inbounds/${x.id}/nodes`)
+            if (ns[0]) names[x.id] = ns[0].name
+          } catch {
+            // A missing node list is non-fatal; fall back to the port.
+          }
+        }),
+      )
+      setNodeNames(names)
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [userId, onAuthError])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const inboundName = (id: number) => {
+    const ib = inbounds.find((i) => i.id === id)
+    if (!ib) return `入站 #${id}`
+    return nodeNames[id] ?? `启明-${ib.port}`
+  }
+  const grantedIds = new Set(clients.map((c) => c.inbound_id))
+  const grantable = inbounds.filter((i) => i.enabled && !grantedIds.has(i.id))
+
+  async function grant(e: React.FormEvent) {
+    e.preventDefault()
+    if (!grantInbound) return setGrantErr('请先选择一个入站')
+    setGranting(true)
+    setGrantErr('')
+    try {
+      const c = await api.post<Client>(`/api/v1/admin/users/${userId}/clients`, {
+        inbound_id: Number(grantInbound),
+      })
+      setGrantInbound('')
+      setNotice(`已开通入站 ${inboundName(c.inbound_id)}，UUID：${c.uuid}`)
+      await load()
+    } catch (err) {
+      if (err instanceof AuthError) return onAuthError()
+      setGrantErr(errText(err))
+    } finally {
+      setGranting(false)
+    }
+  }
+
+  async function issue() {
+    setErr('')
+    try {
+      const s = await api.post<IssuedSubscription>(`/api/v1/admin/users/${userId}/subscriptions`, {})
+      // The plaintext token lives only in this component's state. It is
+      // never written to localStorage and disappears when this panel is
+      // dismissed or the page is left.
+      setOnceToken(s)
+      await load()
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    }
+  }
+
+  async function revoke(id: number) {
+    if (!window.confirm('吊销这个订阅 token？吊销后用它拉订阅会立即返回 404，无法恢复，只能重新签发。')) return
+    try {
+      await api.post(`/api/v1/admin/subscriptions/${id}/revoke`, {})
+      setNotice('已吊销：该订阅地址立即返回 404。')
+      await load()
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    }
+  }
+
+  async function copy(text: string, label: string) {
+    const ok = await copyText(text)
+    setCopied(ok ? `${label} 已复制` : '复制失败，请手动选中复制')
+    window.setTimeout(() => setCopied(''), 2000)
+  }
+
+  if (loading) return <Loading />
+  if (!user) {
+    return (
+      <section>
+        <ErrorBox msg={err || '用户不存在'} />
+        <button className="btn btn-ghost" onClick={onBack}>
+          ← 返回用户列表
+        </button>
+      </section>
+    )
+  }
+
+  const origin = window.location.origin
+  const subLinks = onceToken
+    ? ([
+        ['Clash', `${origin}/sub/${onceToken.token}?client=clash`],
+        ['SingBox', `${origin}/sub/${onceToken.token}?client=singbox`],
+        ['通用链接', `${origin}/sub/${onceToken.token}?client=links`],
+      ] as const)
+    : []
+
+  return (
+    <section>
+      <div className="page-head">
+        <h2>
+          用户详情：{user.username}
+        </h2>
+        <button className="btn btn-ghost" onClick={onBack}>
+          ← 返回用户列表
+        </button>
+      </div>
+      <ErrorBox msg={err} onClose={() => setErr('')} />
+      {notice && (
+        <div className="ok">
+          {notice} <button className="btn btn-ghost btn-sm" onClick={() => setNotice('')}>关闭</button>
+        </div>
+      )}
+      <p className="muted">
+        角色 {user.role} · 状态 {user.status} · 到期 {fmtDate(user.expires_at)} · 流量上限{' '}
+        {(user.traffic_limit_bytes / (1024 * 1024 * 1024)).toFixed(1)} GB
+      </p>
+
+      <h3>开通入站（clients）</h3>
+      {clients.length === 0 ? (
+        <p className="muted">该用户还没有开通任何入站。</p>
+      ) : (
+        <table className="table">
+          <thead>
+            <tr>
+              <th>入站</th>
+              <th>UUID</th>
+              <th>状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            {clients.map((c) => (
+              <tr key={c.id}>
+                <td>{inboundName(c.inbound_id)}</td>
+                <td>
+                  <code>{c.uuid}</code>
+                </td>
+                <td>{c.enabled ? '启用' : '禁用'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      <form className="card" onSubmit={grant}>
+        <h3>开通新入站</h3>
+        {grantable.length === 0 ? (
+          <p className="muted">没有可开通的入站：所有启用的入站都已开通，或暂无启用入站。</p>
+        ) : (
+          <>
+            <label className="field">
+              <span>选择入站</span>
+              <select value={grantInbound} onChange={(e) => setGrantInbound(e.target.value)}>
+                <option value="">— 请选择 —</option>
+                {grantable.map((i) => (
+                  <option key={i.id} value={i.id}>
+                    {inboundName(i.id)}（:{i.port}，{i.protocol}）
+                  </option>
+                ))}
+              </select>
+            </label>
+            <ErrorBox msg={grantErr} />
+            <button className="btn" type="submit" disabled={granting}>
+              {granting ? '开通中…' : '开通（生成 UUID）'}
+            </button>
+          </>
+        )}
+      </form>
+
+      <h3>订阅</h3>
+      {onceToken && (
+        <div className="warn" role="alert">
+          <strong>⚠ 订阅 token 只显示一次！</strong>
+          <p>明文 token 只在本次页面展示，复制后请立即保存。关闭本框或离开本页后就再也看不到了，只能吊销重签。</p>
+          <label className="field">
+            <span>订阅 token（明文）</span>
+            <input readOnly value={onceToken.token} onFocus={(e) => e.target.select()} />
+          </label>
+          <div className="row">
+            <button className="btn" onClick={() => copy(onceToken.token, 'Token')}>
+              复制 token
+            </button>
+            <button className="btn btn-ghost" onClick={() => setOnceToken(null)}>
+              我已复制并保存
+            </button>
+          </div>
+          {copied && <p className="muted">{copied}</p>}
+          <table className="table">
+            <thead>
+              <tr>
+                <th>客户端</th>
+                <th>订阅地址</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {subLinks.map(([label, url]) => (
+                <tr key={label}>
+                  <td>{label}</td>
+                  <td>
+                    <code className="break">{url}</code>
+                  </td>
+                  <td className="row">
+                    <button className="btn btn-ghost btn-sm" onClick={() => copy(url, `${label} 地址`)}>
+                      复制
+                    </button>
+                    <a className="btn btn-ghost btn-sm" href={url} target="_blank" rel="noreferrer">
+                      打开
+                    </a>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <button className="btn" onClick={issue}>
+        签发新订阅
+      </button>
+      {subs.length === 0 ? (
+        <p className="muted">该用户还没有订阅 token。签发后 token 明文只显示一次。</p>
+      ) : (
+        <table className="table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>签发时间</th>
+              <th>最后访问</th>
+              <th>最后访问 UA</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {subs.map((s) => (
+              <tr key={s.id}>
+                <td>{s.id}</td>
+                <td>{fmtDate(s.created_at)}</td>
+                <td>{fmtDate(s.last_access_at)}</td>
+                <td className="muted">{s.last_user_agent ?? '—'}</td>
+                <td>
+                  <button className="btn btn-danger btn-sm" onClick={() => revoke(s.id)}>
+                    吊销
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      <p className="muted">列表里不展示 token 明文与哈希——明文只在签发当次出现，哈希永远不展示。吊销后该订阅地址立即返回 404。</p>
+    </section>
+  )
+}

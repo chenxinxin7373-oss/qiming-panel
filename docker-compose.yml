@@ -1,0 +1,38 @@
+# 启明 Qiming — 单机一体 Docker Compose（v0.1）
+# One command: `docker compose up -d`
+# qiming (Master + 同机 Agent) + xray-core, sharing ./data.
+#
+# 注意：入站端口是动态的（在管理页建入站时指定），Docker 桥接网络下
+# 每一个入站端口都必须在这里映射，否则宿主连不上。下面已按 README
+# 示例映射了 443；建了别的端口（例如 24443）的入站，就再加一行，
+# 然后 `docker compose up -d` 重新起容器。嫌麻烦可用 host 网络模式
+# （见下方注释掉的 network_mode），那样所有入站端口自动直通宿主。
+services:
+  qiming:
+    build: .
+    image: qiming-panel:latest
+    container_name: qiming
+    restart: unless-stopped
+    ports:
+      - "12889:12889"
+      # VLESS+REALITY 入站端口（README 示例用 443；按实际入站端口增改）：
+      - "443:443"
+      # - "24443:24443"
+    # 如需所有入站端口自动直通，删掉上面 ports，改用下面这行：
+    # network_mode: "host"
+    environment:
+      QIMING_ADDR: ":12889"
+      QIMING_DATA_DIR: "/app/data"
+      # Xray-core v26.11.9 is baked into the image (see Dockerfile).
+      QIMING_XRAY_BIN: "/usr/local/bin/xray"
+      QIMING_XRAY_CONFIG_DIR: "/app/data/xray"
+      # First-run admin (change after first login!):
+      QIMING_ADMIN_USER: "admin"
+      QIMING_ADMIN_PASSWORD: "change-me-on-first-run"
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:12889/api/v1/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5

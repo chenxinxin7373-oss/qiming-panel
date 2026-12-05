@@ -1,0 +1,459 @@
+import { useCallback, useEffect, useState } from 'react'
+import { api, AuthError } from '../api'
+import type { Plan, User } from '../types'
+import { GB, fmtDate, fmtGB, fromDatetimeLocal, toDatetimeLocal } from '../lib'
+import { ErrorBox, Loading, errText } from '../ui'
+
+export default function UsersPage({
+  onAuthError,
+  onSelectUser,
+}: {
+  onAuthError: () => void
+  onSelectUser: (id: number) => void
+}) {
+  const [users, setUsers] = useState<User[]>([])
+  const [plans, setPlans] = useState<Plan[]>([])
+  const [loading, setLoading] = useState(true)
+  const [err, setErr] = useState('')
+  const [notice, setNotice] = useState('')
+  const [showUserForm, setShowUserForm] = useState(false)
+  const [showPlanForm, setShowPlanForm] = useState(false)
+  const [userForm, setUserForm] = useState({ username: '', password: '', role: 'user', planId: '', expires: '', trafficGB: '100' })
+  const [userFormErr, setUserFormErr] = useState('')
+  const [planForm, setPlanForm] = useState({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '' })
+  const [planFormErr, setPlanFormErr] = useState('')
+  const [editing, setEditing] = useState<User | null>(null)
+  const [editForm, setEditForm] = useState({ status: 'active', planId: '', expires: '', trafficGB: '100' })
+  const [editErr, setEditErr] = useState('')
+  const [pwUser, setPwUser] = useState<User | null>(null)
+  const [pw, setPw] = useState('')
+  const [pwErr, setPwErr] = useState('')
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    setErr('')
+    try {
+      const [u, p] = await Promise.all([
+        api.get<User[]>('/api/v1/admin/users'),
+        api.get<Plan[]>('/api/v1/admin/plans'),
+      ])
+      setUsers(u)
+      setPlans(p)
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [onAuthError])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const planName = (id?: number | null) => plans.find((p) => p.id === id)?.name ?? '—'
+
+  async function submitUser(e: React.FormEvent) {
+    e.preventDefault()
+    if (userForm.password.length < 8) return setUserFormErr('密码至少 8 位')
+    if (!userForm.username.trim()) return setUserFormErr('用户名必填')
+    try {
+      await api.post<User>('/api/v1/admin/users', {
+        username: userForm.username.trim(),
+        password: userForm.password,
+        role: userForm.role,
+        plan_id: userForm.planId ? Number(userForm.planId) : undefined,
+        expires_at: fromDatetimeLocal(userForm.expires),
+        traffic_limit_bytes: Math.round(Number(userForm.trafficGB || 0) * GB),
+      })
+      setShowUserForm(false)
+      setUserForm({ username: '', password: '', role: 'user', planId: '', expires: '', trafficGB: '100' })
+      setNotice('用户已创建。')
+      await load()
+    } catch (err) {
+      if (err instanceof AuthError) return onAuthError()
+      setUserFormErr(errText(err))
+    }
+  }
+
+  async function submitPlan(e: React.FormEvent) {
+    e.preventDefault()
+    if (!planForm.name.trim()) return setPlanFormErr('套餐名必填')
+    try {
+      await api.post<Plan>('/api/v1/admin/plans', {
+        name: planForm.name.trim(),
+        traffic_limit_bytes: Math.round(Number(planForm.trafficGB || 0) * GB),
+        duration_days: Number(planForm.durationDays || 30),
+        node_group_id: planForm.nodeGroupId ? Number(planForm.nodeGroupId) : undefined,
+      })
+      setShowPlanForm(false)
+      setPlanForm({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '' })
+      setNotice('套餐已创建。')
+      await load()
+    } catch (err) {
+      if (err instanceof AuthError) return onAuthError()
+      setPlanFormErr(errText(err))
+    }
+  }
+
+  function startEdit(u: User) {
+    setEditing(u)
+    setEditForm({
+      status: u.status,
+      planId: u.plan_id ? String(u.plan_id) : '',
+      expires: toDatetimeLocal(u.expires_at),
+      trafficGB: String(Math.round((u.traffic_limit_bytes / GB) * 10) / 10),
+    })
+    setEditErr('')
+  }
+
+  async function submitEdit(e: React.FormEvent) {
+    e.preventDefault()
+    if (!editing) return
+    try {
+      await api.patch<User>(`/api/v1/admin/users/${editing.id}`, {
+        status: editForm.status,
+        plan_id: editForm.planId ? Number(editForm.planId) : null,
+        expires_at: fromDatetimeLocal(editForm.expires),
+        traffic_limit_bytes: Math.round(Number(editForm.trafficGB || 0) * GB),
+      })
+      setEditing(null)
+      setNotice('用户已更新。')
+      await load()
+    } catch (err) {
+      if (err instanceof AuthError) return onAuthError()
+      setEditErr(errText(err))
+    }
+  }
+
+  async function submitPassword(e: React.FormEvent) {
+    e.preventDefault()
+    if (!pwUser) return
+    if (pw.length < 8) return setPwErr('新密码至少 8 位')
+    try {
+      await api.post(`/api/v1/admin/users/${pwUser.id}/password`, { password: pw })
+      setPwUser(null)
+      setPw('')
+      setNotice(`用户 ${pwUser.username} 的密码已修改。`)
+    } catch (err) {
+      if (err instanceof AuthError) return onAuthError()
+      setPwErr(errText(err))
+    }
+  }
+
+  async function disableUser(u: User) {
+    if (
+      !window.confirm(
+        `停用用户 ${u.username}？停用后其 clients 会被禁用、订阅 token 会被吊销（级联），流量统计保留以备对账。`,
+      )
+    )
+      return
+    try {
+      await api.del(`/api/v1/admin/users/${u.id}`)
+      setNotice('用户已停用。')
+      await load()
+    } catch (err) {
+      if (err instanceof AuthError) return onAuthError()
+      setErr(errText(err))
+    }
+  }
+
+  async function enableUser(u: User) {
+    try {
+      await api.patch(`/api/v1/admin/users/${u.id}`, { status: 'active' })
+      await load()
+    } catch (err) {
+      if (err instanceof AuthError) return onAuthError()
+      setErr(errText(err))
+    }
+  }
+
+  if (loading) return <Loading />
+
+  return (
+    <section>
+      <div className="page-head">
+        <h2>用户与套餐</h2>
+        <div className="row">
+          <button className="btn" onClick={() => setShowUserForm((v) => !v)}>
+            {showUserForm ? '收起' : '新建用户'}
+          </button>
+          <button className="btn" onClick={() => setShowPlanForm((v) => !v)}>
+            {showPlanForm ? '收起' : '新建套餐'}
+          </button>
+        </div>
+      </div>
+      <ErrorBox msg={err} onClose={() => setErr('')} />
+      {notice && (
+        <div className="ok">
+          {notice} <button className="btn btn-ghost btn-sm" onClick={() => setNotice('')}>关闭</button>
+        </div>
+      )}
+
+      {showUserForm && (
+        <form className="card" onSubmit={submitUser}>
+          <h3>新建用户</h3>
+          <label className="field">
+            <span>用户名 *</span>
+            <input value={userForm.username} onChange={(e) => setUserForm({ ...userForm, username: e.target.value })} required />
+          </label>
+          <label className="field">
+            <span>密码 *（至少 8 位，只传一次，存的是 bcrypt 哈希）</span>
+            <input
+              type="password"
+              value={userForm.password}
+              onChange={(e) => setUserForm({ ...userForm, password: e.target.value })}
+              required
+            />
+          </label>
+          <div className="form-grid">
+            <label className="field">
+              <span>角色</span>
+              <select value={userForm.role} onChange={(e) => setUserForm({ ...userForm, role: e.target.value })}>
+                <option value="user">user</option>
+                <option value="admin">admin</option>
+              </select>
+            </label>
+            <label className="field">
+              <span>套餐</span>
+              <select value={userForm.planId} onChange={(e) => setUserForm({ ...userForm, planId: e.target.value })}>
+                <option value="">不绑定套餐</option>
+                {plans.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>到期时间</span>
+              <input
+                type="datetime-local"
+                value={userForm.expires}
+                onChange={(e) => setUserForm({ ...userForm, expires: e.target.value })}
+              />
+            </label>
+            <label className="field">
+              <span>流量上限（GB）</span>
+              <input
+                type="number"
+                min={0}
+                step="any"
+                value={userForm.trafficGB}
+                onChange={(e) => setUserForm({ ...userForm, trafficGB: e.target.value })}
+              />
+            </label>
+          </div>
+          <ErrorBox msg={userFormErr} />
+          <button className="btn" type="submit">创建用户</button>
+        </form>
+      )}
+
+      {showPlanForm && (
+        <form className="card" onSubmit={submitPlan}>
+          <h3>新建套餐</h3>
+          <div className="form-grid">
+            <label className="field">
+              <span>套餐名 *</span>
+              <input value={planForm.name} onChange={(e) => setPlanForm({ ...planForm, name: e.target.value })} required />
+            </label>
+            <label className="field">
+              <span>流量上限（GB）</span>
+              <input
+                type="number"
+                min={0}
+                step="any"
+                value={planForm.trafficGB}
+                onChange={(e) => setPlanForm({ ...planForm, trafficGB: e.target.value })}
+              />
+            </label>
+            <label className="field">
+              <span>时长（天）</span>
+              <input
+                type="number"
+                min={0}
+                value={planForm.durationDays}
+                onChange={(e) => setPlanForm({ ...planForm, durationDays: e.target.value })}
+              />
+            </label>
+            <label className="field">
+              <span>节点组 ID（可选）</span>
+              <input
+                type="number"
+                min={0}
+                value={planForm.nodeGroupId}
+                onChange={(e) => setPlanForm({ ...planForm, nodeGroupId: e.target.value })}
+              />
+            </label>
+          </div>
+          <ErrorBox msg={planFormErr} />
+          <button className="btn" type="submit">创建套餐</button>
+        </form>
+      )}
+
+      <h3>套餐</h3>
+      {plans.length === 0 ? (
+        <p className="muted">还没有套餐，先新建一个套餐，再建用户时绑定。</p>
+      ) : (
+        <table className="table">
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>流量上限</th>
+              <th>时长</th>
+              <th>节点组</th>
+            </tr>
+          </thead>
+          <tbody>
+            {plans.map((p) => (
+              <tr key={p.id}>
+                <td>{p.name}</td>
+                <td>{fmtGB(p.traffic_limit_bytes)}</td>
+                <td>{p.duration_days} 天</td>
+                <td>{p.node_group_id ?? '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+
+      <h3>用户</h3>
+      {users.length === 0 ? (
+        <p className="muted">还没有用户（除初始管理员外）。点右上角「新建用户」。</p>
+      ) : (
+        <table className="table">
+          <thead>
+            <tr>
+              <th>用户名</th>
+              <th>角色</th>
+              <th>状态</th>
+              <th>套餐</th>
+              <th>到期</th>
+              <th>流量上限</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {users.map((u) => (
+              <tr key={u.id}>
+                <td>
+                  <button className="link" onClick={() => onSelectUser(u.id)}>
+                    {u.username}
+                  </button>
+                </td>
+                <td>{u.role}</td>
+                <td>
+                  {u.status === 'active' ? (
+                    <span className="badge badge-ok">启用</span>
+                  ) : (
+                    <span className="badge badge-bad">{u.status}</span>
+                  )}
+                </td>
+                <td>{planName(u.plan_id)}</td>
+                <td>{fmtDate(u.expires_at)}</td>
+                <td>{fmtGB(u.traffic_limit_bytes)}</td>
+                <td className="row">
+                  <button className="btn btn-ghost btn-sm" onClick={() => onSelectUser(u.id)}>
+                    详情 / 订阅
+                  </button>
+                  <button className="btn btn-ghost btn-sm" onClick={() => startEdit(u)}>
+                    编辑
+                  </button>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      setPwUser(u)
+                      setPw('')
+                      setPwErr('')
+                    }}
+                  >
+                    改密码
+                  </button>
+                  {u.status === 'disabled' ? (
+                    <button className="btn btn-sm" onClick={() => enableUser(u)}>
+                      启用
+                    </button>
+                  ) : (
+                    <button className="btn btn-danger btn-sm" onClick={() => disableUser(u)}>
+                      停用
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+
+      {editing && (
+        <form className="card" onSubmit={submitEdit}>
+          <h3>编辑用户 {editing.username}</h3>
+          <div className="form-grid">
+            <label className="field">
+              <span>状态</span>
+              <select value={editForm.status} onChange={(e) => setEditForm({ ...editForm, status: e.target.value })}>
+                <option value="active">active（启用）</option>
+                <option value="disabled">disabled（停用）</option>
+                <option value="expired">expired（到期）</option>
+              </select>
+              <small>改成 disabled 会级联禁用其 clients、吊销其订阅 token。</small>
+            </label>
+            <label className="field">
+              <span>套餐</span>
+              <select value={editForm.planId} onChange={(e) => setEditForm({ ...editForm, planId: e.target.value })}>
+                <option value="">不绑定套餐</option>
+                {plans.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>到期时间</span>
+              <input
+                type="datetime-local"
+                value={editForm.expires}
+                onChange={(e) => setEditForm({ ...editForm, expires: e.target.value })}
+              />
+            </label>
+            <label className="field">
+              <span>流量上限（GB）</span>
+              <input
+                type="number"
+                min={0}
+                step="any"
+                value={editForm.trafficGB}
+                onChange={(e) => setEditForm({ ...editForm, trafficGB: e.target.value })}
+              />
+            </label>
+          </div>
+          <ErrorBox msg={editErr} />
+          <div className="row">
+            <button className="btn" type="submit">保存</button>
+            <button className="btn btn-ghost" type="button" onClick={() => setEditing(null)}>
+              取消
+            </button>
+          </div>
+        </form>
+      )}
+
+      {pwUser && (
+        <form className="card" onSubmit={submitPassword}>
+          <h3>改密码：{pwUser.username}</h3>
+          <label className="field">
+            <span>新密码（至少 8 位）</span>
+            <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} required />
+          </label>
+          <ErrorBox msg={pwErr} />
+          <div className="row">
+            <button className="btn" type="submit">修改密码</button>
+            <button className="btn btn-ghost" type="button" onClick={() => setPwUser(null)}>
+              取消
+            </button>
+          </div>
+        </form>
+      )}
+    </section>
+  )
+}

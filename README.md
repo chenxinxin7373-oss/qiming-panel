@@ -1,0 +1,224 @@
+# 启明 Qiming
+
+**启明 Qiming** — an open-source Xray server management and subscription panel, built from scratch.
+
+一个从零自研的开源 Xray 多服务器管理与订阅面板。Master-Agent 架构，Go + React，单二进制 + Docker 部署。v0.1 为单机一体（Master + 同机 Agent）；多服务器 Agent 形态是 v0.2 的事。
+
+> **Qiming** (启明, "morning star") is a from-scratch, open-source panel for managing Xray-core servers and generating client subscriptions (Clash / SingBox / generic links). It is **not** a fork of any existing panel.
+
+## v0.1 范围
+
+- 单机一体部署：Master + 同机 Agent
+- VLESS + REALITY（含 Vision）入站全生命周期：生成、校验、下发、回滚
+- 用户 + 套餐 + 流量统计与超限停用
+- 订阅：Clash YAML、SingBox JSON、通用 `vless://` 链接
+- SQLite（默认）/ PostgreSQL（可选），Docker 一键部署
+
+v0.2 起：多机 Agent 正式形态、ACME 证书管理、探针、更多协议（Trojan / Shadowsocks / VMess）与订阅格式。见 `docs/adr/ADR-001.md` 与架构文档。
+
+## 快速开始
+
+```bash
+# 1. 构建（需要 Go 1.23+、Node 20+；CGO 需 gcc）
+make build
+
+# 2. 运行
+./bin/qiming -addr :12889 -data-dir ./data
+# 打开 http://127.0.0.1:12889/ ，健康检查：/api/v1/health
+```
+
+### 首次启动：初始管理员
+
+首次启动时若尚无管理员，Master 会创建一个初始管理员：用户名默认为 `admin`，
+密码为随机生成、**只在启动日志里打印一次**（`FIRST RUN: initial admin "admin" created with password ...`），
+登录后请立即改密码（用户详情页或 `POST /api/v1/admin/users/{id}/password`）。
+也可以在首次启动前用环境变量预设：`QIMING_ADMIN_USER` / `QIMING_ADMIN_PASSWORD`
+（`docker-compose.yml` 与 `.env.example` 里的 `change-me-on-first-run` 只是占位，部署前务必改掉）。
+面板默认监听 `12889` 端口；**不要把 12889 直接暴露到公网**，只放行自己的 IP 或走 SSH 隧道。
+
+Docker：
+
+```bash
+# Xray-core v26.11.9 已由 Dockerfile 在构建时从官方 release 下载并校验 SHA-256
+docker compose up -d
+```
+
+Xray-core 版本：**v26.11.9**（XTLS/Xray-core，2026-11-09），见 `.tools/xray/README.md`
+（SHA-256 校验、下载地址）。本地开发取二进制：`.tools/xray/install.sh`。
+
+详细步骤见 [RUNBOOK.md](RUNBOOK.md)。
+
+## 前端管理页（v0.1）
+
+打开 http://127.0.0.1:12889/ ，用初始管理员登录（首次启动见启动日志或 `QIMING_ADMIN_USER` / `QIMING_ADMIN_PASSWORD`），进入管理页：
+
+- **登录页**：用户名 / 密码，`POST /api/v1/login`，会话是 HttpOnly cookie（`qiming_session`）；未登录访问管理页自动回登录页；退出调用 `POST /api/v1/logout`，服务端会话真正删除。
+- **入站管理**：列表（协议、端口、config_version、sync_status——pending 显示“待下发到 Xray”，syncing 显示“下发中…”，failed 显示失败原因 + “重试下发”按钮）、新建（仅 VLESS + REALITY，前端先校验 JSON 与 REALITY 公钥/SNI，缺失会提示）、编辑（保存后 version+1、自动下发）、停用、节点开关、每行“立即下发”按钮（手动触发一次下发）。入站是节点的唯一事实来源，没有单独创建节点的入口。入站变 pending 后约 1 秒内自动下发，列表每 2 秒静默刷新直到状态落定（synced/failed），无需手动轮询。
+- **用户与套餐**：用户列表与创建（密码至少 8 位）、改状态/套餐/到期/流量、改密码、停用（级联禁用 clients、吊销订阅）；重新启用会恢复 grants（订阅 token 不恢复，需重新签发）。套餐列表与创建。列表里永远不出现 `password_hash`。
+- **用户详情 / 订阅**：开通入站（生成 UUID，重复开通 409）、签发订阅（token 明文**只显示一次**，带复制按钮和 Clash / SingBox / 通用链接三个地址）、吊销（吊销后订阅地址立即 404）。订阅列表只含元数据，明文与哈希都不展示。
+
+前端是 React 18 + Vite 5 + TypeScript，不用重型组件库（原生 CSS + system-ui），构建产物由 Go embed 进 `qiming` 二进制。
+
+## 管理 API（写接口，v0.1）
+
+全部写接口仅管理员可用（`RequireAdmin`），每次写操作都落 `audit_logs`。
+先登录拿到会话 cookie（`qiming_session`），再按顺序调用：
+
+```bash
+BASE=http://127.0.0.1:12889
+curl -s -c cookies.txt -X POST $BASE/api/v1/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"<初始管理员密码>"}'
+
+# 1. 创建套餐
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/plans \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"月卡","traffic_limit_bytes":107374182400,"duration_days":30}'
+
+# 2. 创建用户（密码只传明文一次，存的是 bcrypt 哈希；响应里没有 password_hash）
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"alice","password":"AlicePass123","role":"user","plan_id":1,"expires_at":"2030-01-01T00:00:00Z","traffic_limit_bytes":107374182400}'
+
+# 3. 创建入站：v0.1 只接受 VLESS + REALITY（含 Vision），其他协议 400
+#    REALITY 密钥对必须用 `xray x25519` 生成，下例的 AAAA…/AbCd… 只是占位；
+#    shortId 必填（Xray 要求非空 shortIds）
+#    创建后 config_version=1、sync_status=pending，并自动同步创建同名节点；
+#    约 1 秒后 Master 自动下发到本机 Xray（见下节「自动下发」），无需再跑命令
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/inbounds \
+  -H 'Content-Type: application/json' \
+  -d '{"server_id":1,"protocol":"vless","port":443,"name":"启明-香港-01",
+       "settings":{"clients":[],"decryption":"none"},
+       "stream_settings":{"network":"tcp","security":"reality",
+         "realitySettings":{"dest":"www.example.com:443","serverNames":["www.example.com"],
+           "privateKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+           "publicKey":"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",
+           "shortId":"a1b2c3d4","fingerprint":"chrome"}}}'
+
+# 4. 给用户开通该入站（生成 UUID 凭据，重复开通 409）
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users/2/clients \
+  -H 'Content-Type: application/json' -d '{"inbound_id":1}'
+
+# 5. 签发订阅 token：明文只在本次响应里返回一次，库里只存 SHA-256 哈希
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users/2/subscriptions \
+  -H 'Content-Type: application/json' -d '{}'
+# 用返回的 token 拉订阅：
+curl -s "$BASE/sub/<token>?client=clash"
+
+# 吊销订阅：POST /api/v1/admin/subscriptions/<id>/revoke
+```
+
+配套接口：`PATCH /api/v1/admin/users/{id}`（仅 status / plan_id / expires_at / traffic_limit_bytes）、
+`POST /api/v1/admin/users/{id}/password`（改密码）、
+`PATCH /api/v1/admin/inbounds/{id}`（改配置会重新校验，config_version+1、sync_status 回 pending）、
+`POST /api/v1/admin/nodes/{id}/toggle` 与 `PATCH /api/v1/admin/nodes/{id}`（节点只改 enabled / sort / name，不提供直接创建节点的接口）、
+`DELETE /api/v1/admin/users/{id}` 与 `DELETE /api/v1/admin/inbounds/{id}`（均为停用/禁用，不物理删除）。
+下发相关：`GET /api/v1/admin/inbounds/{id}/desired-config`（期望配置，入站 + 全部有效
+clients 合并生成）、`POST /api/v1/admin/inbounds/{id}/sync-status`（`synced`/`failed`，
+走审计日志）、`POST /api/v1/admin/inbounds/{id}/apply`（手动一键下发，成功返回下发后
+的入站；期望配置无法构建时 409，下发失败 500，失败原因写进 `sync_detail`）。
+零 client 不再 409（见下节「零有效 client 时下发空配置」）。开通/停用 client、
+改入站、停用用户、改用户状态/到期/流量上限都会让入站 config_version+1、
+sync_status 回 pending，并触发自动下发。
+
+## 自动下发（v0.1，同机）
+
+默认开启：入站因任何写操作变 pending 后（建入站、改入站、开通/停用 client、
+停用用户、节点开关），Master 内自动下发器在约 1 秒后下发一次；1 秒内的连续多次
+写操作防抖合并为一次（只下发最新版），不会每次写都重启一次 Xray。下发流程复用
+既有能力：取期望配置 → `xray -test` 校验 → 备份 → 写入 → 优雅重启 Xray 进程 →
+TCP 探活 → 成功置 `synced`，失败置 `failed` 并把原因写进 `sync_detail`（入站页
+可见），live 配置自动回滚。失败带退避重试（初试 + 最多 3 次重试，间隔 2s/5s/10s），
+重试耗尽停在 `failed` 等人工处理，不会无限重启。同一入站同一时间只允许一次下发；
+下发开始时记录 `config_version`，完成时只回写该版本的 `sync_status`——下发期间
+又有新写操作把版本顶上去，本次成功也不会把新 pending 误标成 synced，新版本会
+重新触发一次下发。停用入站会下发一份空配置（无监听），让 Xray 停止服务该入站。
+
+### 零有效 client 时下发空配置（ADR-003）
+
+停用最后一名有效用户（或全部 client 过期/超限/被停用）后，期望配置不是
+报错，而是空配置并正常下发：
+
+```json
+{"log": {"loglevel": "warning"}, "inbounds": [], "outbounds": [{"protocol": "freedom"}]}
+```
+
+下发后 Xray 不再监听该入站端口，已停用用户的握手失败——停用真正生效；
+再次开通 client 后自动下发恢复正常配置并回到 `synced`。`desired-config`
+对零 client 返回 200 + `"empty": true`，`/apply` 返回 200 `synced`，只有
+真正无法构建配置时（settings / stream_settings 解析失败、不支持的协议）
+才返回 409。成功下发空配置后 `sync_status` 仍是 `synced`，但 `sync_detail`
+写 `empty: no active clients - inbound stopped (empty config applied)`，
+入站页显示「无有效用户，已停服」而不是失败。重新启用用户时会恢复其
+grants（与停用时禁用 grants 对称），但停用时已吊销的订阅 token 不恢复，
+需要重新签发。
+
+> **限制（v0.1 单入站假设）**：live 配置是整文件覆盖，只含一个入站。
+> 空配置下发会停掉当前 live 文件里的那个入站；如果库里还有第二个启用且
+> 有有效 client 的入站，它不会被合并进来（多入站合并下发是 v0.2 的事）。
+> v0.1 下不要依赖多入站场景。
+
+- 开关：`QIMING_AUTO_APPLY=false` 关闭自动触发（手动下发仍可用）；默认开启。
+  关闭后重启也不会自动恢复 Xray——重启后需对每个入站手动下发一次（见
+  RUNBOOK「重启后恢复服务」），启动日志会明确警告。
+- 启动时若 Xray 二进制缺失，启动日志会明确警告，`GET /api/v1/health` 返回
+  `{"status":"degraded","auto_apply":"error: xray binary ... not found"}`，不会
+  静默堆积 pending。
+
+### 重启后恢复服务（ADR-004）
+
+Master 重启时启动扫描会对**所有**入站做一次 ensure，而不只扫 pending：
+已 synced 的入站若 Xray 进程已死、或 live 配置与期望配置不一致，会按当前
+`config_version` 重新下发一次（不 bump 版本、不闪烁）；已在 sync（live
+配置与期望配置逐字节一致且 Xray 正在运行）的入站跳过，不会无故重启 Xray。
+零 client / 已停用的入站重启后仍停服（live 文件若残留旧配置会被纠正为空
+配置）。`GET /api/v1/health` 新增 `xray` 字段（`running` / `stopped`）：
+任一应服务的入站（已启用、已 synced、非空配置）存在而 Xray 未运行时，
+`status` 为 `degraded`。验证见 `scripts/e2e-restart.sh`（杀 Master+Xray
+后重启，约 3 秒恢复监听、版本不变、live 配置逐字节不变）。
+- `syncing` 是瞬态内存状态（列表接口叠加显示），不落库；`sync_status` 落库的
+  只有 pending/synced/failed，`sync_detail` 是最近一次下发失败的原因——
+  成功下发空配置时例外，`sync_detail` 以 `empty:` 开头，含义是“已同步，
+  但因无有效 client 而停服”（ADR-003），不是失败。
+- 每次下发（自动/手动）都记审计日志（`inbound.auto_apply` / `inbound.apply`）
+  与一条 Master 日志（`auto-apply: inbound <id> config_version=<v> <status>`）。
+- 手动下发仍可用 `qiming-agent -apply`（见 RUNBOOK.md），两者共用同一份 live
+  配置与备份目录；多机下发、ACME、探针页是 v0.2 的事。
+
+> 注意：订阅里节点的 `server` 取自服务器的 `address` 字段（migration 003）。
+> 启动时请用 `QIMING_SERVER_ADDRESS`（或兼容的 `QIMING_SERVER_NAME`）设成可拨号的
+> 域名/IP（如 `example.com`）；`name` 只是展示名，不再当地址用。
+
+## 合规提示
+
+本项目定位为**自用与学习性质**的服务器管理工具。使用者应遵守所在地法律法规，维护者不对部署者的使用行为负责。**本项目不内置、不分发任何节点资源、不提供任何代理服务**，节点需由部署者自行拥有并配置。
+
+This project is a self-hosted server-management tool for learning and personal use. Users must comply with local laws. It ships no proxy nodes and distributes no node resources.
+
+## 架构
+
+详见 `docs/adr/ADR-001.md`（架构决策）与各 ADR（`docs/adr/`）。
+
+- `cmd/master` — 主控入口，产物 `qiming`，默认端口 `12889`
+- `cmd/agent` — Agent 入口，产物 `qiming-agent`（v0.1 同机模式：`-apply` 手动下发期望配置，管理 Xray 进程、探活、回滚；日常下发已由 Master 自动下发器接管）
+- `internal/api` — REST `/api/v1/` 与订阅 `/sub/`（鉴权分开）；`sync.go` 是同机自动下发器（防抖、重试、版本守卫、手动 `/apply` 端点）
+- `internal/core` — 用户 / 套餐 / 节点 / 流量领域逻辑
+- `internal/sub` — 订阅中间模型 + Clash / SingBox / 通用链接 renderer
+- `internal/xrayconf` — VLESS+REALITY 期望配置生成（合并全部有效 clients）、`xray -test` 校验、备份（最近 5 份）、回滚、Xray 进程管理与 TCP 探活
+- `.tools/xray/` — Xray-core v26.11.9 二进制（gitignored）+ `install.sh` / `README.md`（下载与 SHA-256 校验）
+- `internal/agentproto` — Master-Agent 协议（指令 ID、配置版本、幂等、Token 鉴权）
+- `internal/store` — 仓储接口 + SQLite 实现 + 版本化 migration（10 张核心表）
+- `internal/cert`、`internal/probe` — v0.2 占位（接口 + TODO）
+- `web/` — React + Vite + TypeScript，构建产物由 Go embed 嵌入
+
+## 安全要点
+
+- 所有按 ID 访问用户资源的接口强制归属校验（`internal/api/middleware.go`）
+- 订阅 token 高熵随机、**只存哈希**，明文仅生成时展示一次
+- 密码用 bcrypt 哈希（架构文档：argon2id / bcrypt）
+- 配置下发先由 Xray 自身校验，失败不触碰现行配置；探活失败自动回滚
+- 自动下发带退避重试（初试 + 最多 3 次）且版本守卫：重试耗尽停在 failed，不无限重启；下发期间的新写操作不会被旧下发误标 synced
+
+## 许可证
+
+Apache License 2.0 — 见 [LICENSE](LICENSE)。

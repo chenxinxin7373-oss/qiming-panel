@@ -1,0 +1,164 @@
+// Package core holds the domain types and services for Qiming.
+// It has no dependency on storage or HTTP: store and api depend on it,
+// never the other way round (see ADR-001 §4 module rules).
+package core
+
+import "time"
+
+// Role is the two-level role model from the architecture doc §4.
+type Role string
+
+const (
+	RoleAdmin Role = "admin"
+	RoleUser  Role = "user"
+)
+
+// Status is the soft-delete / enable model: users are deactivated, never
+// physically deleted (ADR-001 §6).
+type Status string
+
+const (
+	StatusActive   Status = "active"
+	StatusDisabled Status = "disabled"
+	StatusExpired  Status = "expired"
+)
+
+// User — users table. traffic_limit_bytes is the plan-derived quota in
+// effect for this user; expires_at is the package expiry.
+type User struct {
+	ID                int64      `json:"id"`
+	Username          string     `json:"username"`
+	PasswordHash      string     `json:"-"`
+	Role              Role       `json:"role"`
+	Status            Status     `json:"status"`
+	PlanID            *int64     `json:"plan_id,omitempty"`
+	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
+	TrafficLimitBytes int64      `json:"traffic_limit_bytes"`
+	TrafficResetDay   int        `json:"traffic_reset_day"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+// Plan — plans table. price_note is a note only; the open-source edition
+// does no payment (architecture doc §6).
+type Plan struct {
+	ID                int64     `json:"id"`
+	Name              string    `json:"name"`
+	TrafficLimitBytes int64     `json:"traffic_limit_bytes"`
+	DurationDays      int       `json:"duration_days"`
+	NodeGroupID       *int64    `json:"node_group_id,omitempty"`
+	PriceNote         string    `json:"price_note,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+// Server — servers table. AgentTokenHash stores only the hash of the
+// per-server agent token (one server's leak must not affect others).
+// Address is the dialable hostname/IP used in subscriptions; Name is
+// only a display label and must never be used as the dial address
+// (migration 003).
+type Server struct {
+	ID             int64      `json:"id"`
+	Name           string     `json:"name"`
+	Address        string     `json:"address"`
+	AgentTokenHash string     `json:"-"`
+	AgentVersion   string     `json:"agent_version,omitempty"`
+	LastSeenAt     *time.Time `json:"last_seen_at,omitempty"`
+	Status         string     `json:"status"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
+// Inbound — inbounds table. Settings / StreamSettings are JSON blobs
+// validated by xrayconf before they ever reach Xray.
+// Enabled is the soft-delete flag (migration 002): a disabled inbound is
+// excluded from subscriptions and from the desired config; it is never
+// physically deleted (doc §6).
+type Inbound struct {
+	ID             int64     `json:"id"`
+	ServerID       int64     `json:"server_id"`
+	Protocol       string    `json:"protocol"` // v0.1: only "vless"
+	Port           int       `json:"port"`
+	Settings       string    `json:"settings"`        // JSON
+	StreamSettings string    `json:"stream_settings"` // JSON
+	ConfigVersion  int64     `json:"config_version"`
+	SyncStatus     string    `json:"sync_status"`           // pending | syncing | synced | failed
+	SyncDetail     string    `json:"sync_detail,omitempty"` // last apply failure, '' on success
+	Enabled        bool      `json:"enabled"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// Node — nodes table. The inbound is the single source of truth for
+// protocol parameters; a node only carries the subscription-facing
+// display model and must never duplicate protocol params (doc §4).
+type Node struct {
+	ID        int64     `json:"id"`
+	InboundID int64     `json:"inbound_id"`
+	Name      string    `json:"name"`
+	GroupID   *int64    `json:"group_id,omitempty"`
+	Enabled   bool      `json:"enabled"`
+	Sort      int       `json:"sort"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Client — clients table: the grant of a user on an inbound.
+// Traffic attribution is by (user_id, inbound_id) through this row.
+type Client struct {
+	ID        int64     `json:"id"`
+	UserID    int64     `json:"user_id"`
+	InboundID int64     `json:"inbound_id"`
+	UUID      string    `json:"uuid"`
+	Enabled   bool      `json:"enabled"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// TrafficStat — traffic_stats table: daily per-user, per-node aggregates.
+// Agent reports land as raw rows first, then aggregate by day (doc §6).
+type TrafficStat struct {
+	ID        int64     `json:"id"`
+	UserID    int64     `json:"user_id"`
+	NodeID    int64     `json:"node_id"`
+	Date      string    `json:"date"` // YYYY-MM-DD
+	UpBytes   int64     `json:"up_bytes"`
+	DownBytes int64     `json:"down_bytes"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Subscription — subscriptions table. TokenHash only; the plaintext token
+// is shown exactly once at creation time.
+type Subscription struct {
+	ID            int64      `json:"id"`
+	UserID        int64      `json:"user_id"`
+	TokenHash     string     `json:"-"`
+	LastAccessAt  *time.Time `json:"last_access_at,omitempty"`
+	LastUserAgent string     `json:"last_user_agent,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+// Certificate — certificates table. v0.2 only (ACME); kept in the schema
+// from day one so v0.2 does not need a reshaping migration.
+type Certificate struct {
+	ID        int64      `json:"id"`
+	Domain    string     `json:"domain"`
+	Issuer    string     `json:"issuer,omitempty"`
+	NotAfter  *time.Time `json:"not_after,omitempty"`
+	ServerIDs string     `json:"server_ids"` // JSON array of server ids
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
+}
+
+// AuditLog — audit_logs table. Config changes and permission-sensitive
+// operations must land here; ordinary users cannot see or delete them.
+type AuditLog struct {
+	ID          int64     `json:"id"`
+	ActorUserID *int64    `json:"actor_user_id,omitempty"`
+	Action      string    `json:"action"`
+	Target      string    `json:"target,omitempty"`
+	Detail      string    `json:"detail,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+}

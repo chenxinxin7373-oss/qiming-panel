@@ -1,0 +1,450 @@
+// Package api implements the HTTP layer: REST under /api/v1/ and
+// subscriptions under /sub/, with different auth (ADR-001 §4).
+// Admin routes and user routes use separate middleware by design.
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/hayashi/qiming-panel/internal/core"
+	"github.com/hayashi/qiming-panel/internal/store"
+	"github.com/hayashi/qiming-panel/internal/sub"
+)
+
+// Server wires the store to HTTP handlers.
+type Server struct {
+	Store   store.Store
+	Version string
+	// loginLimiter throttles /api/v1/login; subLimiter throttles /sub/.
+	loginLimiter *limiter
+	subLimiter   *limiter
+	// syncer is the same-machine auto-applier (internal/api/sync.go).
+	// Nil means auto-apply was never configured: Notify is a no-op and
+	// only the manual /apply endpoint (which needs a syncer too) is
+	// unavailable — handlers must check before calling it.
+	syncer *AutoApplier
+	// autoApplyNote is the health-report line for the applier
+	// ("enabled" / "disabled" / "error: ..."), set by ConfigureAutoApply.
+	autoApplyNote string
+}
+
+// NewServer builds the API server. Version is the build version string.
+func NewServer(st store.Store, version string) *Server {
+	return &Server{
+		Store:         st,
+		Version:       version,
+		loginLimiter:  newLimiter(10, time.Minute),
+		subLimiter:    newLimiter(60, time.Minute),
+		autoApplyNote: "disabled",
+	}
+}
+
+// ConfigureAutoApply installs the same-machine auto-applier. It does
+// not start anything; call StartAutoApply after the store is ready.
+// When cfg.Enabled is false only the manual /apply endpoint works.
+func (s *Server) ConfigureAutoApply(cfg AutoApplyConfig) {
+	s.syncer = NewAutoApplier(s.Store, s.desiredConfigForInbound, cfg)
+	s.autoApplyNote = s.syncer.State()
+}
+
+// StartAutoApply picks up inbounds left pending by an earlier run.
+// No-op when auto-apply was never configured.
+func (s *Server) StartAutoApply() error {
+	if s.syncer == nil {
+		return nil
+	}
+	if err := s.syncer.Start(context.Background()); err != nil {
+		return err
+	}
+	return nil
+}
+
+// StopAutoApply cancels pending debounce timers (tests / shutdown).
+func (s *Server) StopAutoApply() {
+	if s.syncer != nil {
+		s.syncer.Stop()
+	}
+}
+
+// notifyApply schedules an auto-apply for id after the debounce window.
+// Nil-safe: with no syncer configured it does nothing, so the existing
+// write handlers keep working unchanged in tests that never configure it.
+func (s *Server) notifyApply(id int64) {
+	if s.syncer != nil {
+		s.syncer.Notify(id)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// Handler returns the full mux: public health/version, /api/v1/ (session
+// auth) and /sub/ (token auth, separate middleware).
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("GET /api/v1/version", s.handleVersion)
+	mux.Handle("POST /api/v1/login", s.loginLimiter.middleware(http.HandlerFunc(s.handleLogin)))
+	mux.Handle("POST /api/v1/logout", s.AuthMiddleware(http.HandlerFunc(s.handleLogout)))
+
+	// Admin routes.
+	admin := http.NewServeMux()
+	admin.HandleFunc("GET /users", s.handleListUsers)
+	admin.HandleFunc("POST /users", s.handleCreateUser)
+	admin.HandleFunc("GET /users/{id}/clients", s.handleListUserClients)
+	admin.HandleFunc("GET /users/{id}/subscriptions", s.handleListUserSubscriptions)
+	admin.HandleFunc("GET /inbounds/{id}/nodes", s.handleListInboundNodes)
+	admin.HandleFunc("GET /plans", s.handleListPlans)
+	admin.HandleFunc("POST /plans", s.handleCreatePlan)
+	admin.HandleFunc("GET /inbounds", s.handleListInbounds)
+	admin.HandleFunc("POST /inbounds", s.handleCreateInbound)
+	admin.HandleFunc("GET /inbounds/{id}/desired-config", s.handleDesiredConfig)
+	admin.HandleFunc("POST /inbounds/{id}/sync-status", s.handleSyncStatus)
+	admin.HandleFunc("POST /inbounds/{id}/apply", s.handleApplyInbound)
+	admin.HandleFunc("POST /users/{id}/clients", s.handleCreateClient)
+	admin.HandleFunc("POST /users/{id}/subscriptions", s.handleIssueSubscription)
+	admin.HandleFunc("POST /users/{id}/password", s.handleChangePassword)
+	admin.HandleFunc("POST /subscriptions/{id}/revoke", s.handleRevokeSubscription)
+	admin.HandleFunc("POST /nodes/{id}/toggle", s.handleToggleNode)
+	admin.HandleFunc("PATCH /users/{id}", s.handlePatchUser)
+	admin.HandleFunc("PATCH /inbounds/{id}", s.handlePatchInbound)
+	admin.HandleFunc("PATCH /nodes/{id}", s.handlePatchNode)
+	admin.HandleFunc("DELETE /users/{id}", s.handleDeleteUser)
+	admin.HandleFunc("DELETE /inbounds/{id}", s.handleDeleteInbound)
+	mux.Handle("/api/v1/admin/", http.StripPrefix("/api/v1/admin",
+		s.AuthMiddleware(RequireAdmin(admin))))
+
+	// User routes — ownership enforced per resource (see middleware.go).
+	// The pattern must live on this mux, not on a nested mux: a nested
+	// mux only populates PathValue("id") after it matches, i.e. after
+	// RequireOwnership has already run — so a nested registration made
+	// every ordinary-user request 404. Registering here lets the mux
+	// match first, then the middleware reads the id.
+	mux.Handle("GET /api/v1/users/{id}",
+		s.AuthMiddleware(RequireOwnership("id", http.HandlerFunc(s.handleGetUser))))
+
+	// Subscription endpoints: token auth only, never session auth.
+	mux.Handle("GET /sub/{token}", s.subLimiter.middleware(http.HandlerFunc(s.handleSubscription)))
+
+	return mux
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	status := "ok"
+	if s.syncer != nil && s.syncer.enabled && s.autoApplyNote != "enabled" {
+		// Auto-apply is on but cannot run (e.g. the xray binary is
+		// missing): say so loudly instead of silently piling up
+		// pending inbounds. Still HTTP 200 — health is a status
+		// report, and load balancers / the e2e script treat any 2xx
+		// as "the Master is up".
+		status = "degraded"
+	}
+	resp := map[string]any{
+		"status": status, "auto_apply": s.autoApplyNote,
+	}
+	if s.syncer != nil {
+		// ADR-004: report the Xray process state, and degrade when
+		// an inbound should be served but Xray is down (the
+		// restart-outage symptom) — even if the Master itself is
+		// fine. Disabled / zero-client (empty:) inbounds are
+		// stopped by design and do not count.
+		if s.syncer.XrayRunning() {
+			resp["xray"] = "running"
+		} else {
+			resp["xray"] = "stopped"
+			if s.xrayDownWhileServing(r.Context()) {
+				status = "degraded"
+				resp["status"] = status
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// xrayDownWhileServing reports whether any inbound should currently
+// be served (enabled, synced, non-empty desired state) while the
+// managed Xray process is not running.
+func (s *Server) xrayDownWhileServing(ctx context.Context) bool {
+	if s.syncer == nil || s.syncer.XrayRunning() {
+		return false
+	}
+	servers, err := s.Store.ListServers(ctx)
+	if err != nil {
+		return false
+	}
+	for _, sv := range servers {
+		inbounds, err := s.Store.ListInboundsByServer(ctx, sv.ID)
+		if err != nil {
+			continue
+		}
+		for _, in := range inbounds {
+			if in.Enabled && in.SyncStatus == "synced" && !strings.HasPrefix(in.SyncDetail, "empty:") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"version": s.Version, "name": "qiming"})
+}
+
+// --- login ---
+
+type loginRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var req loginRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	u, err := s.Store.GetUserByUsername(r.Context(), req.Username)
+	if err != nil || u == nil || !CheckPassword(u.PasswordHash, req.Password) {
+		// Same response whether the user exists or the password is wrong.
+		http.Error(w, "invalid credentials", http.StatusUnauthorized)
+		return
+	}
+	if u.Status != core.StatusActive {
+		http.Error(w, "account disabled", http.StatusForbidden)
+		return
+	}
+	token, err := NewSessionToken()
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	sessionsMu.Lock()
+	sessions[token] = Session{UserID: u.ID, ExpiresAt: time.Now().Add(24 * time.Hour)}
+	sessionsMu.Unlock()
+	http.SetCookie(w, &http.Cookie{
+		Name:     "qiming_session",
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   false, // TODO: set Secure=true when served behind HTTPS (doc §8).
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   86400,
+	})
+	_ = s.Store.AppendAudit(r.Context(), &core.AuditLog{
+		ActorUserID: &u.ID, Action: "login", Target: u.Username,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"user_id": u.ID, "username": u.Username, "role": u.Role})
+}
+
+// --- admin handlers (read-only in the v0.1 skeleton) ---
+
+func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := s.Store.ListUsers(r.Context())
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, users)
+}
+
+func (s *Server) handleListPlans(w http.ResponseWriter, r *http.Request) {
+	plans, err := s.Store.ListPlans(r.Context())
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, plans)
+}
+
+func (s *Server) handleListInbounds(w http.ResponseWriter, r *http.Request) {
+	// v0.1 single-machine: server 1 is the local server (created on boot
+	// if missing — see cmd/master). TODO: ?server_id= filter.
+	inbounds, err := s.Store.ListInboundsByServer(r.Context(), 1)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	// "syncing" is transient: the applier tracks in-flight applies in
+	// memory and this overlays it, so the UI sees an apply in progress
+	// without the value ever being persisted (see AutoApplier).
+	if s.syncer != nil {
+		for i := range inbounds {
+			if s.syncer.IsApplying(inbounds[i].ID) {
+				inbounds[i].SyncStatus = "syncing"
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, inbounds)
+}
+
+// --- user handlers ---
+
+func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request) {
+	// Ownership was already enforced by RequireOwnership("id").
+	var id int64
+	if _, err := fmt.Sscanf(r.PathValue("id"), "%d", &id); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	u, err := s.Store.GetUserByID(r.Context(), id)
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, http.StatusOK, u)
+}
+
+// --- subscription ---
+
+// handleSubscription serves /sub/{token}?client=clash|singbox|links.
+// Flow (doc §7): hash token -> load subscription -> load user, reject
+// expired/disabled -> filter nodes by plan -> build intermediate model ->
+// render. The renderer never sees the token or the user.
+func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
+	token := r.PathValue("token")
+	subRec, err := s.Store.GetSubscriptionByTokenHash(r.Context(), HashToken(token))
+	if err != nil || subRec == nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	u, err := s.Store.GetUserByID(r.Context(), subRec.UserID)
+	if err != nil || u == nil || u.Status != core.StatusActive || core.IsExpired(*u, time.Now()) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	// Traffic quota: over-limit users get an empty subscription, not an
+	// error (clients then show no nodes instead of a confusing 403).
+	up, down, _ := s.Store.SumTrafficByUser(r.Context(), u.ID, time.Now().AddDate(0, 0, -30))
+	nodes, err := s.buildSubNodes(r.Context(), u)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if core.IsOverLimit(*u, up, down) {
+		nodes = nil
+	}
+	_ = s.Store.TouchSubscription(r.Context(), subRec.ID, r.UserAgent())
+
+	client := r.URL.Query().Get("client")
+	switch client {
+	case "singbox":
+		out, err := sub.RenderSingBox(nodes)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = w.Write(out)
+	case "links":
+		out, err := sub.RenderLinks(nodes)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(out))
+	default: // clash is the default
+		out, err := sub.RenderClash(nodes)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+		_, _ = w.Write([]byte(out))
+	}
+}
+
+// buildSubNodes assembles the intermediate model from the user's clients
+// + inbounds. The inbound is the single source of truth (doc §4).
+func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, error) {
+	clients, err := s.Store.ListClientsByUser(ctx, u.ID)
+	if err != nil {
+		return nil, err
+	}
+	nodes, err := s.Store.ListNodesForUser(ctx, u.ID)
+	if err != nil {
+		return nil, err
+	}
+	nameByInbound := map[int64]string{}
+	for _, n := range nodes {
+		nameByInbound[n.InboundID] = n.Name
+	}
+	var out []sub.Node
+	for _, c := range clients {
+		if !c.Enabled {
+			continue
+		}
+		in, err := s.Store.GetInboundByID(ctx, c.InboundID)
+		if err != nil || in == nil || in.Protocol != "vless" || !in.Enabled {
+			continue
+		}
+		var settings struct {
+			Clients []struct {
+				ID   string `json:"id"`
+				Flow string `json:"flow"`
+			} `json:"clients"`
+		}
+		var stream struct {
+			Network  string `json:"network"`
+			Security string `json:"security"`
+			Reality  struct {
+				Dest        string   `json:"dest"`
+				ServerNames []string `json:"serverNames"`
+				PublicKey   string   `json:"publicKey"`
+				ShortID     string   `json:"shortId"`
+				Fingerprint string   `json:"fingerprint"`
+			} `json:"realitySettings"`
+		}
+		if err := json.Unmarshal([]byte(in.Settings), &settings); err != nil {
+			continue
+		}
+		if err := json.Unmarshal([]byte(in.StreamSettings), &stream); err != nil {
+			continue
+		}
+		flow := "xtls-rprx-vision"
+		for _, cl := range settings.Clients {
+			if cl.ID == c.UUID && cl.Flow != "" {
+				flow = cl.Flow
+			}
+		}
+		sni := ""
+		if len(stream.Reality.ServerNames) > 0 {
+			sni = stream.Reality.ServerNames[0]
+		}
+		name := nameByInbound[in.ID]
+		if name == "" {
+			name = fmt.Sprintf("qiming-%d", in.Port)
+		}
+		// The server address comes from servers.address (migration 003).
+		// Name is only a display label; DialAddress keeps the legacy
+		// fallback for rows whose address was never backfilled.
+		address := ""
+		if sv, err := s.Store.GetServerByID(ctx, in.ServerID); err == nil && sv != nil {
+			address = sv.DialAddress()
+		}
+		out = append(out, sub.Node{
+			Name:        name,
+			Address:     address,
+			Port:        in.Port,
+			UUID:        c.UUID,
+			Protocol:    "vless",
+			Network:     stream.Network,
+			Flow:        flow,
+			Security:    stream.Security,
+			SNI:         sni,
+			PublicKey:   stream.Reality.PublicKey,
+			ShortID:     stream.Reality.ShortID,
+			Fingerprint: stream.Reality.Fingerprint,
+		})
+	}
+	return out, nil
+}

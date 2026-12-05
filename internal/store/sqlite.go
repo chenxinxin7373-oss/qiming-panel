@@ -1,0 +1,789 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"fmt"
+	"time"
+
+	"github.com/hayashi/qiming-panel/internal/core"
+	_ "github.com/mattn/go-sqlite3"
+)
+
+//go:embed migrations/*.sql
+var migrationsFS embed.FS
+
+// SQLiteStore is the default Store implementation (ADR-001 §5).
+// PostgreSQL is a future Store implementation behind the same interface;
+// no business code may import this package's concrete type.
+type SQLiteStore struct {
+	db *sql.DB
+}
+
+// OpenSQLite opens (creating if needed) the SQLite file at dsn and runs
+// versioned migrations. dsn is a file path; ":memory:" works for tests.
+func OpenSQLite(dsn string) (*SQLiteStore, error) {
+	db, err := sql.Open("sqlite3", dsn+"?_foreign_keys=on&_journal_mode=WAL")
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1) // SQLite WAL + single writer keeps this simple.
+	s := &SQLiteStore{db: db}
+	if err := s.Migrate(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *SQLiteStore) Close() error { return s.db.Close() }
+
+// Migrate applies embedded migrations in filename order, recording each
+// in schema_migrations so a shipped migration is never re-run or edited.
+func (s *SQLiteStore) Migrate(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version TEXT PRIMARY KEY, applied_at DATETIME NOT NULL DEFAULT (datetime('now')))`); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+	entries, err := migrationsFS.ReadDir("migrations")
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		var applied int
+		err := s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, e.Name()).Scan(&applied)
+		if err != nil {
+			return err
+		}
+		if applied > 0 {
+			continue
+		}
+		raw, err := migrationsFS.ReadFile("migrations/" + e.Name())
+		if err != nil {
+			return err
+		}
+		// A migration must apply atomically: failure aborts startup and
+		// leaves the old schema (and old binary) usable (doc §9).
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, string(raw)); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("migration %s: %w", e.Name(), err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO schema_migrations (version) VALUES (?)`, e.Name()); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// --- helpers ---
+
+func nullTime(t *time.Time) sql.NullTime {
+	if t == nil {
+		return sql.NullTime{}
+	}
+	return sql.NullTime{Time: *t, Valid: true}
+}
+
+func nullInt64(v *int64) sql.NullInt64 {
+	if v == nil {
+		return sql.NullInt64{}
+	}
+	return sql.NullInt64{Int64: *v, Valid: true}
+}
+
+func ptrTime(nt sql.NullTime) *time.Time {
+	if !nt.Valid {
+		return nil
+	}
+	return &nt.Time
+}
+
+func ptrInt64(n sql.NullInt64) *int64 {
+	if !n.Valid {
+		return nil
+	}
+	return &n.Int64
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// --- users ---
+
+func (s *SQLiteStore) CreateUser(ctx context.Context, u *core.User) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO users (username,password_hash,role,status,plan_id,expires_at,traffic_limit_bytes,traffic_reset_day)
+		 VALUES (?,?,?,?,?,?,?,?)`,
+		u.Username, u.PasswordHash, u.Role, u.Status, nullInt64(u.PlanID), nullTime(u.ExpiresAt),
+		u.TrafficLimitBytes, u.TrafficResetDay)
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	u.ID = id
+	// The DB fills created_at/updated_at with defaults; re-read them so
+	// the API response carries real timestamps instead of zero values.
+	_ = s.db.QueryRowContext(ctx,
+		`SELECT created_at, updated_at FROM users WHERE id=?`, id).Scan(&u.CreatedAt, &u.UpdatedAt)
+	return nil
+}
+
+func scanUser(row *sql.Row) (*core.User, error) {
+	var u core.User
+	var planID sql.NullInt64
+	var expires sql.NullTime
+	err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.Status,
+		&planID, &expires, &u.TrafficLimitBytes, &u.TrafficResetDay, &u.CreatedAt, &u.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	u.PlanID = ptrInt64(planID)
+	u.ExpiresAt = ptrTime(expires)
+	return &u, nil
+}
+
+func (s *SQLiteStore) GetUserByID(ctx context.Context, id int64) (*core.User, error) {
+	return scanUser(s.db.QueryRowContext(ctx,
+		`SELECT id,username,password_hash,role,status,plan_id,expires_at,traffic_limit_bytes,traffic_reset_day,created_at,updated_at FROM users WHERE id = ?`, id))
+}
+
+func (s *SQLiteStore) GetUserByUsername(ctx context.Context, username string) (*core.User, error) {
+	return scanUser(s.db.QueryRowContext(ctx,
+		`SELECT id,username,password_hash,role,status,plan_id,expires_at,traffic_limit_bytes,traffic_reset_day,created_at,updated_at FROM users WHERE username = ?`, username))
+}
+
+func (s *SQLiteStore) ListUsers(ctx context.Context) ([]core.User, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,username,password_hash,role,status,plan_id,expires_at,traffic_limit_bytes,traffic_reset_day,created_at,updated_at FROM users ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.User{}
+	for rows.Next() {
+		var u core.User
+		var planID sql.NullInt64
+		var expires sql.NullTime
+		if err := rows.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.Status,
+			&planID, &expires, &u.TrafficLimitBytes, &u.TrafficResetDay, &u.CreatedAt, &u.UpdatedAt); err != nil {
+			return nil, err
+		}
+		u.PlanID = ptrInt64(planID)
+		u.ExpiresAt = ptrTime(expires)
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) UpdateUser(ctx context.Context, u *core.User) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE users SET username=?,password_hash=?,role=?,status=?,plan_id=?,expires_at=?,traffic_limit_bytes=?,traffic_reset_day=?,updated_at=datetime('now') WHERE id=?`,
+		u.Username, u.PasswordHash, u.Role, u.Status, nullInt64(u.PlanID), nullTime(u.ExpiresAt),
+		u.TrafficLimitBytes, u.TrafficResetDay, u.ID)
+	return err
+}
+
+func (s *SQLiteStore) CountAdmins(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE role='admin'`).Scan(&n)
+	return n, err
+}
+
+// --- plans ---
+
+func (s *SQLiteStore) CreatePlan(ctx context.Context, p *core.Plan) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO plans (name,traffic_limit_bytes,duration_days,node_group_id,price_note) VALUES (?,?,?,?,?)`,
+		p.Name, p.TrafficLimitBytes, p.DurationDays, nullInt64(p.NodeGroupID), p.PriceNote)
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	p.ID = id
+	_ = s.db.QueryRowContext(ctx,
+		`SELECT created_at, updated_at FROM plans WHERE id=?`, id).Scan(&p.CreatedAt, &p.UpdatedAt)
+	return nil
+}
+
+func (s *SQLiteStore) GetPlanByID(ctx context.Context, id int64) (*core.Plan, error) {
+	var p core.Plan
+	var gid sql.NullInt64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id,name,traffic_limit_bytes,duration_days,node_group_id,price_note,created_at,updated_at FROM plans WHERE id=?`, id).
+		Scan(&p.ID, &p.Name, &p.TrafficLimitBytes, &p.DurationDays, &gid, &p.PriceNote, &p.CreatedAt, &p.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	p.NodeGroupID = ptrInt64(gid)
+	return &p, nil
+}
+
+func (s *SQLiteStore) ListPlans(ctx context.Context) ([]core.Plan, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,name,traffic_limit_bytes,duration_days,node_group_id,price_note,created_at,updated_at FROM plans ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Plan{}
+	for rows.Next() {
+		var p core.Plan
+		var gid sql.NullInt64
+		if err := rows.Scan(&p.ID, &p.Name, &p.TrafficLimitBytes, &p.DurationDays, &gid, &p.PriceNote, &p.CreatedAt, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		p.NodeGroupID = ptrInt64(gid)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// --- servers ---
+
+func (s *SQLiteStore) CreateServer(ctx context.Context, sv *core.Server) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO servers (name,address,agent_token_hash,agent_version,status) VALUES (?,?,?,?,?)`,
+		sv.Name, sv.Address, sv.AgentTokenHash, sv.AgentVersion, sv.Status)
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	sv.ID = id
+	return nil
+}
+
+func scanServer(row *sql.Row) (*core.Server, error) {
+	var sv core.Server
+	var lastSeen sql.NullTime
+	var address sql.NullString
+	err := row.Scan(&sv.ID, &sv.Name, &address, &sv.AgentTokenHash, &sv.AgentVersion, &lastSeen, &sv.Status, &sv.CreatedAt, &sv.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	if address.Valid {
+		sv.Address = address.String
+	}
+	sv.LastSeenAt = ptrTime(lastSeen)
+	return &sv, nil
+}
+
+func (s *SQLiteStore) GetServerByID(ctx context.Context, id int64) (*core.Server, error) {
+	return scanServer(s.db.QueryRowContext(ctx,
+		`SELECT id,name,address,agent_token_hash,agent_version,last_seen_at,status,created_at,updated_at FROM servers WHERE id=?`, id))
+}
+
+func (s *SQLiteStore) ListServers(ctx context.Context) ([]core.Server, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,name,address,agent_token_hash,agent_version,last_seen_at,status,created_at,updated_at FROM servers ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Server{}
+	for rows.Next() {
+		var sv core.Server
+		var lastSeen sql.NullTime
+		var address sql.NullString
+		if err := rows.Scan(&sv.ID, &sv.Name, &address, &sv.AgentTokenHash, &sv.AgentVersion, &lastSeen, &sv.Status, &sv.CreatedAt, &sv.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if address.Valid {
+			sv.Address = address.String
+		}
+		sv.LastSeenAt = ptrTime(lastSeen)
+		out = append(out, sv)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) UpdateServer(ctx context.Context, sv *core.Server) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE servers SET name=?,address=?,agent_token_hash=?,agent_version=?,last_seen_at=?,status=?,updated_at=datetime('now') WHERE id=?`,
+		sv.Name, sv.Address, sv.AgentTokenHash, sv.AgentVersion, nullTime(sv.LastSeenAt), sv.Status, sv.ID)
+	return err
+}
+
+// --- inbounds ---
+
+func (s *SQLiteStore) CreateInbound(ctx context.Context, in *core.Inbound) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO inbounds (server_id,protocol,port,settings,stream_settings,config_version,sync_status,enabled) VALUES (?,?,?,?,?,?,?,?)`,
+		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, boolToInt(in.Enabled))
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	in.ID = id
+	return nil
+}
+
+// CreateInboundWithNode inserts the inbound and its auto-synced node in
+// one transaction: a failed node insert must not leave a bare inbound
+// behind, and a failed inbound insert must not leave a bare node.
+func (s *SQLiteStore) CreateInboundWithNode(ctx context.Context, in *core.Inbound, n *core.Node) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO inbounds (server_id,protocol,port,settings,stream_settings,config_version,sync_status,enabled) VALUES (?,?,?,?,?,?,?,?)`,
+		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, boolToInt(in.Enabled))
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	in.ID = id
+	n.InboundID = id
+	res, err = tx.ExecContext(ctx,
+		`INSERT INTO nodes (inbound_id,name,group_id,enabled,sort) VALUES (?,?,?,?,?)`,
+		n.InboundID, n.Name, nullInt64(n.GroupID), boolToInt(n.Enabled), n.Sort)
+	if err != nil {
+		return err
+	}
+	nid, _ := res.LastInsertId()
+	n.ID = nid
+	// Re-read DB-default timestamps (see CreateUser) before committing.
+	if err := tx.QueryRowContext(ctx,
+		`SELECT created_at, updated_at FROM inbounds WHERE id=?`, in.ID).Scan(&in.CreatedAt, &in.UpdatedAt); err != nil {
+		return err
+	}
+	if err := tx.QueryRowContext(ctx,
+		`SELECT created_at, updated_at FROM nodes WHERE id=?`, n.ID).Scan(&n.CreatedAt, &n.UpdatedAt); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) GetInboundByID(ctx context.Context, id int64) (*core.Inbound, error) {
+	var in core.Inbound
+	var enabled int
+	var detail string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,sync_detail,enabled,created_at,updated_at FROM inbounds WHERE id=?`, id).
+		Scan(&in.ID, &in.ServerID, &in.Protocol, &in.Port, &in.Settings, &in.StreamSettings, &in.ConfigVersion, &in.SyncStatus, &detail, &enabled, &in.CreatedAt, &in.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	in.SyncDetail = detail
+	in.Enabled = enabled != 0
+	return &in, nil
+}
+
+func (s *SQLiteStore) ListInboundsByServer(ctx context.Context, serverID int64) ([]core.Inbound, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,sync_detail,enabled,created_at,updated_at FROM inbounds WHERE server_id=? ORDER BY port`, serverID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Inbound{}
+	for rows.Next() {
+		var in core.Inbound
+		var enabled int
+		var detail string
+		if err := rows.Scan(&in.ID, &in.ServerID, &in.Protocol, &in.Port, &in.Settings, &in.StreamSettings, &in.ConfigVersion, &in.SyncStatus, &detail, &enabled, &in.CreatedAt, &in.UpdatedAt); err != nil {
+			return nil, err
+		}
+		in.SyncDetail = detail
+		in.Enabled = enabled != 0
+		out = append(out, in)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) UpdateInbound(ctx context.Context, in *core.Inbound) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE inbounds SET server_id=?,protocol=?,port=?,settings=?,stream_settings=?,config_version=?,sync_status=?,sync_detail=?,enabled=?,updated_at=datetime('now') WHERE id=?`,
+		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, in.SyncDetail, boolToInt(in.Enabled), in.ID)
+	return err
+}
+
+// UpdateInboundSyncStatus is the version-guarded status write for the
+// auto-applier: it only lands when the row still carries
+// expectedVersion, so a slow apply can never mark a newer pending
+// version as synced. The bool reports whether the row matched.
+func (s *SQLiteStore) UpdateInboundSyncStatus(ctx context.Context, id, expectedVersion int64, status, detail string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE inbounds SET sync_status=?,sync_detail=?,updated_at=datetime('now') WHERE id=? AND config_version=?`,
+		status, detail, id, expectedVersion)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// --- nodes ---
+
+func (s *SQLiteStore) CreateNode(ctx context.Context, n *core.Node) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO nodes (inbound_id,name,group_id,enabled,sort) VALUES (?,?,?,?,?)`,
+		n.InboundID, n.Name, nullInt64(n.GroupID), boolToInt(n.Enabled), n.Sort)
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	n.ID = id
+	return nil
+}
+
+func (s *SQLiteStore) GetNodeByID(ctx context.Context, id int64) (*core.Node, error) {
+	var n core.Node
+	var gid sql.NullInt64
+	var enabled int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id,inbound_id,name,group_id,enabled,sort,created_at,updated_at FROM nodes WHERE id=?`, id).
+		Scan(&n.ID, &n.InboundID, &n.Name, &gid, &enabled, &n.Sort, &n.CreatedAt, &n.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	n.GroupID = ptrInt64(gid)
+	n.Enabled = enabled != 0
+	return &n, nil
+}
+
+func scanNode(rows *sql.Rows) (core.Node, error) {
+	var n core.Node
+	var gid sql.NullInt64
+	var enabled int
+	err := rows.Scan(&n.ID, &n.InboundID, &n.Name, &gid, &enabled, &n.Sort, &n.CreatedAt, &n.UpdatedAt)
+	if err != nil {
+		return n, err
+	}
+	n.GroupID = ptrInt64(gid)
+	n.Enabled = enabled != 0
+	return n, nil
+}
+
+func (s *SQLiteStore) GetNodeByInboundID(ctx context.Context, inboundID int64) (*core.Node, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,inbound_id,name,group_id,enabled,sort,created_at,updated_at FROM nodes WHERE inbound_id=? ORDER BY id LIMIT 1`, inboundID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, sql.ErrNoRows
+	}
+	n, err := scanNode(rows)
+	if err != nil {
+		return nil, err
+	}
+	return &n, rows.Err()
+}
+
+func (s *SQLiteStore) ListNodesByInbound(ctx context.Context, inboundID int64) ([]core.Node, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,inbound_id,name,group_id,enabled,sort,created_at,updated_at FROM nodes WHERE inbound_id=? ORDER BY sort, id`, inboundID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Node{}
+	for rows.Next() {
+		n, err := scanNode(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) UpdateNode(ctx context.Context, n *core.Node) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE nodes SET inbound_id=?,name=?,group_id=?,enabled=?,sort=?,updated_at=datetime('now') WHERE id=?`,
+		n.InboundID, n.Name, nullInt64(n.GroupID), boolToInt(n.Enabled), n.Sort, n.ID)
+	return err
+}
+
+// ListNodesForUser returns enabled nodes, ordered for subscription output.
+// v0.1: plan / node-group filtering is a TODO at the service layer —
+// the renderer must never do the filtering itself (doc §7).
+func (s *SQLiteStore) ListNodesForUser(ctx context.Context, userID int64) ([]core.Node, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,inbound_id,name,group_id,enabled,sort,created_at,updated_at FROM nodes WHERE enabled=1 ORDER BY sort, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Node{}
+	for rows.Next() {
+		var n core.Node
+		var gid sql.NullInt64
+		var enabled int
+		if err := rows.Scan(&n.ID, &n.InboundID, &n.Name, &gid, &enabled, &n.Sort, &n.CreatedAt, &n.UpdatedAt); err != nil {
+			return nil, err
+		}
+		n.GroupID = ptrInt64(gid)
+		n.Enabled = enabled != 0
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// --- clients ---
+
+func (s *SQLiteStore) CreateClient(ctx context.Context, c *core.Client) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO clients (user_id,inbound_id,uuid,enabled) VALUES (?,?,?,?)`,
+		c.UserID, c.InboundID, c.UUID, boolToInt(c.Enabled))
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	c.ID = id
+	_ = s.db.QueryRowContext(ctx,
+		`SELECT created_at, updated_at FROM clients WHERE id=?`, id).Scan(&c.CreatedAt, &c.UpdatedAt)
+	return nil
+}
+
+func (s *SQLiteStore) GetClientByUUID(ctx context.Context, uuid string) (*core.Client, error) {
+	var c core.Client
+	var enabled int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id,user_id,inbound_id,uuid,enabled,created_at,updated_at FROM clients WHERE uuid=?`, uuid).
+		Scan(&c.ID, &c.UserID, &c.InboundID, &c.UUID, &enabled, &c.CreatedAt, &c.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	c.Enabled = enabled != 0
+	return &c, nil
+}
+
+func (s *SQLiteStore) ListClientsByUser(ctx context.Context, userID int64) ([]core.Client, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,user_id,inbound_id,uuid,enabled,created_at,updated_at FROM clients WHERE user_id=? ORDER BY id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Client{}
+	for rows.Next() {
+		var c core.Client
+		var enabled int
+		if err := rows.Scan(&c.ID, &c.UserID, &c.InboundID, &c.UUID, &enabled, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		c.Enabled = enabled != 0
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) ListClientsByInbound(ctx context.Context, inboundID int64) ([]core.Client, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,user_id,inbound_id,uuid,enabled,created_at,updated_at FROM clients WHERE inbound_id=? ORDER BY id`, inboundID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Client{}
+	for rows.Next() {
+		var c core.Client
+		var enabled int
+		if err := rows.Scan(&c.ID, &c.UserID, &c.InboundID, &c.UUID, &enabled, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		c.Enabled = enabled != 0
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) DisableClientsByUser(ctx context.Context, userID int64) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE clients SET enabled=0,updated_at=datetime('now') WHERE user_id=?`, userID)
+	return err
+}
+
+func (s *SQLiteStore) EnableClientsByUser(ctx context.Context, userID int64) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE clients SET enabled=1,updated_at=datetime('now') WHERE user_id=?`, userID)
+	return err
+}
+
+// --- traffic ---
+
+func (s *SQLiteStore) RecordTraffic(ctx context.Context, t *core.TrafficStat) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO traffic_stats (user_id,node_id,date,up_bytes,down_bytes) VALUES (?,?,?,?,?)
+		 ON CONFLICT(user_id,node_id,date) DO UPDATE SET
+		 up_bytes=up_bytes+excluded.up_bytes, down_bytes=down_bytes+excluded.down_bytes,
+		 updated_at=datetime('now')`,
+		t.UserID, t.NodeID, t.Date, t.UpBytes, t.DownBytes)
+	return err
+}
+
+func (s *SQLiteStore) SumTrafficByUser(ctx context.Context, userID int64, since time.Time) (int64, int64, error) {
+	var up, down sql.NullInt64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT SUM(up_bytes), SUM(down_bytes) FROM traffic_stats WHERE user_id=? AND date>=?`,
+		userID, since.Format("2006-01-02")).Scan(&up, &down)
+	if err != nil {
+		return 0, 0, err
+	}
+	return up.Int64, down.Int64, nil
+}
+
+// --- subscriptions ---
+
+func (s *SQLiteStore) CreateSubscription(ctx context.Context, sub *core.Subscription) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO subscriptions (user_id,token_hash) VALUES (?,?)`, sub.UserID, sub.TokenHash)
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	sub.ID = id
+	_ = s.db.QueryRowContext(ctx,
+		`SELECT created_at, updated_at FROM subscriptions WHERE id=?`, id).Scan(&sub.CreatedAt, &sub.UpdatedAt)
+	return nil
+}
+
+func (s *SQLiteStore) GetSubscriptionByID(ctx context.Context, id int64) (*core.Subscription, error) {
+	var sub core.Subscription
+	var lastAccess sql.NullTime
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id,user_id,token_hash,last_access_at,last_user_agent,created_at,updated_at FROM subscriptions WHERE id=?`, id).
+		Scan(&sub.ID, &sub.UserID, &sub.TokenHash, &lastAccess, &sub.LastUserAgent, &sub.CreatedAt, &sub.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	sub.LastAccessAt = ptrTime(lastAccess)
+	return &sub, nil
+}
+
+func (s *SQLiteStore) GetSubscriptionByTokenHash(ctx context.Context, tokenHash string) (*core.Subscription, error) {
+	var sub core.Subscription
+	var lastAccess sql.NullTime
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id,user_id,token_hash,last_access_at,last_user_agent,created_at,updated_at FROM subscriptions WHERE token_hash=?`, tokenHash).
+		Scan(&sub.ID, &sub.UserID, &sub.TokenHash, &lastAccess, &sub.LastUserAgent, &sub.CreatedAt, &sub.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	sub.LastAccessAt = ptrTime(lastAccess)
+	return &sub, nil
+}
+
+func (s *SQLiteStore) ListSubscriptionsByUser(ctx context.Context, userID int64) ([]core.Subscription, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,user_id,last_access_at,last_user_agent,created_at,updated_at FROM subscriptions WHERE user_id=? ORDER BY id DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Subscription{}
+	for rows.Next() {
+		var sub core.Subscription
+		var lastAccess sql.NullTime
+		if err := rows.Scan(&sub.ID, &sub.UserID, &lastAccess, &sub.LastUserAgent, &sub.CreatedAt, &sub.UpdatedAt); err != nil {
+			return nil, err
+		}
+		sub.LastAccessAt = ptrTime(lastAccess)
+		out = append(out, sub)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) TouchSubscription(ctx context.Context, id int64, userAgent string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE subscriptions SET last_access_at=datetime('now'),last_user_agent=?,updated_at=datetime('now') WHERE id=?`, userAgent, id)
+	return err
+}
+
+func (s *SQLiteStore) RevokeSubscription(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM subscriptions WHERE id=?`, id)
+	return err
+}
+
+func (s *SQLiteStore) RevokeSubscriptionsByUser(ctx context.Context, userID int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM subscriptions WHERE user_id=?`, userID)
+	return err
+}
+
+// --- certificates (v0.2) ---
+
+func (s *SQLiteStore) CreateCertificate(ctx context.Context, c *core.Certificate) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO certificates (domain,issuer,not_after,server_ids) VALUES (?,?,?,?)`,
+		c.Domain, c.Issuer, nullTime(c.NotAfter), c.ServerIDs)
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	c.ID = id
+	return nil
+}
+
+func (s *SQLiteStore) ListCertificates(ctx context.Context) ([]core.Certificate, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,domain,issuer,not_after,server_ids,created_at,updated_at FROM certificates ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Certificate{}
+	for rows.Next() {
+		var c core.Certificate
+		var notAfter sql.NullTime
+		if err := rows.Scan(&c.ID, &c.Domain, &c.Issuer, &notAfter, &c.ServerIDs, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		c.NotAfter = ptrTime(notAfter)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// --- audit ---
+
+func (s *SQLiteStore) AppendAudit(ctx context.Context, a *core.AuditLog) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO audit_logs (actor_user_id,action,target,detail) VALUES (?,?,?,?)`,
+		nullInt64(a.ActorUserID), a.Action, a.Target, a.Detail)
+	return err
+}
+
+func (s *SQLiteStore) ListAudit(ctx context.Context, limit int) ([]core.AuditLog, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,actor_user_id,action,target,detail,created_at FROM audit_logs ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.AuditLog{}
+	for rows.Next() {
+		var a core.AuditLog
+		var actor sql.NullInt64
+		if err := rows.Scan(&a.ID, &actor, &a.Action, &a.Target, &a.Detail, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		a.ActorUserID = ptrInt64(actor)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// Compile-time check: SQLiteStore implements Store.
+var _ Store = (*SQLiteStore)(nil)

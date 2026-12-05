@@ -1,0 +1,19 @@
+[Unit]
+Description=Qiming panel (Master)
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=qiming
+Group=qiming
+WorkingDirectory=/opt/qiming-panel
+ExecStart=/opt/qiming-panel/qiming -addr :12889 -data-dir /opt/qiming-panel/data
+Environment=QIMING_XRAY_BIN=/opt/qiming-panel/xray
+Restart=on-failure
+RestartSec=5
+# Xray is managed by the same-machine Agent; reload it after a config apply.
+# ExecReload=/bin/kill -HUP $MAINPID  # TODO: wire to the managed xray process in v0.1+
+
+[Install]
+WantedBy=multi-user.target

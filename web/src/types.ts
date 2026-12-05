@@ -1,0 +1,90 @@
+// Types mirroring internal/core/types.go JSON. The backend never sends
+// password_hash or subscription token hashes (both are json:"-"), so the
+// UI can never display them — by construction, not by discipline.
+export interface User {
+  id: number
+  username: string
+  role: 'admin' | 'user'
+  status: 'active' | 'disabled' | 'expired'
+  plan_id?: number | null
+  expires_at?: string | null
+  traffic_limit_bytes: number
+  traffic_reset_day: number
+  created_at: string
+  updated_at: string
+}
+
+export interface Plan {
+  id: number
+  name: string
+  traffic_limit_bytes: number
+  duration_days: number
+  node_group_id?: number | null
+  price_note?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface Inbound {
+  id: number
+  server_id: number
+  protocol: string
+  port: number
+  settings: string
+  stream_settings: string
+  config_version: number
+  // syncing is transient (in-memory on the Master, overlaid by the
+  // list endpoint) and never persisted; sync_detail is the last apply
+  // failure's reason, shown when sync_status is failed — except for a
+  // successful empty apply (ADR-003), where sync_detail starts with
+  // "empty:" and means the inbound is stopped because it has no
+  // active clients, not that anything failed.
+  sync_status: 'pending' | 'syncing' | 'synced' | 'failed'
+  sync_detail?: string
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface Node {
+  id: number
+  inbound_id: number
+  name: string
+  group_id?: number | null
+  enabled: boolean
+  sort: number
+  created_at: string
+  updated_at: string
+}
+
+export interface Client {
+  id: number
+  user_id: number
+  inbound_id: number
+  uuid: string
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface Subscription {
+  id: number
+  user_id: number
+  last_access_at?: string | null
+  last_user_agent?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface Me {
+  user_id: number
+  username: string
+  role: string
+}
+
+export interface IssuedSubscription {
+  id: number
+  user_id: number
+  token: string
+  created_at: string
+}

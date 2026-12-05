@@ -1,0 +1,131 @@
+// Package store isolates persistence behind interfaces (ADR-001 §5).
+// Business code depends only on Store; SQLite is the default
+// implementation and PostgreSQL can replace it without touching callers.
+package store
+
+import (
+	"context"
+	"time"
+
+	"github.com/hayashi/qiming-panel/internal/core"
+)
+
+// Store is the full persistence surface. Split into focused interfaces
+// below so a caller only depends on what it uses.
+type Store interface {
+	UserStore
+	PlanStore
+	ServerStore
+	InboundStore
+	NodeStore
+	ClientStore
+	TrafficStore
+	SubscriptionStore
+	CertificateStore
+	AuditStore
+	// Migrate applies versioned migrations; Close releases the handle.
+	Migrate(ctx context.Context) error
+	Close() error
+}
+
+type UserStore interface {
+	CreateUser(ctx context.Context, u *core.User) error
+	GetUserByID(ctx context.Context, id int64) (*core.User, error)
+	GetUserByUsername(ctx context.Context, username string) (*core.User, error)
+	ListUsers(ctx context.Context) ([]core.User, error)
+	UpdateUser(ctx context.Context, u *core.User) error
+	CountAdmins(ctx context.Context) (int, error)
+}
+
+type PlanStore interface {
+	CreatePlan(ctx context.Context, p *core.Plan) error
+	GetPlanByID(ctx context.Context, id int64) (*core.Plan, error)
+	ListPlans(ctx context.Context) ([]core.Plan, error)
+}
+
+type ServerStore interface {
+	CreateServer(ctx context.Context, s *core.Server) error
+	GetServerByID(ctx context.Context, id int64) (*core.Server, error)
+	ListServers(ctx context.Context) ([]core.Server, error)
+	UpdateServer(ctx context.Context, s *core.Server) error
+}
+
+type InboundStore interface {
+	CreateInbound(ctx context.Context, in *core.Inbound) error
+	// CreateInboundWithNode inserts the inbound and its auto-synced node
+	// atomically: either both land or neither does (doc §4 — the inbound
+	// is the node's single source of truth).
+	CreateInboundWithNode(ctx context.Context, in *core.Inbound, n *core.Node) error
+	GetInboundByID(ctx context.Context, id int64) (*core.Inbound, error)
+	ListInboundsByServer(ctx context.Context, serverID int64) ([]core.Inbound, error)
+	UpdateInbound(ctx context.Context, in *core.Inbound) error
+	// UpdateInboundSyncStatus writes sync_status/sync_detail only when the
+	// row still carries expectedVersion, and reports whether it matched.
+	// The auto-applier uses it so an apply that started at version N can
+	// never overwrite a newer pending version N+1 (see internal/api/sync.go).
+	UpdateInboundSyncStatus(ctx context.Context, id, expectedVersion int64, status, detail string) (bool, error)
+}
+
+type NodeStore interface {
+	CreateNode(ctx context.Context, n *core.Node) error
+	GetNodeByID(ctx context.Context, id int64) (*core.Node, error)
+	// GetNodeByInboundID returns the node auto-synced from an inbound
+	// (one node per inbound in v0.1).
+	GetNodeByInboundID(ctx context.Context, inboundID int64) (*core.Node, error)
+	// ListNodesByInbound returns every node bound to an inbound (v0.1: one).
+	ListNodesByInbound(ctx context.Context, inboundID int64) ([]core.Node, error)
+	UpdateNode(ctx context.Context, n *core.Node) error
+	// ListNodesForUser returns only nodes the user's plan / node group
+	// makes available — subscription filtering lives here, not in renderers.
+	ListNodesForUser(ctx context.Context, userID int64) ([]core.Node, error)
+}
+
+type ClientStore interface {
+	CreateClient(ctx context.Context, c *core.Client) error
+	GetClientByUUID(ctx context.Context, uuid string) (*core.Client, error)
+	ListClientsByUser(ctx context.Context, userID int64) ([]core.Client, error)
+	// ListClientsByInbound returns every grant on one inbound — the
+	// desired-config builder merges these into settings.clients.
+	ListClientsByInbound(ctx context.Context, inboundID int64) ([]core.Client, error)
+	// DisableClientsByUser soft-disables all of a user's grants (doc §6:
+	// disabling a user invalidates its clients).
+	DisableClientsByUser(ctx context.Context, userID int64) error
+	// EnableClientsByUser re-enables all of a user's grants — the
+	// symmetric counterpart of DisableClientsByUser. Without it, a
+	// user disabled once could never be restored: their grants stay
+	// disabled and handleCreateClient 409s on the existing grant
+	// (ADR-003). Re-enabling a user therefore re-enables its grants.
+	EnableClientsByUser(ctx context.Context, userID int64) error
+}
+
+type TrafficStore interface {
+	// RecordTraffic upserts one daily row (agent reports are raw first,
+	// then aggregated by day — see doc §6).
+	RecordTraffic(ctx context.Context, t *core.TrafficStat) error
+	SumTrafficByUser(ctx context.Context, userID int64, since time.Time) (up, down int64, err error)
+}
+
+type SubscriptionStore interface {
+	CreateSubscription(ctx context.Context, s *core.Subscription) error
+	GetSubscriptionByID(ctx context.Context, id int64) (*core.Subscription, error)
+	GetSubscriptionByTokenHash(ctx context.Context, tokenHash string) (*core.Subscription, error)
+	// ListSubscriptionsByUser lists a user's tokens for the admin UI.
+	// TokenHash is never serialized (core.Subscription hides it).
+	ListSubscriptionsByUser(ctx context.Context, userID int64) ([]core.Subscription, error)
+	TouchSubscription(ctx context.Context, id int64, userAgent string) error
+	RevokeSubscription(ctx context.Context, id int64) error
+	// RevokeSubscriptionsByUser invalidates all of a user's tokens
+	// (doc §6: disabling a user invalidates its subscriptions).
+	RevokeSubscriptionsByUser(ctx context.Context, userID int64) error
+}
+
+type CertificateStore interface {
+	// v0.2 (ACME). Kept in the interface now so v0.2 adds rows, not a redesign.
+	CreateCertificate(ctx context.Context, c *core.Certificate) error
+	ListCertificates(ctx context.Context) ([]core.Certificate, error)
+}
+
+type AuditStore interface {
+	AppendAudit(ctx context.Context, a *core.AuditLog) error
+	ListAudit(ctx context.Context, limit int) ([]core.AuditLog, error)
+}

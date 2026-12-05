@@ -1,0 +1,38 @@
+# Build output
+/bin/
+*.exe
+*.test
+*.out
+
+# Go
+/vendor/
+
+# Node
+web/node_modules/
+web/dist/
+web/tsconfig.tsbuildinfo
+
+# Data (never commit)
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+xray-config-backups/
+
+# Local tool binaries (never commit; see .tools/xray/README.md)
+.tools/xray/xray
+.tools/xray/*.zip
+.tools/xray/*.dgst
+.tools/xray/geoip.dat
+.tools/xray/geosite.dat
+
+# Env / secrets
+.env
+.env.local
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp

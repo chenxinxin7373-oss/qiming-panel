@@ -1,0 +1,217 @@
+// Command qiming is the Master entrypoint (build product: qiming).
+// It serves the embedded React UI, the REST API under /api/v1/ and
+// subscriptions under /sub/. Default port 12889 (configurable).
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/hayashi/qiming-panel/internal/api"
+	"github.com/hayashi/qiming-panel/internal/core"
+	"github.com/hayashi/qiming-panel/internal/store"
+	webassets "github.com/hayashi/qiming-panel/web"
+)
+
+var version = "v0.1.0-skeleton"
+
+func main() {
+	addr := flag.String("addr", ":12889", "listen address, e.g. :12889")
+	dataDir := flag.String("data-dir", "./data", "data directory (SQLite file, xray config, backups)")
+	dbDSN := flag.String("db", "", "SQLite DSN (default: <data-dir>/qiming.db)")
+	xrayBin := flag.String("xray-bin", "xray", "path to the xray-core binary")
+	xrayConfigDir := flag.String("xray-config-dir", "", "directory holding the live xray config.json (default: <data-dir>/xray)")
+	flag.Parse()
+
+	if v := os.Getenv("QIMING_ADDR"); v != "" && *addr == ":12889" {
+		*addr = v
+	}
+	if v := os.Getenv("QIMING_DATA_DIR"); v != "" && *dataDir == "./data" {
+		*dataDir = v
+	}
+	if v := os.Getenv("QIMING_XRAY_BIN"); v != "" && *xrayBin == "xray" {
+		*xrayBin = v
+	}
+	configDir := *xrayConfigDir
+	if configDir == "" {
+		if v := os.Getenv("QIMING_XRAY_CONFIG_DIR"); v != "" {
+			configDir = v
+		} else {
+			configDir = filepath.Join(*dataDir, "xray")
+		}
+	}
+	// QIMING_AUTO_APPLY=false turns off the automatic triggers; the
+	// manual POST /inbounds/{id}/apply endpoint keeps working.
+	autoApply := true
+	if v := os.Getenv("QIMING_AUTO_APPLY"); v != "" {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "false", "0", "no", "off":
+			autoApply = false
+		case "true", "1", "yes", "on":
+			autoApply = true
+		default:
+			log.Printf("warning: invalid QIMING_AUTO_APPLY %q, treating as true", v)
+		}
+	}
+
+	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
+		log.Fatalf("create data dir: %v", err)
+	}
+	dsn := *dbDSN
+	if dsn == "" {
+		dsn = filepath.Join(*dataDir, "qiming.db")
+	}
+	st, err := store.OpenSQLite(dsn)
+	if err != nil {
+		log.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	if err := ensureLocalServer(st); err != nil {
+		log.Fatalf("ensure local server: %v", err)
+	}
+	if err := ensureAdmin(st); err != nil {
+		log.Fatalf("ensure admin: %v", err)
+	}
+
+	apiSrv := api.NewServer(st, version)
+	apiSrv.ConfigureAutoApply(api.AutoApplyConfig{
+		Enabled: autoApply, XrayBin: *xrayBin, ConfigDir: configDir,
+	})
+	if err := apiSrv.StartAutoApply(); err != nil {
+		log.Printf("auto-apply startup scan: %v", err)
+	}
+	if !autoApply {
+		// ADR-004: with automatic triggers off, a restart does NOT
+		// bring Xray back — say so at startup, not only in docs.
+		log.Printf("WARNING: auto-apply is disabled (QIMING_AUTO_APPLY=false) — Xray will not be started automatically on restart; after a restart, restore service with POST /api/v1/admin/inbounds/{id}/apply for each inbound")
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/api/v1/", apiSrv.Handler())
+	mux.Handle("/sub/", apiSrv.Handler())
+	mux.Handle("/", frontendHandler())
+
+	srv := &http.Server{
+		Addr:         *addr,
+		Handler:      mux,
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 30 * time.Second,
+	}
+	log.Printf("qiming %s listening on %s (data: %s)", version, *addr, *dataDir)
+	log.Printf("auto-apply: enabled=%v xray=%s config-dir=%s", autoApply, *xrayBin, configDir)
+	if autoApply {
+		if _, err := exec.LookPath(*xrayBin); err != nil {
+			log.Printf("WARNING: auto-apply is enabled but the xray binary %q was not found — pending inbounds will pile up as failed; set QIMING_XRAY_BIN or QIMING_AUTO_APPLY=false", *xrayBin)
+		}
+	}
+	log.Printf("health: http://127.0.0.1%s/api/v1/health", strings.TrimPrefix(*addr, ":"))
+	if err := srv.ListenAndServe(); err != nil {
+		log.Fatalf("serve: %v", err)
+	}
+}
+
+// frontendHandler serves the embedded React build. If the UI was never
+// built, web/dist/index.html is the placeholder explaining how to build it.
+func frontendHandler() http.Handler {
+	sub, err := fs.Sub(webassets.Dist, "dist")
+	if err != nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "frontend not built: run `cd web && npm install && npm run build`", http.StatusServiceUnavailable)
+		})
+	}
+	return http.FileServer(http.FS(sub))
+}
+
+// ensureLocalServer creates the single-machine server row (id 1) if the
+// database is fresh, and backfills the dialable address on existing
+// rows created before migration 003. v0.1 is single-machine;
+// multi-machine servers are v0.2.
+//
+// Address source, in order: QIMING_SERVER_ADDRESS, QIMING_SERVER_NAME
+// (kept for compatibility — it used to double as the dial address),
+// then the stored name if it is itself a valid address. Name stays a
+// display label; subscriptions never read it as an address anymore.
+func ensureLocalServer(st store.Store) error {
+	addr := os.Getenv("QIMING_SERVER_ADDRESS")
+	if addr == "" {
+		addr = os.Getenv("QIMING_SERVER_NAME")
+	}
+	if addr != "" && !core.ValidAddress(addr) {
+		log.Printf("warning: QIMING_SERVER_ADDRESS/QIMING_SERVER_NAME %q is not a valid hostname/IP, ignoring it", addr)
+		addr = ""
+	}
+	servers, err := st.ListServers(context.Background())
+	if err != nil {
+		return err
+	}
+	if len(servers) == 0 {
+		name := os.Getenv("QIMING_SERVER_NAME")
+		if name == "" {
+			name = "local"
+		}
+		return st.CreateServer(context.Background(), &core.Server{Name: name, Address: addr, Status: "online"})
+	}
+	for _, sv := range servers {
+		if sv.Address != "" {
+			continue
+		}
+		fill := addr
+		if fill == "" && core.ValidAddress(sv.Name) && sv.Name != "localhost" {
+			fill = sv.Name
+		}
+		if fill == "" {
+			continue
+		}
+		sv.Address = fill
+		if err := st.UpdateServer(context.Background(), &sv); err != nil {
+			return err
+		}
+		log.Printf("backfilled server %d address from %q", sv.ID, fill)
+	}
+	return nil
+}
+
+// ensureAdmin creates the initial admin only when no admin exists.
+// Priority: QIMING_ADMIN_USER / QIMING_ADMIN_PASSWORD env, else a random
+// password printed exactly once in the startup log.
+func ensureAdmin(st store.Store) error {
+	n, err := st.CountAdmins(context.Background())
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	user := os.Getenv("QIMING_ADMIN_USER")
+	pass := os.Getenv("QIMING_ADMIN_PASSWORD")
+	if user == "" {
+		user = "admin"
+	}
+	if pass == "" {
+		b := make([]byte, 12)
+		if _, err := rand.Read(b); err != nil {
+			return err
+		}
+		pass = fmt.Sprintf("%x", b)
+		log.Printf("!!! FIRST RUN: initial admin %q created with password %q — log in and change it immediately", user, pass)
+	} else {
+		log.Printf("initial admin %q created from environment", user)
+	}
+	hash, err := api.HashPassword(pass)
+	if err != nil {
+		return err
+	}
+	return st.CreateUser(context.Background(), &core.User{
+		Username: user, PasswordHash: hash, Role: core.RoleAdmin, Status: core.StatusActive, TrafficResetDay: 1,
+	})
+}

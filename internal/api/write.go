@@ -1,0 +1,1034 @@
+// Write handlers for the admin API (v0.1): every route here is
+// admin-only (RequireAdmin) and every successful write lands an audit
+// log (architecture doc §8). Nothing here applies anything to the live
+// Xray config — creating or changing an inbound only records the desired
+// state with sync_status=pending; the Agent applies it (next step).
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/hayashi/qiming-panel/internal/core"
+	"github.com/hayashi/qiming-panel/internal/xrayconf"
+)
+
+// --- helpers ---
+
+func isNotFound(err error) bool { return errors.Is(err, sql.ErrNoRows) }
+
+func isUniqueViolation(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint")
+}
+
+func parsePathID(r *http.Request, param string) (int64, error) {
+	id, err := strconv.ParseInt(r.PathValue(param), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("invalid id")
+	}
+	return id, nil
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		http.Error(w, "bad request: invalid JSON", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+// decodePatchFields decodes a PATCH body into per-field raw JSON so the
+// handler can tell "absent" from "explicitly null".
+func decodePatchFields(w http.ResponseWriter, r *http.Request) (map[string]json.RawMessage, bool) {
+	var fields map[string]json.RawMessage
+	if err := json.NewDecoder(r.Body).Decode(&fields); err != nil || fields == nil {
+		http.Error(w, "bad request: invalid JSON", http.StatusBadRequest)
+		return nil, false
+	}
+	return fields, true
+}
+
+// audit records a write operation. The actor is the session user; the
+// error is deliberately ignored here (as in handleLogin) so a logging
+// failure cannot silently roll back a write that already landed.
+func (s *Server) audit(r *http.Request, action, target, detail string) {
+	var actorID *int64
+	if u := UserFromContext(r.Context()); u != nil {
+		actorID = &u.ID
+	}
+	_ = s.Store.AppendAudit(r.Context(), &core.AuditLog{
+		ActorUserID: actorID, Action: action, Target: target, Detail: detail,
+	})
+}
+
+// newUUIDv4 generates a random RFC 4122 version-4 UUID (no external
+// dependency — the skeleton only depends on go-sqlite3 and x/crypto).
+func newUUIDv4() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant 10
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+func isValidUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, c := range s {
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// --- inbound settings validation (doc §7) ---
+
+type inboundSettingsJSON struct {
+	Clients []struct {
+		ID   string `json:"id"`
+		Flow string `json:"flow"`
+	} `json:"clients"`
+}
+
+type inboundStreamJSON struct {
+	Network  string `json:"network"`
+	Security string `json:"security"`
+	Reality  struct {
+		Dest        string   `json:"dest"`
+		ServerNames []string `json:"serverNames"`
+		PrivateKey  string   `json:"privateKey"`
+		PublicKey   string   `json:"publicKey"`
+		ShortID     string   `json:"shortId"`
+		Fingerprint string   `json:"fingerprint"`
+	} `json:"realitySettings"`
+}
+
+// validateVLESSInbound checks the settings / stream_settings JSON of a
+// v0.1 inbound and builds the desired Xray config for structural
+// validation. It never writes anything: on error the caller must not
+// persist the inbound. The UUID used to build the sample config is
+// generated fresh and discarded — the stored settings are untouched.
+// v0.1 only accepts VLESS + REALITY over TCP with Vision flow.
+func validateVLESSInbound(port int, settingsRaw, streamRaw json.RawMessage) error {
+	if len(bytes.TrimSpace(settingsRaw)) == 0 || bytes.TrimSpace(settingsRaw)[0] != '{' {
+		return fmt.Errorf("settings must be a JSON object")
+	}
+	var settings inboundSettingsJSON
+	if err := json.Unmarshal(settingsRaw, &settings); err != nil {
+		return fmt.Errorf("settings: %w", err)
+	}
+	for _, c := range settings.Clients {
+		if !isValidUUID(c.ID) {
+			return fmt.Errorf("settings.clients: invalid uuid %q", c.ID)
+		}
+		if c.Flow != "" && c.Flow != "xtls-rprx-vision" {
+			return fmt.Errorf("settings.clients: unsupported flow %q (v0.1 only supports xtls-rprx-vision)", c.Flow)
+		}
+	}
+	if len(bytes.TrimSpace(streamRaw)) == 0 || bytes.TrimSpace(streamRaw)[0] != '{' {
+		return fmt.Errorf("stream_settings must be a JSON object")
+	}
+	var stream inboundStreamJSON
+	if err := json.Unmarshal(streamRaw, &stream); err != nil {
+		return fmt.Errorf("stream_settings: %w", err)
+	}
+	if stream.Network != "" && stream.Network != "tcp" {
+		return fmt.Errorf("stream_settings.network: unsupported network %q (v0.1 only supports tcp)", stream.Network)
+	}
+	if stream.Security != "reality" {
+		return fmt.Errorf("stream_settings.security: unsupported security %q (v0.1 only supports reality)", stream.Security)
+	}
+	r := stream.Reality
+	if r.Dest == "" {
+		return fmt.Errorf("stream_settings.realitySettings.dest is required")
+	}
+	if len(r.ServerNames) == 0 || r.ServerNames[0] == "" {
+		return fmt.Errorf("stream_settings.realitySettings.serverNames must not be empty")
+	}
+	if r.PrivateKey == "" || r.PublicKey == "" {
+		return fmt.Errorf("stream_settings.realitySettings requires a REALITY key pair (generate with `xray x25519`)")
+	}
+	if r.ShortID == "" {
+		return fmt.Errorf("stream_settings.realitySettings.shortId is required (xray requires a non-empty shortIds list)")
+	}
+	fingerprint := r.Fingerprint
+	if fingerprint == "" {
+		fingerprint = "chrome"
+	}
+	sampleUUID, err := newUUIDv4()
+	if err != nil {
+		return err
+	}
+	cfg, err := xrayconf.GenerateVLESSReality(xrayconf.InboundSpec{
+		Port:    port,
+		Clients: []xrayconf.ClientEntry{{ID: sampleUUID, Flow: "xtls-rprx-vision"}},
+		Reality: xrayconf.RealityParams{
+			Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
+			PublicKey: r.PublicKey, ShortID: r.ShortID, Fingerprint: fingerprint,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return xrayconf.ValidateStructural(cfg)
+}
+
+// --- users ---
+
+type createUserRequest struct {
+	Username          string     `json:"username"`
+	Password          string     `json:"password"`
+	Role              string     `json:"role"`
+	Status            string     `json:"status"`
+	PlanID            *int64     `json:"plan_id"`
+	ExpiresAt         *time.Time `json:"expires_at"`
+	TrafficLimitBytes int64      `json:"traffic_limit_bytes"`
+	TrafficResetDay   int        `json:"traffic_reset_day"`
+}
+
+func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+	var req createUserRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	req.Username = strings.TrimSpace(req.Username)
+	if req.Username == "" || len(req.Username) > 64 {
+		http.Error(w, "username is required (max 64 chars)", http.StatusBadRequest)
+		return
+	}
+	if len(req.Password) < 8 {
+		http.Error(w, "password must be at least 8 characters", http.StatusBadRequest)
+		return
+	}
+	role := core.Role(req.Role)
+	if role == "" {
+		role = core.RoleUser
+	}
+	if role != core.RoleAdmin && role != core.RoleUser {
+		http.Error(w, "role must be admin or user", http.StatusBadRequest)
+		return
+	}
+	status := core.Status(req.Status)
+	if status == "" {
+		status = core.StatusActive
+	}
+	if status != core.StatusActive && status != core.StatusDisabled && status != core.StatusExpired {
+		http.Error(w, "status must be active, disabled or expired", http.StatusBadRequest)
+		return
+	}
+	if req.TrafficLimitBytes < 0 {
+		http.Error(w, "traffic_limit_bytes must be >= 0", http.StatusBadRequest)
+		return
+	}
+	resetDay := req.TrafficResetDay
+	if resetDay == 0 {
+		resetDay = 1
+	}
+	if resetDay < 1 || resetDay > 31 {
+		http.Error(w, "traffic_reset_day must be 1-31", http.StatusBadRequest)
+		return
+	}
+	var planID *int64
+	if req.PlanID != nil && *req.PlanID != 0 {
+		if _, err := s.Store.GetPlanByID(r.Context(), *req.PlanID); err != nil {
+			http.Error(w, "plan not found", http.StatusBadRequest)
+			return
+		}
+		planID = req.PlanID
+	}
+	if _, err := s.Store.GetUserByUsername(r.Context(), req.Username); err == nil {
+		http.Error(w, "username already exists", http.StatusConflict)
+		return
+	} else if !isNotFound(err) {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	hash, err := HashPassword(req.Password)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	u := &core.User{
+		Username: req.Username, PasswordHash: hash, Role: role, Status: status,
+		PlanID: planID, ExpiresAt: req.ExpiresAt,
+		TrafficLimitBytes: req.TrafficLimitBytes, TrafficResetDay: resetDay,
+	}
+	if err := s.Store.CreateUser(r.Context(), u); err != nil {
+		if isUniqueViolation(err) {
+			http.Error(w, "username already exists", http.StatusConflict)
+			return
+		}
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.audit(r, "user.create", u.Username, fmt.Sprintf("role=%s status=%s", u.Role, u.Status))
+	writeJSON(w, http.StatusCreated, u)
+}
+
+// --- plans ---
+
+type createPlanRequest struct {
+	Name              string `json:"name"`
+	TrafficLimitBytes int64  `json:"traffic_limit_bytes"`
+	DurationDays      int    `json:"duration_days"`
+	NodeGroupID       *int64 `json:"node_group_id"`
+	PriceNote         string `json:"price_note"`
+}
+
+func (s *Server) handleCreatePlan(w http.ResponseWriter, r *http.Request) {
+	var req createPlanRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		http.Error(w, "name is required", http.StatusBadRequest)
+		return
+	}
+	if req.TrafficLimitBytes < 0 {
+		http.Error(w, "traffic_limit_bytes must be >= 0", http.StatusBadRequest)
+		return
+	}
+	if req.DurationDays == 0 {
+		req.DurationDays = 30
+	}
+	if req.DurationDays < 0 {
+		http.Error(w, "duration_days must be >= 0", http.StatusBadRequest)
+		return
+	}
+	p := &core.Plan{
+		Name: req.Name, TrafficLimitBytes: req.TrafficLimitBytes,
+		DurationDays: req.DurationDays, NodeGroupID: req.NodeGroupID, PriceNote: req.PriceNote,
+	}
+	if err := s.Store.CreatePlan(r.Context(), p); err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.audit(r, "plan.create", p.Name, fmt.Sprintf("duration_days=%d", p.DurationDays))
+	writeJSON(w, http.StatusCreated, p)
+}
+
+// --- inbounds ---
+
+type createInboundRequest struct {
+	ServerID       int64           `json:"server_id"`
+	Protocol       string          `json:"protocol"`
+	Port           int             `json:"port"`
+	Settings       json.RawMessage `json:"settings"`
+	StreamSettings json.RawMessage `json:"stream_settings"`
+	Name           string          `json:"name"`
+	GroupID        *int64          `json:"group_id"`
+	Sort           int             `json:"sort"`
+}
+
+// portInUse reports whether an enabled inbound already listens on the
+// port on this server. A disabled inbound does not reserve its port —
+// the desired config only ever contains enabled inbounds.
+func (s *Server) portInUse(ctx context.Context, serverID int64, port int, excludeID int64) (bool, error) {
+	inbounds, err := s.Store.ListInboundsByServer(ctx, serverID)
+	if err != nil {
+		return false, err
+	}
+	for _, in := range inbounds {
+		if in.ID != excludeID && in.Enabled && in.Port == port {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
+	var req createInboundRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	serverID := req.ServerID
+	if serverID == 0 {
+		serverID = 1 // v0.1 single-machine: the local server.
+	}
+	if _, err := s.Store.GetServerByID(r.Context(), serverID); err != nil {
+		http.Error(w, "server not found", http.StatusBadRequest)
+		return
+	}
+	protocol := req.Protocol
+	if protocol == "" {
+		protocol = "vless"
+	}
+	if protocol != "vless" {
+		http.Error(w, "unsupported protocol "+protocol+": v0.1 only supports vless (trojan/shadowsocks arrive in v0.2)", http.StatusBadRequest)
+		return
+	}
+	if req.Port < 1 || req.Port > 65535 {
+		http.Error(w, "port must be 1-65535", http.StatusBadRequest)
+		return
+	}
+	if req.Settings == nil || req.StreamSettings == nil {
+		http.Error(w, "settings and stream_settings are required", http.StatusBadRequest)
+		return
+	}
+	// Build the desired config and structurally validate it BEFORE
+	// anything is persisted (doc §7/§8): a bad config never lands.
+	if err := validateVLESSInbound(req.Port, req.Settings, req.StreamSettings); err != nil {
+		http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	inUse, err := s.portInUse(r.Context(), serverID, req.Port, 0)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if inUse {
+		http.Error(w, "port already in use on this server", http.StatusConflict)
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = fmt.Sprintf("启明-%d", req.Port)
+	}
+	in := &core.Inbound{
+		ServerID: serverID, Protocol: "vless", Port: req.Port,
+		Settings: string(req.Settings), StreamSettings: string(req.StreamSettings),
+		ConfigVersion: 1, SyncStatus: "pending", Enabled: true,
+	}
+	// The inbound is the node's single source of truth (doc §4): the
+	// node is auto-synced at creation. There is no create-node API.
+	node := &core.Node{
+		Name: name, GroupID: req.GroupID, Enabled: true, Sort: req.Sort,
+	}
+	if err := s.Store.CreateInboundWithNode(r.Context(), in, node); err != nil {
+		if isUniqueViolation(err) {
+			http.Error(w, "port already in use on this server", http.StatusConflict)
+			return
+		}
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.notifyApply(in.ID)
+	s.audit(r, "inbound.create", fmt.Sprintf("inbound:%d", in.ID),
+		fmt.Sprintf("protocol=vless port=%d sync_status=pending", in.Port))
+	writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
+}
+
+// --- clients (grants) ---
+
+type createClientRequest struct {
+	InboundID int64 `json:"inbound_id"`
+}
+
+func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
+	userID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	var req createClientRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	u, err := s.Store.GetUserByID(r.Context(), userID)
+	if err != nil {
+		http.Error(w, "user not found", http.StatusNotFound)
+		return
+	}
+	if req.InboundID <= 0 {
+		http.Error(w, "inbound_id is required", http.StatusBadRequest)
+		return
+	}
+	in, err := s.Store.GetInboundByID(r.Context(), req.InboundID)
+	if err != nil {
+		http.Error(w, "inbound not found", http.StatusBadRequest)
+		return
+	}
+	if !in.Enabled {
+		http.Error(w, "inbound is disabled", http.StatusBadRequest)
+		return
+	}
+	if u.Status != core.StatusActive {
+		http.Error(w, "user is not active", http.StatusBadRequest)
+		return
+	}
+	if core.IsExpired(*u, time.Now()) {
+		http.Error(w, "user expired", http.StatusBadRequest)
+		return
+	}
+	clients, err := s.Store.ListClientsByUser(r.Context(), userID)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	for _, c := range clients {
+		if c.InboundID == req.InboundID {
+			http.Error(w, "client already exists for this inbound", http.StatusConflict)
+			return
+		}
+	}
+	uuid, err := newUUIDv4()
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	c := &core.Client{UserID: userID, InboundID: req.InboundID, UUID: uuid, Enabled: true}
+	if err := s.Store.CreateClient(r.Context(), c); err != nil {
+		if isUniqueViolation(err) {
+			http.Error(w, "client already exists for this inbound", http.StatusConflict)
+			return
+		}
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	// A new grant changes the merged desired config: bump the version
+	// and mark the inbound pending so the Agent re-applies it.
+	s.markInboundsPending(r.Context(), []int64{req.InboundID})
+	s.audit(r, "client.create", fmt.Sprintf("user:%d inbound:%d", userID, req.InboundID), "uuid issued")
+	writeJSON(w, http.StatusCreated, c)
+}
+
+// --- subscriptions ---
+
+func (s *Server) handleIssueSubscription(w http.ResponseWriter, r *http.Request) {
+	userID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if _, err := s.Store.GetUserByID(r.Context(), userID); err != nil {
+		http.Error(w, "user not found", http.StatusNotFound)
+		return
+	}
+	plaintext, hash, err := NewSubscriptionToken()
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	sub := &core.Subscription{UserID: userID, TokenHash: hash}
+	if err := s.Store.CreateSubscription(r.Context(), sub); err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.audit(r, "subscription.issue", fmt.Sprintf("user:%d", userID), fmt.Sprintf("subscription:%d", sub.ID))
+	// The plaintext token is returned exactly once, in this response.
+	// Only its hash is stored; it can never be read back again.
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id": sub.ID, "user_id": sub.UserID, "token": plaintext, "created_at": sub.CreatedAt,
+	})
+}
+
+func (s *Server) handleRevokeSubscription(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	sub, err := s.Store.GetSubscriptionByID(r.Context(), id)
+	if err != nil {
+		http.Error(w, "subscription not found", http.StatusNotFound)
+		return
+	}
+	if err := s.Store.RevokeSubscription(r.Context(), id); err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.audit(r, "subscription.revoke", fmt.Sprintf("subscription:%d", id),
+		fmt.Sprintf("user:%d", sub.UserID))
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "revoked": true})
+}
+
+// --- password change (separate from PATCH: the password never travels
+// in a general-purpose update body) ---
+
+type changePasswordRequest struct {
+	Password string `json:"password"`
+}
+
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	userID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	var req changePasswordRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	if len(req.Password) < 8 {
+		http.Error(w, "password must be at least 8 characters", http.StatusBadRequest)
+		return
+	}
+	u, err := s.Store.GetUserByID(r.Context(), userID)
+	if err != nil {
+		http.Error(w, "user not found", http.StatusNotFound)
+		return
+	}
+	hash, err := HashPassword(req.Password)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	u.PasswordHash = hash
+	if err := s.Store.UpdateUser(r.Context(), u); err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.audit(r, "user.password_change", u.Username, "")
+	writeJSON(w, http.StatusOK, map[string]any{"id": u.ID, "updated": true})
+}
+
+// --- user update / disable ---
+
+// disableUser soft-disables a user and invalidates its grants (doc §6:
+// on disable, the user's clients are disabled and its subscription
+// tokens are revoked; traffic stats are kept for reconciliation).
+// The user's inbounds are marked pending: their merged desired config
+// just lost a client, so the Agent must re-apply them.
+func (s *Server) disableUser(ctx context.Context, u *core.User) error {
+	clients, _ := s.Store.ListClientsByUser(ctx, u.ID)
+	u.Status = core.StatusDisabled
+	if err := s.Store.UpdateUser(ctx, u); err != nil {
+		return err
+	}
+	if err := s.Store.DisableClientsByUser(ctx, u.ID); err != nil {
+		return err
+	}
+	if err := s.Store.RevokeSubscriptionsByUser(ctx, u.ID); err != nil {
+		return err
+	}
+	ids := make([]int64, 0, len(clients))
+	for _, c := range clients {
+		ids = append(ids, c.InboundID)
+	}
+	s.markInboundsPending(ctx, ids)
+	return nil
+}
+
+// PATCH /admin/users/{id} — only status / plan_id / expires_at /
+// traffic_limit_bytes are mutable here. Password changes go through
+// POST /admin/users/{id}/password; role/username are immutable.
+func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request) {
+	userID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	u, err := s.Store.GetUserByID(r.Context(), userID)
+	if err != nil {
+		http.Error(w, "user not found", http.StatusNotFound)
+		return
+	}
+	fields, ok := decodePatchFields(w, r)
+	if !ok {
+		return
+	}
+	wasDisabled := u.Status == core.StatusDisabled
+	var changed []string
+	for k, raw := range fields {
+		switch k {
+		case "status":
+			var v string
+			if err := json.Unmarshal(raw, &v); err != nil {
+				http.Error(w, "status must be a string", http.StatusBadRequest)
+				return
+			}
+			st := core.Status(v)
+			if st != core.StatusActive && st != core.StatusDisabled && st != core.StatusExpired {
+				http.Error(w, "status must be active, disabled or expired", http.StatusBadRequest)
+				return
+			}
+			u.Status = st
+			changed = append(changed, "status")
+		case "plan_id":
+			if string(raw) == "null" {
+				u.PlanID = nil
+			} else {
+				var v int64
+				if err := json.Unmarshal(raw, &v); err != nil || v < 0 {
+					http.Error(w, "plan_id must be a non-negative integer", http.StatusBadRequest)
+					return
+				}
+				if v == 0 {
+					u.PlanID = nil
+				} else {
+					if _, err := s.Store.GetPlanByID(r.Context(), v); err != nil {
+						http.Error(w, "plan not found", http.StatusBadRequest)
+						return
+					}
+					u.PlanID = &v
+				}
+			}
+			changed = append(changed, "plan_id")
+		case "expires_at":
+			if string(raw) == "null" {
+				u.ExpiresAt = nil
+			} else {
+				var v string
+				if err := json.Unmarshal(raw, &v); err != nil {
+					http.Error(w, "expires_at must be an RFC3339 string or null", http.StatusBadRequest)
+					return
+				}
+				t, err := time.Parse(time.RFC3339, v)
+				if err != nil {
+					http.Error(w, "expires_at must be an RFC3339 string or null", http.StatusBadRequest)
+					return
+				}
+				u.ExpiresAt = &t
+			}
+			changed = append(changed, "expires_at")
+		case "traffic_limit_bytes":
+			var v int64
+			if err := json.Unmarshal(raw, &v); err != nil || v < 0 {
+				http.Error(w, "traffic_limit_bytes must be >= 0", http.StatusBadRequest)
+				return
+			}
+			u.TrafficLimitBytes = v
+			changed = append(changed, "traffic_limit_bytes")
+		default:
+			http.Error(w, "unknown field "+k, http.StatusBadRequest)
+			return
+		}
+	}
+	if len(changed) == 0 {
+		writeJSON(w, http.StatusOK, u)
+		return
+	}
+	if u.Status == core.StatusDisabled && !wasDisabled {
+		if err := s.disableUser(r.Context(), u); err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+	} else if err := s.Store.UpdateUser(r.Context(), u); err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	} else {
+		// status / expires_at / traffic_limit_bytes all feed the
+		// active-client filter (desired.go), so changing any of them
+		// changes the desired config: mark the user's inbounds
+		// pending so auto-apply re-runs. Without this, setting a
+		// user expired (or re-enabling one) would leave the live
+		// config serving the old membership.
+		affectsActive := false
+		for _, c := range changed {
+			if c == "status" || c == "expires_at" || c == "traffic_limit_bytes" {
+				affectsActive = true
+				break
+			}
+		}
+		if affectsActive {
+			// Re-enabling a disabled user restores its grants (the
+			// mirror of disableUser): otherwise the grants stay
+			// disabled forever and the user can never be served
+			// again (ADR-003). Do it before marking pending so the
+			// desired config includes them.
+			if wasDisabled && u.Status == core.StatusActive {
+				if err := s.Store.EnableClientsByUser(r.Context(), userID); err != nil {
+					http.Error(w, "internal error", http.StatusInternalServerError)
+					return
+				}
+			}
+			clients, _ := s.Store.ListClientsByUser(r.Context(), userID)
+			ids := make([]int64, 0, len(clients))
+			for _, c := range clients {
+				ids = append(ids, c.InboundID)
+			}
+			s.markInboundsPending(r.Context(), ids)
+		}
+	}
+	s.audit(r, "user.update", u.Username, "changed: "+strings.Join(changed, ","))
+	writeJSON(w, http.StatusOK, u)
+}
+
+// DELETE /admin/users/{id} — soft-disable only, never a physical delete
+// (doc §6). Idempotent: disabling an already-disabled user is a no-op.
+func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
+	userID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	u, err := s.Store.GetUserByID(r.Context(), userID)
+	if err != nil {
+		http.Error(w, "user not found", http.StatusNotFound)
+		return
+	}
+	if u.Status != core.StatusDisabled {
+		if err := s.disableUser(r.Context(), u); err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		s.audit(r, "user.disable", u.Username, "")
+	}
+	writeJSON(w, http.StatusOK, u)
+}
+
+// --- inbound update / disable ---
+
+// PATCH /admin/inbounds/{id} — settings / stream_settings / port /
+// enabled / name. Changing anything that affects the desired Xray config
+// bumps config_version and resets sync_status to pending (the Agent
+// re-applies it); changing only the node display name does not.
+// The node display name is auto-synced from the inbound (doc §4).
+func (s *Server) handlePatchInbound(w http.ResponseWriter, r *http.Request) {
+	inboundID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	in, err := s.Store.GetInboundByID(r.Context(), inboundID)
+	if err != nil {
+		http.Error(w, "inbound not found", http.StatusNotFound)
+		return
+	}
+	fields, ok := decodePatchFields(w, r)
+	if !ok {
+		return
+	}
+	newSettings := json.RawMessage(in.Settings)
+	newStream := json.RawMessage(in.StreamSettings)
+	desiredChanged := false
+	var changed []string
+	var newName *string
+	for k, raw := range fields {
+		switch k {
+		case "port":
+			var v int
+			if err := json.Unmarshal(raw, &v); err != nil || v < 1 || v > 65535 {
+				http.Error(w, "port must be 1-65535", http.StatusBadRequest)
+				return
+			}
+			if v != in.Port {
+				inUse, err := s.portInUse(r.Context(), in.ServerID, v, in.ID)
+				if err != nil {
+					http.Error(w, "internal error", http.StatusInternalServerError)
+					return
+				}
+				if inUse {
+					http.Error(w, "port already in use on this server", http.StatusConflict)
+					return
+				}
+				in.Port = v
+				desiredChanged = true
+			}
+			changed = append(changed, "port")
+		case "settings":
+			newSettings = raw
+			desiredChanged = true
+			changed = append(changed, "settings")
+		case "stream_settings":
+			newStream = raw
+			desiredChanged = true
+			changed = append(changed, "stream_settings")
+		case "enabled":
+			var v bool
+			if err := json.Unmarshal(raw, &v); err != nil {
+				http.Error(w, "enabled must be a boolean", http.StatusBadRequest)
+				return
+			}
+			if v != in.Enabled {
+				in.Enabled = v
+				desiredChanged = true
+			}
+			changed = append(changed, "enabled")
+		case "name":
+			var v string
+			if err := json.Unmarshal(raw, &v); err != nil || strings.TrimSpace(v) == "" {
+				http.Error(w, "name must be a non-empty string", http.StatusBadRequest)
+				return
+			}
+			newName = &v
+			changed = append(changed, "name")
+		default:
+			http.Error(w, "unknown field "+k, http.StatusBadRequest)
+			return
+		}
+	}
+	if len(changed) == 0 {
+		writeJSON(w, http.StatusOK, in)
+		return
+	}
+	if desiredChanged {
+		// Re-validate the (possibly changed) desired config before
+		// persisting — a bad config never lands (doc §7/§8).
+		if err := validateVLESSInbound(in.Port, newSettings, newStream); err != nil {
+			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		in.Settings = string(newSettings)
+		in.StreamSettings = string(newStream)
+		in.ConfigVersion++
+		in.SyncStatus = "pending"
+	}
+	if err := s.Store.UpdateInbound(r.Context(), in); err != nil {
+		if isUniqueViolation(err) {
+			http.Error(w, "port already in use on this server", http.StatusConflict)
+			return
+		}
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if newName != nil {
+		if node, err := s.Store.GetNodeByInboundID(r.Context(), in.ID); err == nil && node != nil {
+			node.Name = strings.TrimSpace(*newName)
+			_ = s.Store.UpdateNode(r.Context(), node)
+		}
+	}
+	if desiredChanged {
+		s.notifyApply(in.ID)
+	}
+	s.audit(r, "inbound.update", fmt.Sprintf("inbound:%d", in.ID), "changed: "+strings.Join(changed, ","))
+	writeJSON(w, http.StatusOK, in)
+}
+
+// DELETE /admin/inbounds/{id} — soft-disable only, never a physical
+// delete (doc §6). The inbound leaves the desired config (version bump
+// + pending so the Agent re-applies) and its nodes are disabled with it.
+func (s *Server) handleDeleteInbound(w http.ResponseWriter, r *http.Request) {
+	inboundID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	in, err := s.Store.GetInboundByID(r.Context(), inboundID)
+	if err != nil {
+		http.Error(w, "inbound not found", http.StatusNotFound)
+		return
+	}
+	if in.Enabled {
+		in.Enabled = false
+		in.SyncStatus = "pending"
+		in.ConfigVersion++
+		if err := s.Store.UpdateInbound(r.Context(), in); err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if nodes, err := s.Store.ListNodesByInbound(r.Context(), in.ID); err == nil {
+			for _, n := range nodes {
+				n.Enabled = false
+				_ = s.Store.UpdateNode(r.Context(), &n)
+			}
+		}
+		s.notifyApply(in.ID)
+		s.audit(r, "inbound.disable", fmt.Sprintf("inbound:%d", in.ID), fmt.Sprintf("port=%d", in.Port))
+	}
+	writeJSON(w, http.StatusOK, in)
+}
+
+// --- nodes (synced from inbounds — no create-node API, doc §4) ---
+
+// POST /admin/nodes/{id}/toggle — flips the node's enabled flag, or sets
+// it explicitly with {"enabled": true|false}. Only the flag is mutable
+// here; name/sort go through PATCH /admin/nodes/{id}.
+func (s *Server) handleToggleNode(w http.ResponseWriter, r *http.Request) {
+	nodeID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	n, err := s.Store.GetNodeByID(r.Context(), nodeID)
+	if err != nil {
+		http.Error(w, "node not found", http.StatusNotFound)
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, "bad request: invalid JSON", http.StatusBadRequest)
+		return
+	}
+	if req.Enabled != nil {
+		n.Enabled = *req.Enabled
+	} else {
+		n.Enabled = !n.Enabled
+	}
+	if err := s.Store.UpdateNode(r.Context(), n); err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	// A node toggle changes what subscriptions show, not the desired
+	// Xray config — but notify anyway: the applier re-checks and skips
+	// when the inbound is already synced, so this is free.
+	s.notifyApply(n.InboundID)
+	s.audit(r, "node.toggle", fmt.Sprintf("node:%d", n.ID), fmt.Sprintf("enabled=%v", n.Enabled))
+	writeJSON(w, http.StatusOK, n)
+}
+
+// PATCH /admin/nodes/{id} — display-model fields only: enabled / sort /
+// name. Protocol parameters live on the inbound and are never edited here.
+func (s *Server) handlePatchNode(w http.ResponseWriter, r *http.Request) {
+	nodeID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	n, err := s.Store.GetNodeByID(r.Context(), nodeID)
+	if err != nil {
+		http.Error(w, "node not found", http.StatusNotFound)
+		return
+	}
+	fields, ok := decodePatchFields(w, r)
+	if !ok {
+		return
+	}
+	var changed []string
+	for k, raw := range fields {
+		switch k {
+		case "enabled":
+			var v bool
+			if err := json.Unmarshal(raw, &v); err != nil {
+				http.Error(w, "enabled must be a boolean", http.StatusBadRequest)
+				return
+			}
+			n.Enabled = v
+			changed = append(changed, "enabled")
+		case "sort":
+			var v int
+			if err := json.Unmarshal(raw, &v); err != nil || v < 0 {
+				http.Error(w, "sort must be >= 0", http.StatusBadRequest)
+				return
+			}
+			n.Sort = v
+			changed = append(changed, "sort")
+		case "name":
+			var v string
+			if err := json.Unmarshal(raw, &v); err != nil || strings.TrimSpace(v) == "" {
+				http.Error(w, "name must be a non-empty string", http.StatusBadRequest)
+				return
+			}
+			n.Name = strings.TrimSpace(v)
+			changed = append(changed, "name")
+		default:
+			http.Error(w, "unknown field "+k, http.StatusBadRequest)
+			return
+		}
+	}
+	if len(changed) == 0 {
+		writeJSON(w, http.StatusOK, n)
+		return
+	}
+	if err := s.Store.UpdateNode(r.Context(), n); err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.notifyApply(n.InboundID)
+	s.audit(r, "node.update", fmt.Sprintf("node:%d", n.ID), "changed: "+strings.Join(changed, ","))
+	writeJSON(w, http.StatusOK, n)
+}

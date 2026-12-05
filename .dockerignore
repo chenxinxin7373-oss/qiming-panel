@@ -1,0 +1,13 @@
+# Build context exclusions — keeps `docker build` small and avoids
+# shipping dev-only files (local Xray binary, temp data, VCS) into the image.
+.git
+.gitignore
+.tools
+data
+bin
+*.db
+*.log
+node_modules
+web/node_modules
+web/dist
+.DS_Store
