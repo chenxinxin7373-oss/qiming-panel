@@ -218,9 +218,12 @@ func (s *Server) suggestPort(ctx context.Context, serverID int64, preferred int)
 }
 
 // GET /inbounds/port-check?server_id=&port= — reports whether the port
-// is already used by an enabled inbound on this server and suggests a
-// free one. The form calls it on blur, before submitting, so a
-// conflict is a friendly inline hint instead of a post-submit 409.
+// is already used by an enabled inbound on this server, or is one of
+// the Master's own listen ports (ADR-011), and suggests a free one.
+// The form calls it on blur, before submitting, so a conflict is a
+// friendly inline hint instead of a post-submit 409. "reason" is only
+// present when in_use: it tells the form why — an inbound, or the
+// panel itself ("已被面板自身占用（面板 HTTPS 端口）").
 func (s *Server) handlePortCheck(w http.ResponseWriter, r *http.Request) {
 	serverID := int64(1)
 	if q := r.URL.Query().Get("server_id"); q != "" {
@@ -247,9 +250,17 @@ func (s *Server) handlePortCheck(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"server_id": serverID, "port": port, "in_use": inUse, "suggested_port": suggested,
-	})
+	}
+	if inUse {
+		if label, ok := s.reservedPortReason(r.Context(), serverID, port); ok {
+			resp["reason"] = "已被面板自身占用（" + label + "）"
+		} else {
+			resp["reason"] = "已被该服务器上的另一个入站占用"
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 type probeRequest struct {

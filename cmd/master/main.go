@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -176,6 +177,29 @@ func main() {
 	if err := apiSrv.StartAutoApply(); err != nil {
 		log.Printf("auto-apply startup scan: %v", err)
 	}
+	// Reserved ports (ADR-011): the Master's own listen ports are off
+	// limits for inbounds — suggestPort / port-check / create / PATCH
+	// all treat them as taken on the local server. The values come
+	// from the actual listen configuration, never hardcoded numbers:
+	// the plain panel port is always reserved, and the TLS + ACME
+	// HTTP-01 ports only when ACME is actually on — with ACME off,
+	// 443/80 stay free for inbounds (the v0.1 default). The plain
+	// panel port stays reserved in ACME mode too: the panel falls
+	// back to it when ACME is switched off, and the deployment maps
+	// it — an inbound squatting there would break the next startup.
+	reserved := map[int]string{}
+	if p, ok := addrPort(*addr); ok {
+		reserved[p] = "面板 HTTP 端口"
+	}
+	if acmeEnabled {
+		if p, ok := addrPort(tlsAddr); ok {
+			reserved[p] = "面板 HTTPS 端口"
+		}
+		if p, ok := addrPort(httpChallengeAddr); ok {
+			reserved[p] = "ACME HTTP-01 端口"
+		}
+	}
+	apiSrv.SetReservedPorts(reserved)
 	if !autoApply {
 		// ADR-004: with automatic triggers off, a restart does NOT
 		// bring Xray back — say so at startup, not only in docs.
@@ -210,6 +234,25 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("serve: %v", err)
 	}
+}
+
+// addrPort extracts the TCP port from a listen address like
+// ":12889", "127.0.0.1:8443" or "[::1]:8443". A bare port ("12889")
+// is accepted too. ok=false when the address carries no usable port
+// (an unparseable address is skipped, not fatal — the reservation is
+// a guard, and a bad listen address fails startup loudly elsewhere).
+func addrPort(addr string) (int, bool) {
+	if _, portStr, err := net.SplitHostPort(addr); err == nil {
+		p, err := strconv.Atoi(portStr)
+		if err != nil || p < 1 || p > 65535 {
+			return 0, false
+		}
+		return p, true
+	}
+	if p, err := strconv.Atoi(strings.TrimSpace(addr)); err == nil && p >= 1 && p <= 65535 {
+		return p, true
+	}
+	return 0, false
 }
 
 // envBool reads a boolean env var with a default.

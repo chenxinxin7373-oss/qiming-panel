@@ -400,3 +400,90 @@ func TestInboundLinkAndPing(t *testing.T) {
 		t.Fatalf("ping listening: %+v", ping)
 	}
 }
+
+func TestReservedPorts(t *testing.T) {
+	st, srv, h, admin := newSimpleTestServer(t, "fake")
+	ctx := context.Background()
+	// The Master's own listen ports, as main.go passes them in from
+	// the configured addresses (ADR-011).
+	srv.SetReservedPorts(map[int]string{
+		8443:  "面板 HTTPS 端口",
+		12889: "面板 HTTP 端口",
+		80:    "ACME HTTP-01 端口",
+	})
+	reserved := map[int]bool{8443: true, 12889: true, 80: true}
+	type check struct {
+		Port          int    `json:"port"`
+		InUse         bool   `json:"in_use"`
+		SuggestedPort int    `json:"suggested_port"`
+		Reason        string `json:"reason"`
+	}
+
+	// Port-check: a reserved port is reported taken, the reason names
+	// the panel itself, and the suggestion skips all three reserved
+	// ports — the 2026-12-06 clone bug (suggestion 8443) must not
+	// recur.
+	for _, p := range []int{8443, 12889, 80} {
+		code, body, _ := doReq(t, h, "GET", fmt.Sprintf("/api/v1/admin/inbounds/port-check?server_id=1&port=%d", p), "", admin)
+		expectCode(t, "port-check reserved", code, http.StatusOK, body)
+		var c check
+		if err := json.Unmarshal([]byte(body), &c); err != nil {
+			t.Fatalf("decode port-check: %v", err)
+		}
+		if !c.InUse || !strings.Contains(c.Reason, "面板自身") || reserved[c.SuggestedPort] || c.SuggestedPort <= 0 {
+			t.Fatalf("port-check reserved %d: %+v", p, c)
+		}
+	}
+	// A free port is unaffected: no reason, suggestion is itself.
+	code, body, _ := doReq(t, h, "GET", "/api/v1/admin/inbounds/port-check?server_id=1&port=443", "", admin)
+	expectCode(t, "port-check free", code, http.StatusOK, body)
+	var c check
+	if err := json.Unmarshal([]byte(body), &c); err != nil {
+		t.Fatalf("decode port-check: %v", err)
+	}
+	if c.InUse || c.Reason != "" || c.SuggestedPort != 443 {
+		t.Fatalf("port-check free 443: %+v", c)
+	}
+
+	// Simple create on a reserved port: 409 naming the panel.
+	code, body, _ = doReq(t, h, "POST", "/api/v1/admin/inbounds/simple",
+		`{"port":8443,"dest":"www.microsoft.com"}`, admin)
+	expectCode(t, "simple create reserved", code, http.StatusConflict, body)
+	if !strings.Contains(body, "面板自身") {
+		t.Fatalf("simple create reserved body: %q", body)
+	}
+
+	// Create one real inbound on 443, then PATCH it onto a reserved
+	// port (409) and clone it (the clone must not get a reserved port).
+	code, body, _ = doReq(t, h, "POST", "/api/v1/admin/inbounds/simple",
+		`{"dest":"www.microsoft.com"}`, admin)
+	expectCode(t, "simple create 443", code, http.StatusCreated, body)
+	created := mustDecode[simpleCreated](t, body)
+	code, body, _ = doReq(t, h, "PATCH", fmt.Sprintf("/api/v1/admin/inbounds/%d", created.Inbound.ID),
+		`{"port":12889}`, admin)
+	expectCode(t, "patch to reserved", code, http.StatusConflict, body)
+	if !strings.Contains(body, "面板自身") {
+		t.Fatalf("patch to reserved body: %q", body)
+	}
+	code, body, _ = doReq(t, h, "POST", fmt.Sprintf("/api/v1/admin/inbounds/%d/clone", created.Inbound.ID), "", admin)
+	expectCode(t, "clone", code, http.StatusCreated, body)
+	cloned := mustDecode[simpleCreated](t, body)
+	if reserved[cloned.Inbound.Port] {
+		t.Fatalf("clone got reserved port %d", cloned.Inbound.Port)
+	}
+
+	// Remote servers are unaffected: the Master's ports live on
+	// another host there, so 8443 is free on a remote server.
+	remote := &core.Server{Name: "remote", Address: "203.0.113.1", Status: "online", AgentTokenHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+	if err := st.CreateServer(ctx, remote); err != nil {
+		t.Fatalf("CreateServer remote: %v", err)
+	}
+	code, body, _ = doReq(t, h, "GET", fmt.Sprintf("/api/v1/admin/inbounds/port-check?server_id=%d&port=8443", remote.ID), "", admin)
+	expectCode(t, "port-check remote", code, http.StatusOK, body)
+	if err := json.Unmarshal([]byte(body), &c); err != nil {
+		t.Fatalf("decode port-check: %v", err)
+	}
+	if c.InUse || c.Reason != "" || c.SuggestedPort != 8443 {
+		t.Fatalf("port-check remote 8443: %+v", c)
+	}
+}

@@ -354,7 +354,7 @@ function SimpleInboundFields(props: {
         />
         {props.portCheck && Number(f.port) === props.portCheck.port && props.portCheck.in_use && (
           <small style={{ color: '#b45309' }}>
-            端口 {props.portCheck.port} 已被该服务器上的另一个入站占用。
+            端口 {props.portCheck.port} {props.portCheck.reason || '已被该服务器上的另一个入站占用'}。
             {props.portCheck.suggested_port > 0 && (
               <>
                 {' '}

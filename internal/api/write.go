@@ -646,8 +646,13 @@ type createInboundRequest struct {
 }
 
 // portInUse reports whether an enabled inbound already listens on the
-// port on this server. A disabled inbound does not reserve its port —
-// the desired config only ever contains enabled inbounds.
+// port on this server — or the port is one of the Master's own listen
+// ports on the local server (ADR-011). A disabled inbound does not
+// reserve its port — the desired config only ever contains enabled
+// inbounds. Every place that hands out or accepts a port goes through
+// here (suggestPort, port-check, create, PATCH), so one check covers
+// the whole path: a reserved port can neither be suggested nor
+// created, even by a direct API call that bypasses the form.
 func (s *Server) portInUse(ctx context.Context, serverID int64, port int, excludeID int64) (bool, error) {
 	inbounds, err := s.Store.ListInboundsByServer(ctx, serverID)
 	if err != nil {
@@ -657,6 +662,9 @@ func (s *Server) portInUse(ctx context.Context, serverID int64, port int, exclud
 		if in.ID != excludeID && in.Enabled && in.Port == port {
 			return true, nil
 		}
+	}
+	if _, ok := s.reservedPortReason(ctx, serverID, port); ok {
+		return true, nil
 	}
 	return false, nil
 }
@@ -771,7 +779,7 @@ func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol 
 		return nil, nil, http.StatusInternalServerError, fmt.Errorf("internal error")
 	}
 	if inUse {
-		return nil, nil, http.StatusConflict, fmt.Errorf("port already in use on this server")
+		return nil, nil, http.StatusConflict, s.portConflictError(ctx, serverID, port)
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -1225,7 +1233,7 @@ func (s *Server) handlePatchInbound(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if inUse {
-					http.Error(w, "port already in use on this server", http.StatusConflict)
+					http.Error(w, s.portConflictError(r.Context(), in.ServerID, v).Error(), http.StatusConflict)
 					return
 				}
 				in.Port = v

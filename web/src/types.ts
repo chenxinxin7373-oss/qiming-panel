@@ -149,6 +149,9 @@ export interface PortCheckResult {
   port: number
   in_use: boolean
   suggested_port: number
+  // reason is only present when in_use: why the port is taken —
+  // an inbound, or the panel itself (ADR-011).
+  reason?: string
 }
 
 export interface ProbeResult {

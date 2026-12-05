@@ -60,6 +60,14 @@ type Server struct {
 	// endpoint shells out to it for `xray x25519`; "" means "xray" on
 	// PATH (xrayconf.GenerateRealityKeypair applies the same default).
 	xrayBin string
+	// reservedPorts maps a port the Master process itself listens on
+	// to a human-readable label ("面板 HTTPS 端口" etc.), set by main
+	// from the configured listen addresses (-addr / QIMING_TLS_ADDR /
+	// QIMING_ACME_HTTP_ADDR). Empty means "no reservations" (tests
+	// and any deployment that never sets it). Inbound creation,
+	// port-check and port suggestion all treat these as taken on the
+	// local server only (internal/api/ports.go, ADR-011).
+	reservedPorts map[int]string
 	// secureCookies marks the session cookie Secure (only when the
 	// Master itself serves HTTPS, i.e. ACME is on — main sets it).
 	secureCookies bool
@@ -79,6 +87,12 @@ func (s *Server) SetCertCacheDir(dir string) { s.certCacheDir = dir }
 // SetXrayBin records the Master's xray-core binary path (simple-mode
 // REALITY keypair generation shells out to it).
 func (s *Server) SetXrayBin(bin string) { s.xrayBin = bin }
+
+// SetReservedPorts records the Master's own listen ports (port ->
+// label, e.g. 8443 -> "面板 HTTPS 端口"), from the configured listen
+// addresses. Call once at startup from main; a nil/empty map means
+// no reservations. See internal/api/ports.go (ADR-011).
+func (s *Server) SetReservedPorts(ports map[int]string) { s.reservedPorts = ports }
 
 // SetSecureCookies makes the session cookie Secure (HTTPS only).
 func (s *Server) SetSecureCookies(v bool) { s.secureCookies = v }
