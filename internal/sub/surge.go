@@ -1,0 +1,130 @@
+package sub
+
+import (
+	"fmt"
+	"strings"
+)
+
+// RenderSurge renders nodes as a Surge profile: a [Proxy] section plus
+// a default [Proxy Group] select group (v0.2 P1, ADR-013).
+//
+// Field choices follow the Surge Manual (manual.nssurge.com), not
+// converter folklore:
+//
+//   - VLESS (VLESS page): `Name = vless, host, port,
+//     username=<uuid>, flow=xtls-rprx-vision, sni=<sni>,
+//     reality-public-key=<pbk>, reality-short-id=<sid>`.
+//     `client-fingerprint` only accepts auto / apple-26 /
+//     chromium-155 / none, so the panel fingerprint is mapped
+//     (chrome -> chromium-155, safari/ios -> apple-26, anything
+//     else omitted = auto). There is NO support-x25519mlkem768
+//     parameter in Surge: the manual says Surge retries the
+//     ClientHello without ML-KEM against old REALITY servers and
+//     always sends the hybrid share to Xray >= 26.9.9, so nothing
+//     needs to be configured.
+//   - Trojan: the Trojan page lists only password / ws / ws-path /
+//     ws-headers plus the shared TLS parameters (sni,
+//     skip-cert-verify, client-cert) — no REALITY parameters at
+//     all. The manual's Policies Overview states share links are
+//     rejected for "REALITY outside VLESS". Qiming's Trojan is
+//     REALITY-only (ADR-009 §1), so a Trojan node has no valid
+//     Surge form: it is OMITTED from the output with a comment
+//     saying so, rather than emitted as plain-TLS Trojan (which
+//     would handshake against the REALITY decoy site and fail).
+//   - Shadowsocks (Shadowsocks page): `Name = ss, host, port,
+//     encrypt-method=<method>, password=<password>, udp-relay=true`.
+//     For SS2022 the manual explicitly blesses the multi-user form
+//     `serverKey:userKey` ("identity-based multi-user
+//     authentication"), so the combined password from ADR-009 §3 is
+//     emitted unchanged. udp-relay=true is required: Surge only
+//     forwards UDP for Shadowsocks when it is set.
+func RenderSurge(nodes []Node) (string, error) {
+	var b strings.Builder
+	b.WriteString("# Qiming subscription — Surge format (see docs/adr/ADR-013.md)\n")
+	b.WriteString("[Proxy]\n")
+	var names []string
+	for _, n := range nodes {
+		if err := n.Validate(); err != nil {
+			return "", err
+		}
+		name := iniName(n.Name)
+		switch n.Protocol {
+		case "vless":
+			var params []string
+			params = append(params, "username="+iniValue(n.UUID))
+			if n.Flow != "" {
+				params = append(params, "flow="+iniValue(n.Flow))
+			}
+			if n.SNI != "" {
+				params = append(params, "sni="+iniValue(n.SNI))
+			}
+			params = append(params, "reality-public-key="+iniValue(n.PublicKey))
+			if n.ShortID != "" {
+				params = append(params, "reality-short-id="+iniValue(n.ShortID))
+			}
+			if fp := surgeFingerprint(n.Fingerprint); fp != "" {
+				params = append(params, "client-fingerprint="+fp)
+			}
+			fmt.Fprintf(&b, "%s = vless, %s, %d, %s\n", name, n.Address, n.Port, strings.Join(params, ", "))
+			names = append(names, name)
+		case "trojan":
+			// No valid Surge form (see the doc comment above): omit
+			// the node, say why, keep the group consistent.
+			fmt.Fprintf(&b, "# %s (trojan): omitted — Surge does not support Trojan + REALITY (REALITY works with VLESS only).\n", name)
+		case "shadowsocks":
+			fmt.Fprintf(&b, "%s = ss, %s, %d, encrypt-method=%s, password=%s, udp-relay=true\n",
+				name, n.Address, n.Port, iniValue(n.Method), iniValue(n.Password))
+			names = append(names, name)
+		}
+	}
+	b.WriteString("\n[Proxy Group]\n")
+	if len(names) == 0 {
+		// A select group with no members is useless; DIRECT keeps
+		// the profile valid when every node was omitted (e.g. a
+		// Trojan-only user) or the user has no nodes at all.
+		b.WriteString("Qiming = select, DIRECT\n")
+	} else {
+		fmt.Fprintf(&b, "Qiming = select, %s\n", strings.Join(names, ", "))
+	}
+	return b.String(), nil
+}
+
+// surgeFingerprint maps the panel's uTLS fingerprint name to the
+// values Surge's client-fingerprint accepts (TLS page + Policies
+// Overview share-link mapping): chrome -> chromium-155, safari/ios
+// -> apple-26, firefox/golang/random/unknown -> "" (omit, Surge
+// uses auto). Emitting the raw panel value would be a parse error:
+// Surge does not accept `chrome` here.
+func surgeFingerprint(fp string) string {
+	switch strings.ToLower(fp) {
+	case "chrome", "chromium", "edge", "android", "360", "qq":
+		return "chromium-155"
+	case "safari", "ios":
+		return "apple-26"
+	default:
+		return ""
+	}
+}
+
+// iniName sanitises a node name for the left-hand side of a
+// Surge/Loon profile line (`Name = ...`): the name is terminated by
+// ` = `, so a `=` or a line break inside it would corrupt the line.
+// Names are admin-controlled inbound/node names, so this is purely
+// defensive; ordinary names pass through unchanged.
+func iniName(name string) string {
+	r := strings.NewReplacer("=", "-", "\r", "", "\n", "")
+	return r.Replace(name)
+}
+
+// iniValue quotes a profile value when the Surge/Loon line grammar
+// requires it: a value containing `,`, `;` or a space must be
+// double-quoted (Surge Profile Format / Surfboard reference; Loon
+// quotes UUIDs, passwords and public keys by convention anyway).
+// Base64 (`=` padding, `:` in the SS2022 combined password) needs
+// no quoting.
+func iniValue(v string) string {
+	if strings.ContainsAny(v, ",; \t\r\n") {
+		return `"` + strings.ReplaceAll(strings.ReplaceAll(v, `\`, `\\`), `"`, `\"`) + `"`
+	}
+	return v
+}

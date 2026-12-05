@@ -918,6 +918,16 @@ func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
 
 // --- subscriptions ---
 
+// issueSubscriptionRequest is the optional body of POST
+// /users/{id}/subscriptions (v0.2 P1, ADR-013). Both fields are
+// optional: absent means a plain unlimited subscription, exactly as
+// before. max_uses caps the number of /sub/ hits; expires_at caps
+// the lifetime (RFC 3339, must be in the future).
+type issueSubscriptionRequest struct {
+	MaxUses   *int       `json:"max_uses"`
+	ExpiresAt *time.Time `json:"expires_at"`
+}
+
 func (s *Server) handleIssueSubscription(w http.ResponseWriter, r *http.Request) {
 	userID, err := parsePathID(r, "id")
 	if err != nil {
@@ -928,21 +938,46 @@ func (s *Server) handleIssueSubscription(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "user not found", http.StatusNotFound)
 		return
 	}
+	var req issueSubscriptionRequest
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+	}
+	if req.MaxUses != nil && *req.MaxUses < 1 {
+		http.Error(w, "max_uses must be >= 1", http.StatusBadRequest)
+		return
+	}
+	if req.ExpiresAt != nil && !req.ExpiresAt.After(time.Now()) {
+		http.Error(w, "expires_at must be in the future", http.StatusBadRequest)
+		return
+	}
 	plaintext, hash, err := NewSubscriptionToken()
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	sub := &core.Subscription{UserID: userID, TokenHash: hash}
+	sub := &core.Subscription{UserID: userID, TokenHash: hash, MaxUses: req.MaxUses, ExpiresAt: req.ExpiresAt}
 	if err := s.Store.CreateSubscription(r.Context(), sub); err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	s.audit(r, "subscription.issue", fmt.Sprintf("user:%d", userID), fmt.Sprintf("subscription:%d", sub.ID))
+	detail := fmt.Sprintf("subscription:%d", sub.ID)
+	if req.MaxUses != nil {
+		detail += fmt.Sprintf(" max_uses=%d", *req.MaxUses)
+	}
+	if req.ExpiresAt != nil {
+		detail += fmt.Sprintf(" expires_at=%s", req.ExpiresAt.Format(time.RFC3339))
+	}
+	s.audit(r, "subscription.issue", fmt.Sprintf("user:%d", userID), detail)
 	// The plaintext token is returned exactly once, in this response.
 	// Only its hash is stored; it can never be read back again.
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"id": sub.ID, "user_id": sub.UserID, "token": plaintext, "created_at": sub.CreatedAt,
+		"id": sub.ID, "user_id": sub.UserID, "token": plaintext,
+		"max_uses": sub.MaxUses, "use_count": sub.UseCount,
+		"expires_at": sub.ExpiresAt, "remaining_uses": sub.RemainingUses,
+		"status": sub.Status, "created_at": sub.CreatedAt,
 	})
 }
 

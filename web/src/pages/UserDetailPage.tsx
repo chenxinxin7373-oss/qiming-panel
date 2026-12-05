@@ -27,6 +27,12 @@ export default function UserDetailPage({
   const [granting, setGranting] = useState(false)
   const [onceToken, setOnceToken] = useState<IssuedSubscription | null>(null)
   const [copied, setCopied] = useState('')
+  // Temporary subscription form (v0.2 P1, ADR-013): at least one limit
+  // is required — a max use count, an expiry, or both.
+  const [tempMaxUses, setTempMaxUses] = useState('')
+  const [tempExpires, setTempExpires] = useState('')
+  const [tempErr, setTempErr] = useState('')
+  const [issuingTemp, setIssuingTemp] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -119,6 +125,38 @@ export default function UserDetailPage({
     }
   }
 
+  async function issueTemp(e: React.FormEvent) {
+    e.preventDefault()
+    setErr('')
+    setTempErr('')
+    const body: Record<string, unknown> = {}
+    if (tempMaxUses.trim() !== '') {
+      const n = Number(tempMaxUses)
+      if (!Number.isInteger(n) || n < 1) return setTempErr('最大使用次数必须是 ≥ 1 的整数')
+      body.max_uses = n
+    }
+    if (tempExpires.trim() !== '') {
+      const d = new Date(tempExpires)
+      if (Number.isNaN(d.getTime())) return setTempErr('过期时间格式不对')
+      if (d.getTime() <= Date.now()) return setTempErr('过期时间必须在未来')
+      body.expires_at = d.toISOString()
+    }
+    if (Object.keys(body).length === 0) return setTempErr('临时订阅至少要填一个限制：最大次数或过期时间')
+    setIssuingTemp(true)
+    try {
+      const s = await api.post<IssuedSubscription>(`/api/v1/admin/users/${userId}/subscriptions`, body)
+      setOnceToken(s)
+      setTempMaxUses('')
+      setTempExpires('')
+      await load()
+    } catch (err) {
+      if (err instanceof AuthError) return onAuthError()
+      setTempErr(errText(err))
+    } finally {
+      setIssuingTemp(false)
+    }
+  }
+
   async function revoke(id: number) {
     if (!window.confirm('吊销这个订阅 token？吊销后用它拉订阅会立即返回 404，无法恢复，只能重新签发。')) return
     try {
@@ -154,9 +192,20 @@ export default function UserDetailPage({
     ? ([
         ['Clash', `${origin}/sub/${onceToken.token}?client=clash`],
         ['SingBox', `${origin}/sub/${onceToken.token}?client=singbox`],
+        ['Surge', `${origin}/sub/${onceToken.token}?client=surge`],
+        ['Loon', `${origin}/sub/${onceToken.token}?client=loon`],
         ['通用链接', `${origin}/sub/${onceToken.token}?client=links`],
       ] as const)
     : []
+
+  // Temporary subscription display (ADR-013): remaining uses and status
+  // come from the backend, derived at read time.
+  const subStatus = (s: Subscription) =>
+    s.status === 'expired' ? '已过期' : s.status === 'exhausted' ? '已用完' : '有效'
+  const subRemaining = (s: Subscription) =>
+    s.max_uses == null
+      ? '不限'
+      : `${s.remaining_uses ?? Math.max(0, s.max_uses - s.use_count)}/${s.max_uses}`
 
   return (
     <section>
@@ -337,6 +386,29 @@ export default function UserDetailPage({
       <button className="btn" onClick={issue}>
         签发新订阅
       </button>
+      <form className="card" onSubmit={issueTemp}>
+        <h3>签发临时订阅</h3>
+        <p className="muted">限次和/或限时，至少填一个：用完次数或到了过期时间，订阅地址返回 410，无法恢复，只能重新签发。</p>
+        <label className="field">
+          <span>最大使用次数（留空 = 不限次）</span>
+          <input
+            type="number"
+            min={1}
+            step={1}
+            value={tempMaxUses}
+            onChange={(e) => setTempMaxUses(e.target.value)}
+            placeholder="例如 5"
+          />
+        </label>
+        <label className="field">
+          <span>过期时间（留空 = 永不过期）</span>
+          <input type="datetime-local" value={tempExpires} onChange={(e) => setTempExpires(e.target.value)} />
+        </label>
+        <ErrorBox msg={tempErr} />
+        <button className="btn" type="submit" disabled={issuingTemp}>
+          {issuingTemp ? '签发中…' : '签发临时订阅'}
+        </button>
+      </form>
       {subs.length === 0 ? (
         <p className="muted">该用户还没有订阅 token。签发后 token 明文只显示一次。</p>
       ) : (
@@ -347,6 +419,9 @@ export default function UserDetailPage({
               <th>签发时间</th>
               <th>最后访问</th>
               <th>最后访问 UA</th>
+              <th>剩余次数</th>
+              <th>过期时间</th>
+              <th>状态</th>
               <th>操作</th>
             </tr>
           </thead>
@@ -357,6 +432,9 @@ export default function UserDetailPage({
                 <td>{fmtDate(s.created_at)}</td>
                 <td>{fmtDate(s.last_access_at)}</td>
                 <td className="muted">{s.last_user_agent ?? '—'}</td>
+                <td>{subRemaining(s)}</td>
+                <td>{fmtDate(s.expires_at)}</td>
+                <td>{subStatus(s)}</td>
                 <td>
                   <button className="btn btn-danger btn-sm" onClick={() => revoke(s.id)}>
                     吊销
@@ -367,7 +445,7 @@ export default function UserDetailPage({
           </tbody>
         </table>
       )}
-      <p className="muted">列表里不展示 token 明文与哈希——明文只在签发当次出现，哈希永远不展示。吊销后该订阅地址立即返回 404。</p>
+      <p className="muted">列表里不展示 token 明文与哈希——明文只在签发当次出现，哈希永远不展示。吊销后该订阅地址立即返回 404；临时订阅用完或过期后返回 410。</p>
     </section>
   )
 }

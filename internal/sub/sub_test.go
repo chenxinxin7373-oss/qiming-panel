@@ -213,6 +213,89 @@ func TestRenderShadowsocksGolden(t *testing.T) {
 	}
 }
 
+// TestRenderSurgeGolden pins the Surge rendering of all three
+// protocols in one file (ADR-013): VLESS + REALITY renders fully,
+// Shadowsocks renders with the combined SS2022 password, and Trojan
+// is OMITTED with a comment — Surge cannot express Trojan + REALITY
+// (the manual rejects "REALITY outside VLESS"), so the node must
+// not appear as a proxy line, and the select group must not list it.
+func TestRenderSurgeGolden(t *testing.T) {
+	nodes := []Node{sampleNode(), sampleTrojanNode(), sampleSSNode()}
+	got, err := RenderSurge(nodes)
+	if err != nil {
+		t.Fatalf("RenderSurge: %v", err)
+	}
+	if got != golden(t, "surge.golden.conf") {
+		t.Fatalf("surge output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", got, golden(t, "surge.golden.conf"))
+	}
+	if strings.Contains(got, "trojan,") {
+		t.Fatalf("surge output must not contain a trojan proxy line:\n%s", got)
+	}
+	if !strings.Contains(got, "Qiming = select, 启明-香港-01, 启明-香港-03") {
+		t.Fatalf("surge group must list the rendered nodes only:\n%s", got)
+	}
+}
+
+// TestRenderSurgeEmptyGroup keeps the profile valid when nothing
+// renders (Trojan-only user, or no nodes): the group falls back to
+// DIRECT instead of listing nothing.
+func TestRenderSurgeEmptyGroup(t *testing.T) {
+	got, err := RenderSurge([]Node{sampleTrojanNode()})
+	if err != nil {
+		t.Fatalf("RenderSurge trojan-only: %v", err)
+	}
+	if !strings.Contains(got, "Qiming = select, DIRECT") {
+		t.Fatalf("trojan-only surge output must fall back to DIRECT:\n%s", got)
+	}
+	got, err = RenderSurge(nil)
+	if err != nil {
+		t.Fatalf("RenderSurge empty: %v", err)
+	}
+	if !strings.Contains(got, "[Proxy]\n") || !strings.Contains(got, "Qiming = select, DIRECT") {
+		t.Fatalf("empty surge output must still have both sections:\n%s", got)
+	}
+}
+
+// TestSurgeFingerprintMapping pins the client-fingerprint mapping
+// (ADR-013): Surge only accepts auto / apple-26 / chromium-155 /
+// none, so the panel value must be translated, never copied raw.
+func TestSurgeFingerprintMapping(t *testing.T) {
+	for in, want := range map[string]string{
+		"chrome": "chromium-155", "safari": "apple-26", "ios": "apple-26",
+		"firefox": "", "random": "", "": "",
+	} {
+		if got := surgeFingerprint(in); got != want {
+			t.Fatalf("surgeFingerprint(%q) = %q, want %q", in, got, want)
+		}
+	}
+	n := sampleNode()
+	n.Fingerprint = "firefox"
+	got, err := RenderSurge([]Node{n})
+	if err != nil {
+		t.Fatalf("RenderSurge: %v", err)
+	}
+	if strings.Contains(got, "client-fingerprint") {
+		t.Fatalf("unknown fingerprint must be omitted, not emitted:\n%s", got)
+	}
+}
+
+// TestRenderLoonGolden pins the Loon rendering of all three protocols
+// in one file (ADR-013). Unlike Surge, Loon supports Trojan +
+// REALITY, so all three nodes render.
+func TestRenderLoonGolden(t *testing.T) {
+	nodes := []Node{sampleNode(), sampleTrojanNode(), sampleSSNode()}
+	got, err := RenderLoon(nodes)
+	if err != nil {
+		t.Fatalf("RenderLoon: %v", err)
+	}
+	if got != golden(t, "loon.golden.conf") {
+		t.Fatalf("loon output differs from golden file:\n--- got ---\n%s\n--- want ---\n%s", got, golden(t, "loon.golden.conf"))
+	}
+	if !strings.Contains(got, "Qiming = select, 启明-香港-01, 启明-香港-02, 启明-香港-03") {
+		t.Fatalf("loon group must list all three nodes:\n%s", got)
+	}
+}
+
 func TestValidateRejectsUnsupportedProtocol(t *testing.T) {
 	n := sampleNode()
 	n.Protocol = "vmess" // not offered in v0.2 — must be rejected.
@@ -237,5 +320,51 @@ func TestValidateTrojanAndShadowsocks(t *testing.T) {
 	ss.Method = "2022-blake3-chacha20-poly1305" // Xray rejects it multi-user.
 	if err := ss.Validate(); err == nil {
 		t.Fatal("expected validation error for 2022-blake3-chacha20-poly1305")
+	}
+}
+
+// TestDetectClient pins the User-Agent -> format mapping (ADR-013):
+// distinctive clients get their own format, everything unrecognised
+// gets the generic link list.
+func TestDetectClient(t *testing.T) {
+	cases := []struct{ ua, want string }{
+		{"Surge iOS/6.0.0", "surge"},
+		{"Surge Mac/6.12.0", "surge"},
+		{"Loon/3.5.2", "loon"},
+		{"ClashX/1.0", "clash"},
+		{"ClashMeta/1.0", "clash"},
+		{"Mihomo/1.0", "clash"},
+		{"Stash/1.0", "clash"},
+		{"sing-box/1.11.0", "singbox"},
+		{"SFA/1.0", "singbox"},
+		{"SFI/1.0", "singbox"},
+		{"Shadowrocket/1.0", "links"},
+		{"Quantumult X/1.0", "links"},
+		{"curl/8.0", "links"},
+		{"", "links"},
+		{"Mozilla/5.0", "links"},
+	}
+	for _, c := range cases {
+		if got := DetectClient(c.ua); got != c.want {
+			t.Fatalf("DetectClient(%q) = %q, want %q", c.ua, got, c.want)
+		}
+	}
+}
+
+// TestResolveClient pins the precedence: an explicit ?client= wins,
+// an unknown value keeps the historical Clash default, and with no
+// parameter the User-Agent decides.
+func TestResolveClient(t *testing.T) {
+	if got := ResolveClient("surge", "ClashX/1.0"); got != "surge" {
+		t.Fatalf("explicit param must win over UA, got %q", got)
+	}
+	if got := ResolveClient("bogus", ""); got != "clash" {
+		t.Fatalf("unknown param must default to clash, got %q", got)
+	}
+	if got := ResolveClient("", "Loon/3.5.2"); got != "loon" {
+		t.Fatalf("empty param must use UA detection, got %q", got)
+	}
+	if got := ResolveClient("", "curl/8.0"); got != "links" {
+		t.Fatalf("undetected UA must fall back to links, got %q", got)
 	}
 }

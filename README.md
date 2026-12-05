@@ -4,17 +4,17 @@
 
 一个从零自研的开源 Xray 多服务器管理与订阅面板。Master-Agent 架构，Go + React，单二进制 + Docker 部署。v0.1 为单机一体（Master + 同机 Agent）；v0.2 起多服务器 Agent 正式可用（WebSocket 主通道 + HTTP 拉取兜底，见下节「多服务器 Agent」）。
 
-> **Qiming** (启明, "morning star") is a from-scratch, open-source panel for managing Xray-core servers and generating client subscriptions (Clash / SingBox / generic links). It is **not** a fork of any existing panel.
+> **Qiming** (启明, "morning star") is a from-scratch, open-source panel for managing Xray-core servers and generating client subscriptions (Clash / SingBox / Surge / Loon / generic links). It is **not** a fork of any existing panel.
 
 ## v0.1 范围
 
 - 单机一体部署：Master + 同机 Agent
 - VLESS + REALITY（含 Vision）入站全生命周期：生成、校验、下发、回滚
 - 用户 + 套餐 + 流量统计与超限停用
-- 订阅：Clash YAML、SingBox JSON、通用 `vless://` 链接
+- 订阅：Clash YAML、SingBox JSON、Surge 配置、Loon 配置、通用链接（`?client=clash|singbox|surge|loon|links`，不带参数时按 User-Agent 自动识别，认不出返回通用链接）；限次限时临时订阅（见 `docs/adr/ADR-013.md`）
 - SQLite（默认）/ PostgreSQL（可选），Docker 一键部署
 
-v0.2 已交付：多服务器 Agent 传输（WebSocket 主通道 + HTTP 拉取兜底、Agent token 鉴权、心跳与离线判定，见 `docs/adr/ADR-005.md`）；ACME 证书管理（见 `docs/adr/ADR-006.md`）；简易模式（见 `docs/adr/ADR-007.md`）；本地多入站合并下发（见 `docs/adr/ADR-008.md`）；**协议扩展 Trojan + Shadowsocks（见 `docs/adr/ADR-009.md`）**：入站协议新增 trojan（仅 + REALITY，不做 + TLS）与 shadowsocks（SS2022 默认 2022-blake3-aes-256-gcm，另支持 2022-blake3-aes-128-gcm 与 aes-128/256-gcm、chacha20-poly1305、xchacha20-poly1305）；简易模式可先选协议再建入站；订阅三种格式都出 trojan / ss 节点（SS2022 订阅密码是 `服务端密钥:用户密钥`，见 ADR-009 §3）。
+v0.2 已交付：多服务器 Agent 传输（WebSocket 主通道 + HTTP 拉取兜底、Agent token 鉴权、心跳与离线判定，见 `docs/adr/ADR-005.md`）；ACME 证书管理（见 `docs/adr/ADR-006.md`）；简易模式（见 `docs/adr/ADR-007.md`）；本地多入站合并下发（见 `docs/adr/ADR-008.md`）；**协议扩展 Trojan + Shadowsocks（见 `docs/adr/ADR-009.md`）**：入站协议新增 trojan（仅 + REALITY，不做 + TLS）与 shadowsocks（SS2022 默认 2022-blake3-aes-256-gcm，另支持 2022-blake3-aes-128-gcm 与 aes-128/256-gcm、chacha20-poly1305、xchacha20-poly1305）；简易模式可先选协议再建入站；订阅三种格式都出 trojan / ss 节点（SS2022 订阅密码是 `服务端密钥:用户密钥`，见 ADR-009 §3）。**订阅格式扩展 Surge / Loon 与临时订阅（见 `docs/adr/ADR-013.md`）**：订阅新增 `?client=surge|loon`（Surge 出 VLESS+REALITY 与 SS，Trojan+REALITY 因 Surge 不支持而省略并注释；Loon 三种协议都出），不带 `client` 参数时按 User-Agent 自动识别（认不出返回通用链接）；临时订阅支持 `max_uses` / `expires_at`，用完或过期返回 410，计数原子防超用。
 v0.2 待做：探针、更多协议（VMess 等）与订阅格式。见 `docs/adr/ADR-001.md` 与架构文档。
 
 ## 快速开始
@@ -57,7 +57,7 @@ Xray-core 版本：**v26.11.9**（XTLS/Xray-core，2026-11-09），见 `.tools/x
 - **入站管理**：列表（协议、端口、客户端数、config_version、sync_status——pending 显示“待下发到 Xray”，syncing 显示“下发中…”，failed 显示失败原因 + “重试下发”按钮；每行“复制链接”“测延迟”“克隆”）、新建默认**简易模式**（先选协议：VLESS+REALITY / Trojan+REALITY / Shadowsocks，再只填服务器、节点名、端口、REALITY 域名、指纹——SS 只选加密方法，默认 2022-blake3-aes-256-gcm；密钥对与 shortId 由服务器自动生成；端口提交前预检占用、域名可探测延迟选最优）、**专家模式**保留手写 settings / stream_settings JSON（协议下拉 vless / trojan / shadowsocks）、编辑（简易模板建的入站用简易表单改，换域名不换密钥，SS 编辑不丢服务端密钥；保存后 version+1、自动下发）、停用、节点开关、每行“立即下发”按钮（手动触发一次下发）。入站是节点的唯一事实来源，没有单独创建节点的入口。入站变 pending 后约 1 秒内自动下发，列表每 2 秒静默刷新直到状态落定（synced/failed），无需手动轮询。
 - **用户与套餐**：用户列表与创建（密码至少 8 位）、改状态/套餐/到期/流量、改密码、停用（级联禁用 clients、吊销订阅）；重新启用会恢复 grants（订阅 token 不恢复，需重新签发）。套餐列表与创建、编辑、删除（仍有用户引用时拒绝删除）。列表里永远不出现 `password_hash`。
 - **审计日志**：全部写操作与扫描器状态变更的列表，按操作者（用户 ID）/ 操作 / 对象类型筛选，分页查看；只追加、不删除。
-- **用户详情 / 订阅**：开通入站（生成 UUID，重复开通 409）、签发订阅（token 明文**只显示一次**，带复制按钮和 Clash / SingBox / 通用链接三个地址）、吊销（吊销后订阅地址立即 404）。订阅列表只含元数据，明文与哈希都不展示。
+- **用户详情 / 订阅**：开通入站（生成 UUID，重复开通 409）、签发订阅（token 明文**只显示一次**，带复制按钮和 Clash / SingBox / Surge / Loon / 通用链接五个地址）、签发临时订阅（限次 `max_uses` 和/或限时 `expires_at`，用完或过期后订阅地址返回 410）、吊销（吊销后订阅地址立即 404）。订阅列表含剩余次数 / 过期时间 / 状态，只含元数据，明文与哈希都不展示。
 
 前端是 React 18 + Vite 5 + TypeScript，不用重型组件库（原生 CSS + system-ui），构建产物由 Go embed 进 `qiming` 二进制。
 
@@ -112,8 +112,15 @@ curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users/2/clients \
 # 5. 签发订阅 token：明文只在本次响应里返回一次，库里只存 SHA-256 哈希
 curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users/2/subscriptions \
   -H 'Content-Type: application/json' -d '{}'
+# 临时订阅（限次 5 次、7 天后过期；两个字段都可选，至少填一个才算临时）：
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users/2/subscriptions \
+  -H 'Content-Type: application/json' -d '{"max_uses":5,"expires_at":"2026-12-13T00:00:00Z"}'
 # 用返回的 token 拉订阅：
 curl -s "$BASE/sub/<token>?client=clash"
+curl -s "$BASE/sub/<token>?client=surge"   # Surge 配置（VLESS+REALITY 与 SS；Trojan+REALITY 因 Surge 不支持而省略）
+curl -s "$BASE/sub/<token>?client=loon"    # Loon 配置（三种协议都出）
+# 不带 client 参数时按 User-Agent 自动识别（Surge/Loon/Clash/SingBox），认不出返回通用链接：
+curl -s -A "Surge iOS/6.0.0" "$BASE/sub/<token>"
 
 # 吊销订阅：POST /api/v1/admin/subscriptions/<id>/revoke
 ```
@@ -400,7 +407,7 @@ This project is a self-hosted server-management tool for learning and personal u
 - `cmd/agent` — Agent 入口，产物 `qiming-agent`：同机模式 `-apply` 手动下发期望配置（管理 Xray 进程、探活、回滚；日常下发已由 Master 自动下发器接管）；v0.2 常驻远程模式 `-master <地址> -token <token>`（WebSocket 主通道 + HTTP 拉取兜底，心跳、重连、版本守卫、已应用版本持久化到 `agent-state.json`）
 - `internal/api` — REST `/api/v1/` 与订阅 `/sub/`（鉴权分开）；`sync.go` 是同机自动下发器（防抖、重试、版本守卫、手动 `/apply` 端点）；`agent.go` 是 Master 侧 Agent hub（WebSocket/HTTP 端点、服务器注册/吊销/删除、心跳清理器）
 - `internal/core` — 用户 / 套餐 / 节点 / 流量领域逻辑
-- `internal/sub` — 订阅中间模型 + Clash / SingBox / 通用链接 renderer
+- `internal/sub` — 订阅中间模型 + Clash / SingBox / Surge / Loon / 通用链接 renderer + User-Agent 自动识别
 - `internal/xrayconf` — VLESS+REALITY 期望配置生成（合并全部有效 clients）、`xray -test` 校验、备份（最近 5 份）、回滚、Xray 进程管理与 TCP 探活
 - `.tools/xray/` — Xray-core v26.11.9 二进制（gitignored）+ `install.sh` / `README.md`（下载与 SHA-256 校验）
 - `internal/agentproto` — Master-Agent 协议（信封、hello/command/commands/result/heartbeat、AppliedVersion、版本守卫、心跳与离线常量）

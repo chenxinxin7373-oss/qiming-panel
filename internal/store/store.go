@@ -168,8 +168,15 @@ type SubscriptionStore interface {
 	GetSubscriptionByTokenHash(ctx context.Context, tokenHash string) (*core.Subscription, error)
 	// ListSubscriptionsByUser lists a user's tokens for the admin UI.
 	// TokenHash is never serialized (core.Subscription hides it).
+	// RemainingUses / Status are derived at read time (ADR-013).
 	ListSubscriptionsByUser(ctx context.Context, userID int64) ([]core.Subscription, error)
-	TouchSubscription(ctx context.Context, id int64, userAgent string) error
+	// ConsumeSubscription atomically counts one /sub/ hit: it bumps
+	// use_count and refreshes last_access_at / last_user_agent in a
+	// single UPDATE whose WHERE clause enforces the limit, so
+	// concurrent hits cannot overshoot max_uses (ADR-013). It returns
+	// false (no error) when the token's uses are already spent. It
+	// replaces TouchSubscription, which could not enforce a limit.
+	ConsumeSubscription(ctx context.Context, id int64, userAgent string) (bool, error)
 	RevokeSubscription(ctx context.Context, id int64) error
 	// RevokeSubscriptionsByUser invalidates all of a user's tokens
 	// (doc §6: disabling a user invalidates its subscriptions).

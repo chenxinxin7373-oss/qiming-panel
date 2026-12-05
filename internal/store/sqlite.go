@@ -247,6 +247,23 @@ func ptrInt64(n sql.NullInt64) *int64 {
 	return &n.Int64
 }
 
+// nullInt / ptrInt are the *int versions of nullInt64 / ptrInt64,
+// for subscriptions.max_uses (ADR-013).
+func nullInt(v *int) sql.NullInt64 {
+	if v == nil {
+		return sql.NullInt64{}
+	}
+	return sql.NullInt64{Int64: int64(*v), Valid: true}
+}
+
+func ptrInt(n sql.NullInt64) *int {
+	if !n.Valid {
+		return nil
+	}
+	v := int(n.Int64)
+	return &v
+}
+
 func boolToInt(b bool) int {
 	if b {
 		return 1
@@ -988,7 +1005,8 @@ func (s *SQLiteStore) PruneTrafficBefore(ctx context.Context, before time.Time) 
 
 func (s *SQLiteStore) CreateSubscription(ctx context.Context, sub *core.Subscription) error {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO subscriptions (user_id,token_hash) VALUES (?,?)`, sub.UserID, sub.TokenHash)
+		`INSERT INTO subscriptions (user_id,token_hash,max_uses,expires_at) VALUES (?,?,?,?)`,
+		sub.UserID, sub.TokenHash, nullInt(sub.MaxUses), nullTime(sub.ExpiresAt))
 	if err != nil {
 		return err
 	}
@@ -996,38 +1014,49 @@ func (s *SQLiteStore) CreateSubscription(ctx context.Context, sub *core.Subscrip
 	sub.ID = id
 	_ = s.db.QueryRowContext(ctx,
 		`SELECT created_at, updated_at FROM subscriptions WHERE id=?`, id).Scan(&sub.CreatedAt, &sub.UpdatedAt)
+	sub.DeriveStatus(time.Now())
 	return nil
 }
 
 func (s *SQLiteStore) GetSubscriptionByID(ctx context.Context, id int64) (*core.Subscription, error) {
 	var sub core.Subscription
 	var lastAccess sql.NullTime
+	var maxUses sql.NullInt64
+	var expires sql.NullTime
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id,user_id,token_hash,last_access_at,last_user_agent,created_at,updated_at FROM subscriptions WHERE id=?`, id).
-		Scan(&sub.ID, &sub.UserID, &sub.TokenHash, &lastAccess, &sub.LastUserAgent, &sub.CreatedAt, &sub.UpdatedAt)
+		`SELECT id,user_id,token_hash,last_access_at,last_user_agent,max_uses,use_count,expires_at,created_at,updated_at FROM subscriptions WHERE id=?`, id).
+		Scan(&sub.ID, &sub.UserID, &sub.TokenHash, &lastAccess, &sub.LastUserAgent, &maxUses, &sub.UseCount, &expires, &sub.CreatedAt, &sub.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
 	sub.LastAccessAt = ptrTime(lastAccess)
+	sub.MaxUses = ptrInt(maxUses)
+	sub.ExpiresAt = ptrTime(expires)
+	sub.DeriveStatus(time.Now())
 	return &sub, nil
 }
 
 func (s *SQLiteStore) GetSubscriptionByTokenHash(ctx context.Context, tokenHash string) (*core.Subscription, error) {
 	var sub core.Subscription
 	var lastAccess sql.NullTime
+	var maxUses sql.NullInt64
+	var expires sql.NullTime
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id,user_id,token_hash,last_access_at,last_user_agent,created_at,updated_at FROM subscriptions WHERE token_hash=?`, tokenHash).
-		Scan(&sub.ID, &sub.UserID, &sub.TokenHash, &lastAccess, &sub.LastUserAgent, &sub.CreatedAt, &sub.UpdatedAt)
+		`SELECT id,user_id,token_hash,last_access_at,last_user_agent,max_uses,use_count,expires_at,created_at,updated_at FROM subscriptions WHERE token_hash=?`, tokenHash).
+		Scan(&sub.ID, &sub.UserID, &sub.TokenHash, &lastAccess, &sub.LastUserAgent, &maxUses, &sub.UseCount, &expires, &sub.CreatedAt, &sub.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
 	sub.LastAccessAt = ptrTime(lastAccess)
+	sub.MaxUses = ptrInt(maxUses)
+	sub.ExpiresAt = ptrTime(expires)
+	sub.DeriveStatus(time.Now())
 	return &sub, nil
 }
 
 func (s *SQLiteStore) ListSubscriptionsByUser(ctx context.Context, userID int64) ([]core.Subscription, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,user_id,last_access_at,last_user_agent,created_at,updated_at FROM subscriptions WHERE user_id=? ORDER BY id DESC`, userID)
+		`SELECT id,user_id,last_access_at,last_user_agent,max_uses,use_count,expires_at,created_at,updated_at FROM subscriptions WHERE user_id=? ORDER BY id DESC`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -1036,19 +1065,38 @@ func (s *SQLiteStore) ListSubscriptionsByUser(ctx context.Context, userID int64)
 	for rows.Next() {
 		var sub core.Subscription
 		var lastAccess sql.NullTime
-		if err := rows.Scan(&sub.ID, &sub.UserID, &lastAccess, &sub.LastUserAgent, &sub.CreatedAt, &sub.UpdatedAt); err != nil {
+		var maxUses sql.NullInt64
+		var expires sql.NullTime
+		if err := rows.Scan(&sub.ID, &sub.UserID, &lastAccess, &sub.LastUserAgent, &maxUses, &sub.UseCount, &expires, &sub.CreatedAt, &sub.UpdatedAt); err != nil {
 			return nil, err
 		}
 		sub.LastAccessAt = ptrTime(lastAccess)
+		sub.MaxUses = ptrInt(maxUses)
+		sub.ExpiresAt = ptrTime(expires)
+		sub.DeriveStatus(time.Now())
 		out = append(out, sub)
 	}
 	return out, rows.Err()
 }
 
-func (s *SQLiteStore) TouchSubscription(ctx context.Context, id int64, userAgent string) error {
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE subscriptions SET last_access_at=datetime('now'),last_user_agent=?,updated_at=datetime('now') WHERE id=?`, userAgent, id)
-	return err
+// ConsumeSubscription counts one /sub/ hit atomically (ADR-013): the
+// limit is enforced inside the UPDATE, so N concurrent hits on a
+// max_uses=N token yield exactly N successes — the losers see zero
+// affected rows and get false. Unlimited tokens (max_uses NULL)
+// always consume successfully. The touch (last access + UA) rides
+// in the same statement, so a counted hit is always recorded.
+func (s *SQLiteStore) ConsumeSubscription(ctx context.Context, id int64, userAgent string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE subscriptions SET use_count=use_count+1,last_access_at=datetime('now'),last_user_agent=?,updated_at=datetime('now') WHERE id=? AND (max_uses IS NULL OR use_count < max_uses)`,
+		userAgent, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 func (s *SQLiteStore) RevokeSubscription(ctx context.Context, id int64) error {

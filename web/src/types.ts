@@ -87,6 +87,12 @@ export interface Subscription {
   user_id: number
   last_access_at?: string | null
   last_user_agent?: string
+  // Temporary subscription limits (v0.2 P1, ADR-013): null = no limit.
+  max_uses?: number | null
+  use_count: number
+  expires_at?: string | null
+  remaining_uses?: number | null
+  status?: 'active' | 'expired' | 'exhausted'
   created_at: string
   updated_at: string
 }
@@ -141,6 +147,11 @@ export interface IssuedSubscription {
   id: number
   user_id: number
   token: string
+  max_uses?: number | null
+  use_count: number
+  expires_at?: string | null
+  remaining_uses?: number | null
+  status?: 'active' | 'expired' | 'exhausted'
   created_at: string
 }
 

@@ -176,14 +176,48 @@ type UnattributedTraffic struct {
 
 // Subscription — subscriptions table. TokenHash only; the plaintext token
 // is shown exactly once at creation time.
+//
+// v0.2 P1 (ADR-013): a subscription can be temporary — MaxUses limits
+// the number of /sub/ hits (nil = unlimited), ExpiresAt limits its
+// lifetime (nil = never expires). RemainingUses and Status are derived
+// at read time, never stored.
 type Subscription struct {
 	ID            int64      `json:"id"`
 	UserID        int64      `json:"user_id"`
 	TokenHash     string     `json:"-"`
 	LastAccessAt  *time.Time `json:"last_access_at,omitempty"`
 	LastUserAgent string     `json:"last_user_agent,omitempty"`
+	MaxUses       *int       `json:"max_uses,omitempty"`
+	UseCount      int        `json:"use_count"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	RemainingUses *int       `json:"remaining_uses,omitempty"`
+	Status        string     `json:"status,omitempty"` // active | expired | exhausted
 	CreatedAt     time.Time  `json:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+// DeriveStatus fills RemainingUses and Status from the stored limit /
+// count / expiry, as of now. A token is expired when its deadline has
+// passed (checked before the use count: an expired token must not
+// consume a use), exhausted when its uses are spent, active otherwise.
+func (s *Subscription) DeriveStatus(now time.Time) {
+	if s.MaxUses != nil {
+		r := *s.MaxUses - s.UseCount
+		if r < 0 {
+			r = 0
+		}
+		s.RemainingUses = &r
+	} else {
+		s.RemainingUses = nil
+	}
+	switch {
+	case s.ExpiresAt != nil && now.After(*s.ExpiresAt):
+		s.Status = "expired"
+	case s.MaxUses != nil && s.UseCount >= *s.MaxUses:
+		s.Status = "exhausted"
+	default:
+		s.Status = "active"
+	}
 }
 
 // Certificate — certificates table. v0.2 only (ACME); kept in the schema

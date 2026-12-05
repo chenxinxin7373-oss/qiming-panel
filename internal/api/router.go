@@ -498,10 +498,24 @@ func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request) {
 
 // --- subscription ---
 
-// handleSubscription serves /sub/{token}?client=clash|singbox|links.
+// handleSubscription serves /sub/{token}?client=clash|singbox|links|surge|loon.
 // Flow (doc §7): hash token -> load subscription -> load user, reject
-// expired/disabled -> filter nodes by plan -> build intermediate model ->
-// render. The renderer never sees the token or the user.
+// expired/disabled -> enforce the token's own limits (ADR-013) ->
+// filter nodes by plan -> build intermediate model -> render. The
+// renderer never sees the token or the user.
+//
+// Temporary subscriptions (v0.2 P1, ADR-013): an expired token and an
+// exhausted token both answer 410 Gone — the token existed but is no
+// longer usable. An unknown token still answers 404, so existence is
+// never leaked. Expiry is checked before consuming, so an expired
+// token never burns a use; the atomic consume (one UPDATE with the
+// limit in the WHERE clause) is what enforces max_uses under
+// concurrency. A hit counts once it is consumed, even if rendering
+// below fails afterwards.
+//
+// Format selection: an explicit ?client= wins; with no parameter the
+// User-Agent decides (sub.ResolveClient), and an unrecognised
+// User-Agent gets the generic link list.
 func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
 	subRec, err := s.Store.GetSubscriptionByTokenHash(r.Context(), HashToken(token))
@@ -512,6 +526,19 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	u, err := s.Store.GetUserByID(r.Context(), subRec.UserID)
 	if err != nil || u == nil || u.Status != core.StatusActive || core.IsExpired(*u, time.Now()) {
 		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	if subRec.ExpiresAt != nil && time.Now().After(*subRec.ExpiresAt) {
+		http.Error(w, "subscription expired", http.StatusGone)
+		return
+	}
+	ok, err := s.Store.ConsumeSubscription(r.Context(), subRec.ID, r.UserAgent())
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if !ok {
+		http.Error(w, "subscription exhausted", http.StatusGone)
 		return
 	}
 	// Traffic quota: over-limit users get an empty subscription, not an
@@ -525,9 +552,7 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	if core.IsOverLimit(*u, up, down) {
 		nodes = nil
 	}
-	_ = s.Store.TouchSubscription(r.Context(), subRec.ID, r.UserAgent())
-
-	client := r.URL.Query().Get("client")
+	client := sub.ResolveClient(r.URL.Query().Get("client"), r.UserAgent())
 	switch client {
 	case "singbox":
 		out, err := sub.RenderSingBox(nodes)
@@ -539,6 +564,22 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(out)
 	case "links":
 		out, err := sub.RenderLinks(nodes)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(out))
+	case "surge":
+		out, err := sub.RenderSurge(nodes)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(out))
+	case "loon":
+		out, err := sub.RenderLoon(nodes)
 		if err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return

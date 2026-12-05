@@ -297,7 +297,13 @@ TOKEN=$(curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users/2/subscriptions 
   -H 'Content-Type: application/json' -d '{}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
 curl -s "$BASE/sub/$TOKEN?client=clash"   # 应看到节点 启明-香港-01
 curl -s "$BASE/sub/$TOKEN?client=singbox" # SingBox JSON
+curl -s "$BASE/sub/$TOKEN?client=surge"   # Surge 配置
+curl -s "$BASE/sub/$TOKEN?client=loon"    # Loon 配置
 curl -s "$BASE/sub/$TOKEN?client=links"   # 通用 vless:// 链接
+curl -s -A "Loon/3.5.2" "$BASE/sub/$TOKEN" # 不带 client：按 UA 自动识别
+# 临时订阅（示例：限 5 次）：用完 5 次后拉订阅返回 410，过期同样 410：
+# curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users/2/subscriptions \
+#   -H 'Content-Type: application/json' -d '{"max_uses":5}'
 
 # 吊销后订阅立即 404：
 curl -s -b cookies.txt -X POST $BASE/api/v1/admin/subscriptions/1/revoke \
@@ -501,7 +507,7 @@ cd .. && make build-go                    # Go embed 嵌进新产物
 | 审计日志 | `GET /api/v1/admin/audit-logs`（`limit` / `offset` / `actor` / `action` / `resource_type` 筛选） |
 | 备份 / 恢复 | `POST /api/v1/admin/backup`（流式下载 SQLite）、`POST /api/v1/admin/restore`（multipart 字段 `file`，恢复后需重启 Master 生效） |
 
-管理页使用流程与上面 curl 流程完全一致：登录 → 建套餐 → 建用户 → 建入站 → 开通 → 签发订阅 → 在详情页看到 Clash / SingBox / 通用链接地址 → 吊销。订阅 token 明文只在签发当次的页面上显示一次，关闭或离开后无法再找回，只能吊销重签。
+管理页使用流程与上面 curl 流程完全一致：登录 → 建套餐 → 建用户 → 建入站 → 开通 → 签发订阅 → 在详情页看到 Clash / SingBox / Surge / Loon / 通用链接地址 → 吊销。订阅 token 明文只在签发当次的页面上显示一次，关闭或离开后无法再找回，只能吊销重签。详情页还能签发临时订阅（最大次数 / 过期时间，至少填一个），列表里看剩余次数与状态；临时订阅用完或过期后地址返回 410。
 
 ## 数据与备份
 
