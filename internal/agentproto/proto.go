@@ -18,19 +18,29 @@ const ProtocolVersion = 1
 // the same version twice must report success without re-applying.
 type Command struct {
 	ID            string `json:"id"`             // unique per command
+	InboundID     int64  `json:"inbound_id"`     // the inbound this command applies to
 	ConfigVersion int64  `json:"config_version"` // target desired-state version
 	Kind          string `json:"kind"`           // "apply_config" | "reload" | "report"
 	// DesiredConfig is the full Xray config JSON for "apply_config".
 	DesiredConfig json.RawMessage `json:"desired_config,omitempty"`
-	IssuedAt      time.Time       `json:"issued_at"`
+	// Empty marks the desired state as the canonical empty config
+	// (ADR-003): the inbound is disabled or has no active clients.
+	// The Agent applies it like any other config; the Master records
+	// the outcome with the "empty:" sync_detail marker.
+	Empty    bool      `json:"empty,omitempty"`
+	IssuedAt time.Time `json:"issued_at"`
 }
 
 // Result is the Agent's reply to a Command.
 type Result struct {
 	CommandID     string    `json:"command_id"`
+	InboundID     int64     `json:"inbound_id,omitempty"`
 	ConfigVersion int64     `json:"config_version"`
 	OK            bool      `json:"ok"`
 	Error         string    `json:"error,omitempty"`
+	// Empty echoes the Command's Empty flag so the Master records
+	// the "empty:" marker without re-deriving it.
+	Empty         bool      `json:"empty,omitempty"`
 	AppliedAt     time.Time `json:"applied_at"`
 	AgentVersion  string    `json:"agent_version"`
 }
@@ -63,4 +73,120 @@ type Registration struct {
 	OneTimeCode string `json:"one_time_code"`
 	AgentVersion string `json:"agent_version"`
 	Hostname    string `json:"hostname,omitempty"`
+}
+
+// --- v0.2 transport (docs/adr/ADR-005.md) ---
+//
+// The WebSocket channel carries Envelope frames: one JSON object per
+// frame, {"type": ..., "payload": ...}. HTTP pull uses the same Command
+// / PullState shapes as plain JSON bodies, so the Agent applies one
+// code path no matter which channel delivered the desired state.
+//
+// Message types:
+//   - "hello":     Agent -> Master on WS connect. Carries the Agent's
+//     version and the config versions it currently has applied, so the
+//     Master can send exactly the final state it is missing (offline
+//     agents only align to the final state, never replay history).
+//   - "command":   Master -> Agent. Wraps a Command.
+//   - "result":    Agent -> Master. Wraps a Result.
+//   - "heartbeat": Agent -> Master. Liveness + Xray state + applied
+//     versions. The Master answers with a "commands" envelope listing
+//     any desired state the Agent is behind on, so a heartbeat also
+//     works as a lightweight pull.
+//   - "commands":  Master -> Agent. A batch of Commands (reply to a
+//     hello or a heartbeat).
+//
+// HeartbeatInterval is how often the Agent reports in; OfflineAfter is
+// how long without any authenticated agent contact before the Master
+// marks the server offline (three missed heartbeats).
+const (
+	HeartbeatInterval = 30 * time.Second
+	OfflineAfter      = 3 * HeartbeatInterval
+)
+
+// Envelope is one WebSocket frame.
+type Envelope struct {
+	Type    string          `json:"type"`
+	Payload json.RawMessage `json:"payload,omitempty"`
+}
+
+// MarshalEnvelope wraps v in an Envelope of the given type.
+func MarshalEnvelope(msgType string, v any) ([]byte, error) {
+	var raw json.RawMessage
+	if v != nil {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		raw = b
+	}
+	return json.Marshal(Envelope{Type: msgType, Payload: raw})
+}
+
+// UnmarshalEnvelope splits a frame into its type and raw payload.
+func UnmarshalEnvelope(b []byte) (string, json.RawMessage, error) {
+	var env Envelope
+	if err := json.Unmarshal(b, &env); err != nil {
+		return "", nil, err
+	}
+	return env.Type, env.Payload, nil
+}
+
+// AppliedVersion is one inbound's state as the Agent last applied it.
+// The Master compares it against the inbound's config_version to
+// decide what (if anything) to send — never a full re-apply of state
+// the Agent already has.
+type AppliedVersion struct {
+	InboundID     int64  `json:"inbound_id"`
+	ConfigVersion int64  `json:"config_version"`
+	SyncStatus    string `json:"sync_status,omitempty"`
+}
+
+// Hello is the Agent's first frame on a new WebSocket connection.
+type Hello struct {
+	ProtocolVersion int64            `json:"protocol_version"`
+	AgentVersion    string           `json:"agent_version"`
+	Hostname        string           `json:"hostname,omitempty"`
+	XrayRunning     bool             `json:"xray_running"`
+	Applied         []AppliedVersion `json:"applied,omitempty"`
+}
+
+// Heartbeat is the Agent's periodic liveness report (also sent over
+// HTTP POST /api/v1/agent/heartbeat when the WebSocket is down).
+type Heartbeat struct {
+	AgentVersion string           `json:"agent_version"`
+	XrayRunning  bool             `json:"xray_running"`
+	Applied      []AppliedVersion `json:"applied,omitempty"`
+	ReportedAt   time.Time        `json:"reported_at"`
+}
+
+// Commands is the Master's reply to a hello or heartbeat: every
+// desired state the Agent is behind on, final versions only.
+type Commands struct {
+	Commands []Command `json:"commands"`
+}
+
+// PullInbound is one inbound's desired state in an HTTP pull response.
+type PullInbound struct {
+	InboundID     int64           `json:"inbound_id"`
+	ConfigVersion int64           `json:"config_version"`
+	Empty         bool            `json:"empty"`
+	DesiredConfig json.RawMessage `json:"desired_config"`
+}
+
+// PullState is the HTTP pull response (GET /api/v1/agent/pull): the
+// full final desired state of every inbound on the Agent's server.
+// The Agent applies any entry whose version is newer than what it
+// has applied, and reports each outcome via POST /api/v1/agent/result.
+type PullState struct {
+	ServerID  int64         `json:"server_id"`
+	Inbounds  []PullInbound `json:"inbounds"`
+	IssuedAt  time.Time     `json:"issued_at"`
+}
+
+// IsStale reports whether a server whose last authenticated contact
+// was lastSeen should be marked offline at now. Kept pure so the
+// sweeper logic is unit-testable without a clock.
+func IsStale(lastSeen time.Time, now time.Time) bool {
+	return now.Sub(lastSeen) > OfflineAfter
 }

@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
@@ -31,6 +33,11 @@ type Server struct {
 	// autoApplyNote is the health-report line for the applier
 	// ("enabled" / "disabled" / "error: ..."), set by ConfigureAutoApply.
 	autoApplyNote string
+	// agentMu guards agentConns; agentSweeperStop stops the offline
+	// sweeper goroutine (internal/api/agent.go, v0.2).
+	agentMu          sync.Mutex
+	agentConns       map[int64]*agentConn
+	agentSweeperStop chan struct{}
 }
 
 // NewServer builds the API server. Version is the build version string.
@@ -41,6 +48,7 @@ func NewServer(st store.Store, version string) *Server {
 		loginLimiter:  newLimiter(10, time.Minute),
 		subLimiter:    newLimiter(60, time.Minute),
 		autoApplyNote: "disabled",
+		agentConns:    map[int64]*agentConn{},
 	}
 }
 
@@ -71,13 +79,39 @@ func (s *Server) StopAutoApply() {
 	}
 }
 
-// notifyApply schedules an auto-apply for id after the debounce window.
-// Nil-safe: with no syncer configured it does nothing, so the existing
-// write handlers keep working unchanged in tests that never configure it.
+// notifyApply schedules an apply for id after the debounce window —
+// through the channel that owns the inbound's server. A local
+// server's inbound goes to the same-machine auto-applier (v0.1);
+// a remote server's inbound is pushed to its Agent over the
+// WebSocket (v0.2, internal/api/agent.go). When the Agent is
+// offline the push is a no-op and the Agent pulls the same state on
+// its next heartbeat or reconnect — the inbound simply stays
+// pending until the Agent reports. Nil-safe: with no syncer and no
+// Agent channel configured it does nothing, so the existing write
+// handlers keep working unchanged in tests that never configure it.
 func (s *Server) notifyApply(id int64) {
-	if s.syncer != nil {
-		s.syncer.Notify(id)
+	ctx := context.Background()
+	in, err := s.Store.GetInboundByID(ctx, id)
+	if err != nil || in == nil {
+		if s.syncer != nil {
+			s.syncer.Notify(id)
+		}
+		return
 	}
+	sv, err := s.Store.GetServerByID(ctx, in.ServerID)
+	if isLocalServer(sv) {
+		_ = err // a missing server row falls back to the local applier.
+		if s.syncer != nil {
+			s.syncer.Notify(id)
+		}
+		return
+	}
+	// Remote server: the local applier must never touch it (it
+	// would write another server's config into the local Xray).
+	// A build failure here only means the push is skipped — the
+	// inbound stays pending for the operator to fix, exactly as a
+	// failed local apply would.
+	_ = s.agentNotifyInbound(id)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -107,6 +141,10 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("POST /plans", s.handleCreatePlan)
 	admin.HandleFunc("GET /inbounds", s.handleListInbounds)
 	admin.HandleFunc("POST /inbounds", s.handleCreateInbound)
+	admin.HandleFunc("GET /servers", s.handleListServers)
+	admin.HandleFunc("POST /servers", s.handleRegisterServer)
+	admin.HandleFunc("POST /servers/{id}/revoke", s.handleRevokeServerToken)
+	admin.HandleFunc("DELETE /servers/{id}", s.handleDeleteServer)
 	admin.HandleFunc("GET /inbounds/{id}/desired-config", s.handleDesiredConfig)
 	admin.HandleFunc("POST /inbounds/{id}/sync-status", s.handleSyncStatus)
 	admin.HandleFunc("POST /inbounds/{id}/apply", s.handleApplyInbound)
@@ -134,6 +172,14 @@ func (s *Server) Handler() http.Handler {
 
 	// Subscription endpoints: token auth only, never session auth.
 	mux.Handle("GET /sub/{token}", s.subLimiter.middleware(http.HandlerFunc(s.handleSubscription)))
+
+	// Agent transport (v0.2, internal/api/agent.go): token auth, never
+	// session auth. The Agent dials out to the Master; the Master
+	// never opens a connection to an Agent.
+	mux.HandleFunc("GET /api/v1/agent/ws", s.handleAgentWS)
+	mux.HandleFunc("GET /api/v1/agent/pull", s.handleAgentPull)
+	mux.HandleFunc("POST /api/v1/agent/heartbeat", s.handleAgentHeartbeat)
+	mux.HandleFunc("POST /api/v1/agent/result", s.handleAgentResult)
 
 	return mux
 }
@@ -266,9 +312,16 @@ func (s *Server) handleListPlans(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListInbounds(w http.ResponseWriter, r *http.Request) {
-	// v0.1 single-machine: server 1 is the local server (created on boot
-	// if missing — see cmd/master). TODO: ?server_id= filter.
-	inbounds, err := s.Store.ListInboundsByServer(r.Context(), 1)
+	// ?server_id= selects the server (default 1, the local server).
+	// v0.1 listed only the local server; v0.2 lists any server's
+	// inbounds the same way.
+	serverID := int64(1)
+	if q := r.URL.Query().Get("server_id"); q != "" {
+		if v, err := strconv.ParseInt(q, 10, 64); err == nil && v > 0 {
+			serverID = v
+		}
+	}
+	inbounds, err := s.Store.ListInboundsByServer(r.Context(), serverID)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return

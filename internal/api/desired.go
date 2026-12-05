@@ -178,18 +178,36 @@ func (s *Server) handleDesiredConfig(w http.ResponseWriter, r *http.Request) {
 // desired config can be built (unparseable settings or unsupported
 // protocol). 500: the apply failed after retries — the inbound is left
 // failed with the reason in sync_detail, never a fake 200.
+//
+// Remote server (v0.2): the apply is a push to the Agent, not a local
+// apply. 200 means "pushed" (or "Agent offline — the push is queued
+// in the pull path"); the inbound stays pending until the Agent
+// reports the outcome, and the UI watches it settle.
 func (s *Server) handleApplyInbound(w http.ResponseWriter, r *http.Request) {
 	id, err := parsePathID(r, "id")
 	if err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if s.syncer == nil {
-		http.Error(w, "auto-apply is not configured on this Master", http.StatusServiceUnavailable)
+	in, err := s.Store.GetInboundByID(r.Context(), id)
+	if err != nil {
+		http.Error(w, "inbound not found", http.StatusNotFound)
 		return
 	}
-	if _, err := s.Store.GetInboundByID(r.Context(), id); err != nil {
-		http.Error(w, "inbound not found", http.StatusNotFound)
+	if sv, serr := s.Store.GetServerByID(r.Context(), in.ServerID); serr == nil && !isLocalServer(sv) {
+		if err := s.agentNotifyInbound(id); err != nil {
+			if errors.Is(err, ErrNoDesiredConfig) {
+				http.Error(w, err.Error(), http.StatusConflict)
+				return
+			}
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, in)
+		return
+	}
+	if s.syncer == nil {
+		http.Error(w, "auto-apply is not configured on this Master", http.StatusServiceUnavailable)
 		return
 	}
 	var actor *int64

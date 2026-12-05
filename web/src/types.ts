@@ -76,6 +76,29 @@ export interface Subscription {
   updated_at: string
 }
 
+export interface Server {
+  id: number
+  name: string
+  address: string
+  agent_version?: string
+  last_seen_at?: string | null
+  status: 'online' | 'offline'
+  is_local: boolean
+  xray_running: boolean
+  inbound_count: number
+  pending_count: number
+  created_at: string
+  updated_at: string
+}
+
+export interface RegisteredServer {
+  server: Server
+  // Plaintext Agent token, returned exactly once at registration (or
+  // revoke). The backend stores only its SHA-256 hash, so a lost token
+  // can only be replaced by revoking — never recovered or re-shown.
+  token: string
+}
+
 export interface Me {
   user_id: number
   username: string

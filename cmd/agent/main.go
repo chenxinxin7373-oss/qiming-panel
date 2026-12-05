@@ -1,19 +1,18 @@
 // Command qiming-agent is the Agent entrypoint (build product: qiming-agent).
-// v0.1: same-machine mode only. It takes a desired Xray config, validates
-// it with Xray itself, backs up the live config, applies it, restarts the
-// managed xray process against it, and probes the inbound ports. A probe
-// failure rolls the config back and restarts xray against the previous
-// config, so a bad apply can never leave the server dark. The
-// multi-machine WebSocket / HTTP-pull transport is v0.2; the command /
-// result shapes (agentproto) are already final.
+// Two modes:
+//   - One-shot (v0.1): -apply takes a desired Xray config, validates
+//     it with Xray itself, backs up the live config, applies it,
+//     restarts the managed xray process against it, and probes the
+//     inbound ports. A probe failure rolls the config back and
+//     restarts xray against the previous config, so a bad apply can
+//     never leave the server dark.
+//   - Remote (v0.2): -master + -token runs the Agent as a daemon
+//     serving one Master over WebSocket (primary) + HTTP pull
+//     (fallback). See remote.go; the command / result shapes
+//     (agentproto) are shared with the one-shot path.
 // Usage:
 //   qiming-agent -apply /path/to/desired-config.json -config-dir ./data/xray -xray-bin /path/to/xray
-// The desired config normally comes from the Master:
-//   curl -b cookies.txt $MASTER/api/v1/admin/inbounds/1/desired-config
-// After a successful apply, report it to the Master (same-machine: the
-// operator or a wrapper script calls it — the agent has no Master URL):
-//   curl -b cookies.txt -X POST $MASTER/api/v1/admin/inbounds/1/sync-status \
-//     -d '{"sync_status":"synced"}'
+//   qiming-agent -master http://127.0.0.1:12889 -token <agent-token> -config-dir ./data/xray -xray-bin /path/to/xray
 package main
 
 import (
@@ -30,19 +29,38 @@ import (
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 )
 
-var version = "v0.1.0-skeleton"
+var version = "v0.2.0-dev"
 
 func main() {
 	applyPath := flag.String("apply", "", "path to the desired Xray config JSON to apply")
 	configDir := flag.String("config-dir", "./data/xray", "directory holding the live xray config.json")
 	xrayBin := flag.String("xray-bin", "xray", "path to the xray-core binary")
 	probeTimeout := flag.Duration("probe-timeout", 10*time.Second, "how long to wait for inbound ports to accept connections after a restart")
+	// Remote mode (v0.2): serve one Master over WebSocket + HTTP pull.
+	masterURL := flag.String("master", "", "Master base URL, e.g. http://127.0.0.1:12889 (remote mode)")
+	token := flag.String("token", "", "per-server Agent token issued when the server is registered")
+	heartbeatInterval := flag.Duration("heartbeat-interval", agentproto.HeartbeatInterval, "how often to report liveness to the Master")
+	pullInterval := flag.Duration("pull-interval", agentproto.HeartbeatInterval, "how often to poll the Master over HTTP when the WebSocket is down")
+	disableWS := flag.Bool("disable-websocket", false, "force HTTP-pull mode (no WebSocket; mainly for testing the fallback)")
 	flag.Parse()
 
+	if *masterURL != "" || *token != "" {
+		// Remote mode takes precedence: -apply is the v0.1
+		// one-shot path and the two modes never mix.
+		runRemote(remoteConfig{
+			MasterURL: *masterURL, Token: *token,
+			ConfigDir: *configDir, XrayBin: *xrayBin,
+			ProbeTimeout: *probeTimeout,
+			HeartbeatInterval: *heartbeatInterval, PullInterval: *pullInterval,
+			DisableWS: *disableWS,
+		})
+		return
+	}
+
 	if *applyPath == "" {
-		fmt.Fprintf(os.Stderr, "qiming-agent %s (same-machine mode, v0.1)\n", version)
-		fmt.Fprintf(os.Stderr, "usage: qiming-agent -apply <desired-config.json> -config-dir <dir> -xray-bin <xray>\n")
-		fmt.Fprintf(os.Stderr, "multi-machine mode (WebSocket / HTTP pull) is v0.2.\n")
+		fmt.Fprintf(os.Stderr, "qiming-agent %s\n", version)
+		fmt.Fprintf(os.Stderr, "one-shot: qiming-agent -apply <desired-config.json> -config-dir <dir> -xray-bin <xray>\n")
+		fmt.Fprintf(os.Stderr, "remote:   qiming-agent -master http://<master>:12889 -token <agent-token> -config-dir <dir> -xray-bin <xray>\n")
 		os.Exit(2)
 	}
 

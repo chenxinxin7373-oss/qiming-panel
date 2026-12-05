@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError, AuthError } from '../api'
-import type { Inbound, Node } from '../types'
+import type { Inbound, Node, Server } from '../types'
 import { ErrorBox, Loading, errText } from '../ui'
 
 const DEFAULT_SETTINGS = `{
@@ -110,12 +110,32 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
   // button spinner). Auto-apply needs no button: the list refreshes
   // itself while any inbound is pending/syncing (see below).
   const [applyingId, setApplyingId] = useState<number | null>(null)
+  // Servers for the filter + create form. serverId is null until the
+  // list arrives; the local server is the default filter.
+  const [servers, setServers] = useState<Server[]>([])
+  const [serverId, setServerId] = useState<number | null>(null)
+  const [formServerId, setFormServerId] = useState<number | null>(null)
+
+  const loadServers = useCallback(async () => {
+    try {
+      const list = await api.get<Server[]>('/api/v1/admin/servers')
+      setServers(list)
+      setServerId((cur) => {
+        if (cur !== null && list.some((s) => s.id === cur)) return cur
+        return list.find((s) => s.is_local)?.id ?? list[0]?.id ?? null
+      })
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    }
+  }, [onAuthError])
 
   const load = useCallback(async () => {
+    if (serverId === null) return
     setLoading(true)
     setErr('')
     try {
-      const list = await api.get<Inbound[]>('/api/v1/admin/inbounds')
+      const list = await api.get<Inbound[]>(`/api/v1/admin/inbounds?server_id=${serverId}`)
       setInbounds(list)
       const byInbound: Record<number, Node[]> = {}
       await Promise.all(
@@ -134,7 +154,11 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
     } finally {
       setLoading(false)
     }
-  }, [onAuthError])
+  }, [onAuthError, serverId])
+
+  useEffect(() => {
+    void loadServers()
+  }, [loadServers])
 
   useEffect(() => {
     void load()
@@ -145,18 +169,19 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
   // every inbound is synced or failed — no long polling, and it stops
   // by itself once the states settle.
   useEffect(() => {
+    if (serverId === null) return
     if (!inbounds.some((ib) => ib.sync_status === 'pending' || ib.sync_status === 'syncing')) return
     const t = setInterval(() => {
       void (async () => {
         try {
-          setInbounds(await api.get<Inbound[]>('/api/v1/admin/inbounds'))
+          setInbounds(await api.get<Inbound[]>(`/api/v1/admin/inbounds?server_id=${serverId}`))
         } catch (e) {
           if (e instanceof AuthError) onAuthError()
         }
       })()
     }, 2000)
     return () => clearInterval(t)
-  }, [inbounds, onAuthError])
+  }, [inbounds, onAuthError, serverId])
 
   // Manual one-click apply (POST /api/v1/admin/inbounds/{id}/apply).
   // Also the retry for a failed inbound. The endpoint returns 409 only
@@ -184,11 +209,12 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
     e.preventDefault()
     const v = validateForm(form)
     if (v) return setFormErr(v)
+    if (formServerId === null) return setFormErr('请先选择服务器')
     setSaving(true)
     setFormErr('')
     try {
       await api.post<{ inbound: Inbound }>('/api/v1/admin/inbounds', {
-        server_id: 1,
+        server_id: formServerId,
         protocol: 'vless',
         port: Number(form.port),
         name: form.name.trim() || undefined,
@@ -197,7 +223,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
       })
       setShowCreate(false)
       setForm(emptyForm)
-      setNotice('入站已创建，正在自动下发到 Xray（约 1 秒内），状态会自动刷新，无需手动跑命令。')
+      setNotice('入站已创建，正在自动下发（本机约 1 秒内，远端由 Agent 下发），状态会自动刷新，无需手动跑命令。')
       await load()
     } catch (err) {
       if (err instanceof AuthError) return onAuthError()
@@ -313,10 +339,29 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
     <section>
       <div className="page-head">
         <h2>入站管理</h2>
-        <button className="btn" onClick={() => setShowCreate((v) => !v)}>
+        <button
+          className="btn"
+          onClick={() => {
+            setFormServerId(serverId)
+            setShowCreate((v) => !v)
+          }}
+        >
           {showCreate ? '收起创建表单' : '新建入站'}
         </button>
       </div>
+      <label className="field">
+        <span>服务器</span>
+        <select value={serverId ?? ''} onChange={(e) => setServerId(Number(e.target.value))}>
+          {servers.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name}（{s.address}）{s.is_local ? ' · 本机' : s.status === 'online' ? ' · 在线' : ' · 离线'}
+            </option>
+          ))}
+        </select>
+        {serverId !== null && !servers.find((s) => s.id === serverId)?.is_local && (
+          <small>远端服务器：下发走 Agent（WebSocket 为主、HTTP 拉取兜底），Agent 离线时入站停留在 pending。</small>
+        )}
+      </label>
       <ErrorBox msg={err} onClose={() => setErr('')} />
       {notice && (
         <div className="ok">
@@ -334,6 +379,17 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
       {showCreate && (
         <form className="card" onSubmit={submitCreate}>
           <h3>新建入站</h3>
+          <label className="field">
+            <span>服务器 *</span>
+            <select value={formServerId ?? ''} onChange={(e) => setFormServerId(Number(e.target.value))} required>
+              {servers.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}（{s.address}）{s.is_local ? ' · 本机' : s.status === 'online' ? ' · 在线' : ' · 离线'}
+                </option>
+              ))}
+            </select>
+            <small>入站归属于这台服务器；本机由 Master 直接下发，远端由该服务器的 Agent 下发。</small>
+          </label>
           {formFields(form, setForm)}
           <ErrorBox msg={formErr} />
           <button className="btn" type="submit" disabled={saving}>
@@ -360,7 +416,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
       )}
 
       {inbounds.length === 0 ? (
-        <p className="muted">还没有入站。点右上角「新建入站」，先建一个 VLESS + REALITY 入站。</p>
+        <p className="muted">这台服务器上还没有入站。点右上角「新建入站」，先建一个 VLESS + REALITY 入站。</p>
       ) : (
         <table className="table">
           <thead>

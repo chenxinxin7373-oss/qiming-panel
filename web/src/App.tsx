@@ -3,10 +3,11 @@ import { api, ApiError, AuthError } from './api'
 import type { Me } from './types'
 import { ErrorBox, Loading } from './ui'
 import InboundsPage from './pages/InboundsPage'
+import ServersPage from './pages/ServersPage'
 import UsersPage from './pages/UsersPage'
 import UserDetailPage from './pages/UserDetailPage'
 
-type View = 'inbounds' | 'users' | 'userDetail'
+type View = 'inbounds' | 'servers' | 'users' | 'userDetail'
 
 export default function App() {
   const [health, setHealth] = useState('检查中…')
@@ -167,6 +168,15 @@ export default function App() {
           入站管理
         </button>
         <button
+          className={view === 'servers' ? 'nav-btn active' : 'nav-btn'}
+          onClick={() => {
+            setView('servers')
+            setSelectedUser(null)
+          }}
+        >
+          服务器 / Agent
+        </button>
+        <button
           className={view === 'users' || view === 'userDetail' ? 'nav-btn active' : 'nav-btn'}
           onClick={() => {
             setView('users')
@@ -177,6 +187,7 @@ export default function App() {
         </button>
       </nav>
       {view === 'inbounds' && <InboundsPage onAuthError={handleAuthError} />}
+      {view === 'servers' && <ServersPage onAuthError={handleAuthError} />}
       {view === 'users' && (
         <UsersPage
           onAuthError={handleAuthError}

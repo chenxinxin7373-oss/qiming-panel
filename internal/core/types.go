@@ -57,6 +57,10 @@ type Plan struct {
 // Address is the dialable hostname/IP used in subscriptions; Name is
 // only a display label and must never be used as the dial address
 // (migration 003).
+// IsLocal (migration 005) marks the same-machine server row: it has no
+// Agent, is served by the same-machine auto-applier, and the offline
+// sweeper never touches it. XrayRunning is the Agent's last reported
+// Xray process state, refreshed by every heartbeat.
 type Server struct {
 	ID             int64      `json:"id"`
 	Name           string     `json:"name"`
@@ -65,6 +69,8 @@ type Server struct {
 	AgentVersion   string     `json:"agent_version,omitempty"`
 	LastSeenAt     *time.Time `json:"last_seen_at,omitempty"`
 	Status         string     `json:"status"`
+	IsLocal        bool       `json:"is_local"`
+	XrayRunning    bool       `json:"xray_running"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
 }

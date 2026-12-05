@@ -23,7 +23,7 @@ import (
 	webassets "github.com/chenxinxin7373-oss/qiming-panel/web"
 )
 
-var version = "v0.1.0-skeleton"
+var version = "v0.2.0-dev"
 
 func main() {
 	addr := flag.String("addr", ":12889", "listen address, e.g. :12889")
@@ -88,6 +88,8 @@ func main() {
 	apiSrv.ConfigureAutoApply(api.AutoApplyConfig{
 		Enabled: autoApply, XrayBin: *xrayBin, ConfigDir: configDir,
 	})
+	apiSrv.StartAgentSweeper(0) // v0.2: mark silent remote Agents offline.
+	defer apiSrv.StopAgentSweeper()
 	if err := apiSrv.StartAutoApply(); err != nil {
 		log.Printf("auto-apply startup scan: %v", err)
 	}
@@ -159,7 +161,25 @@ func ensureLocalServer(st store.Store) error {
 		if name == "" {
 			name = "local"
 		}
-		return st.CreateServer(context.Background(), &core.Server{Name: name, Address: addr, Status: "online"})
+		return st.CreateServer(context.Background(), &core.Server{Name: name, Address: addr, Status: "online", IsLocal: true})
+	}
+	// v0.2 upgrade: a v0.1 database has no is_local flag yet. The
+	// lowest-id server is the same-machine server by construction
+	// (v0.1 only ever created one), so mark it local once.
+	anyLocal := false
+	for _, sv := range servers {
+		if sv.IsLocal {
+			anyLocal = true
+			break
+		}
+	}
+	if !anyLocal {
+		sv := servers[0]
+		sv.IsLocal = true
+		if err := st.UpdateServer(context.Background(), &sv); err != nil {
+			return err
+		}
+		log.Printf("marked server %d as the local server", sv.ID)
 	}
 	for _, sv := range servers {
 		if sv.Address != "" {

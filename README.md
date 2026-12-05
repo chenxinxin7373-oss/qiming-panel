@@ -2,7 +2,7 @@
 
 **启明 Qiming** — an open-source Xray server management and subscription panel, built from scratch.
 
-一个从零自研的开源 Xray 多服务器管理与订阅面板。Master-Agent 架构，Go + React，单二进制 + Docker 部署。v0.1 为单机一体（Master + 同机 Agent）；多服务器 Agent 形态是 v0.2 的事。
+一个从零自研的开源 Xray 多服务器管理与订阅面板。Master-Agent 架构，Go + React，单二进制 + Docker 部署。v0.1 为单机一体（Master + 同机 Agent）；v0.2 起多服务器 Agent 正式可用（WebSocket 主通道 + HTTP 拉取兜底，见下节「多服务器 Agent」）。
 
 > **Qiming** (启明, "morning star") is a from-scratch, open-source panel for managing Xray-core servers and generating client subscriptions (Clash / SingBox / generic links). It is **not** a fork of any existing panel.
 
@@ -14,7 +14,8 @@
 - 订阅：Clash YAML、SingBox JSON、通用 `vless://` 链接
 - SQLite（默认）/ PostgreSQL（可选），Docker 一键部署
 
-v0.2 起：多机 Agent 正式形态、ACME 证书管理、探针、更多协议（Trojan / Shadowsocks / VMess）与订阅格式。见 `docs/adr/ADR-001.md` 与架构文档。
+v0.2 已交付：多服务器 Agent 传输（WebSocket 主通道 + HTTP 拉取兜底、Agent token 鉴权、心跳与离线判定，见 `docs/adr/ADR-005.md`）。
+v0.2 待做：ACME 证书管理、探针、更多协议（Trojan / Shadowsocks / VMess）与订阅格式。见 `docs/adr/ADR-001.md` 与架构文档。
 
 ## 快速开始
 
@@ -153,10 +154,11 @@ TCP 探活 → 成功置 `synced`，失败置 `failed` 并把原因写进 `sync_
 grants（与停用时禁用 grants 对称），但停用时已吊销的订阅 token 不恢复，
 需要重新签发。
 
-> **限制（v0.1 单入站假设）**：live 配置是整文件覆盖，只含一个入站。
+> **限制（单机入站假设，仍有效）**：本机自动下发器的 live 配置是整文件覆盖，只含一个入站。
 > 空配置下发会停掉当前 live 文件里的那个入站；如果库里还有第二个启用且
-> 有有效 client 的入站，它不会被合并进来（多入站合并下发是 v0.2 的事）。
-> v0.1 下不要依赖多入站场景。
+> 有有效 client 的入站，它不会被合并进来。**远端 Agent 不受此限**：一台
+> Agent 会把该服务器上的全部入站合并成一份 live 配置下发（ADR-005）。
+> 本机不要依赖多入站场景。
 
 - 开关：`QIMING_AUTO_APPLY=false` 关闭自动触发（手动下发仍可用）；默认开启。
   关闭后重启也不会自动恢复 Xray——重启后需对每个入站手动下发一次（见
@@ -183,11 +185,53 @@ Master 重启时启动扫描会对**所有**入站做一次 ensure，而不只�
 - 每次下发（自动/手动）都记审计日志（`inbound.auto_apply` / `inbound.apply`）
   与一条 Master 日志（`auto-apply: inbound <id> config_version=<v> <status>`）。
 - 手动下发仍可用 `qiming-agent -apply`（见 RUNBOOK.md），两者共用同一份 live
-  配置与备份目录；多机下发、ACME、探针页是 v0.2 的事。
+  配置与备份目录；ACME、探针页是 v0.2 的后续切片。
 
 > 注意：订阅里节点的 `server` 取自服务器的 `address` 字段（migration 003）。
 > 启动时请用 `QIMING_SERVER_ADDRESS`（或兼容的 `QIMING_SERVER_NAME`）设成可拨号的
 > 域名/IP（如 `example.com`）；`name` 只是展示名，不再当地址用。
+
+## 多服务器 Agent（v0.2）
+
+Master 与远端服务器上的 Agent 之间是正式传输层（设计见 `docs/adr/ADR-005.md`）：
+Agent 永远主动连 Master，WebSocket（`/api/v1/agent/ws`）为主通道，
+HTTP 拉取（`GET /api/v1/agent/pull`）为兜底；断线自动重连，恢复后靠
+hello 差集对齐最终状态，不重放历史。下发是版本守卫的幂等操作：
+重发、乱序、重复都不会把配置写坏；Agent 上线后自动追上落后的版本，
+断线期间入站只停留在 `pending`，绝不谎报 synced。
+
+### 注册与启动
+
+1. 面板「服务器」页点「注册新服务器」，或调 `POST /api/v1/admin/servers`
+   `{"name":"edge-1","address":"<Agent 服务器地址>"}`。响应里的 `token`
+   明文**只显示一次**，库里只存 SHA-256 哈希——丢了就吊销重签。
+2. 在 Agent 服务器上装好 `qiming-agent` 与 Xray-core（与 Master 同版本），启动：
+
+```bash
+./bin/qiming-agent -master http://<Master 地址>:12889 -token <注册时返回的 token> \
+  -config-dir ./agent-xray -xray-bin /usr/local/bin/xray
+# 可选：-heartbeat-interval 30s -pull-interval 30s -disable-websocket（只走 HTTP 拉取）
+```
+
+3. Agent 连上后在「服务器」页显示在线、Agent 版本、Xray 运行状态与最后心跳；
+   超过 90 秒（3 个心跳周期）无心跳记为离线。建入站时选该服务器（`server_id`），
+   之后开通/改入站/停用用户都由 Agent 下发，与本机流程完全一致。
+
+管理接口：`GET /api/v1/admin/servers`（列表，含入站数/待同步数）、
+`POST /api/v1/admin/servers/{id}/revoke`（吊销并重签 token，旧 token 立即失效）、
+`DELETE /api/v1/admin/servers/{id}`（仅当该服务器上没有任何入站时可删；
+要切断一台 Agent，吊销 token 即可）。本地服务器（`is_local`）不参与
+Agent 流程，拒绝 Agent 连接与吊销/删除；单机模式行为不变。
+
+> **安全提醒**：当前 Master 默认是明文 HTTP，Agent token 在建连与拉取时
+> 以 Bearer 头明文传输——只应在可信网络（内网/VPC）内使用，或放在反向
+> 代理的 TLS 后面；不要把 Master 的 Agent 端口暴露到公网明文传输。
+> ACME 自动证书是 v0.2 的下一个切片，届时 Agent 走 `https://` / `wss://`。
+
+验证：`scripts/e2e-agent.sh`（Master + Agent 双进程、临时端口）：注册 →
+Agent 连上 → 下发 → Agent 侧 Xray 监听 → 改入站端口 → WS 重推同步 →
+杀 Agent → 入站停留 pending → 纯拉取模式重启 → 停用/启用仍能同步 →
+切回 WebSocket → 重连对齐、不重复下发。
 
 ## 合规提示
 
@@ -200,14 +244,14 @@ This project is a self-hosted server-management tool for learning and personal u
 详见 `docs/adr/ADR-001.md`（架构决策）与各 ADR（`docs/adr/`）。
 
 - `cmd/master` — 主控入口，产物 `qiming`，默认端口 `12889`
-- `cmd/agent` — Agent 入口，产物 `qiming-agent`（v0.1 同机模式：`-apply` 手动下发期望配置，管理 Xray 进程、探活、回滚；日常下发已由 Master 自动下发器接管）
-- `internal/api` — REST `/api/v1/` 与订阅 `/sub/`（鉴权分开）；`sync.go` 是同机自动下发器（防抖、重试、版本守卫、手动 `/apply` 端点）
+- `cmd/agent` — Agent 入口，产物 `qiming-agent`：同机模式 `-apply` 手动下发期望配置（管理 Xray 进程、探活、回滚；日常下发已由 Master 自动下发器接管）；v0.2 常驻远程模式 `-master <地址> -token <token>`（WebSocket 主通道 + HTTP 拉取兜底，心跳、重连、版本守卫、已应用版本持久化到 `agent-state.json`）
+- `internal/api` — REST `/api/v1/` 与订阅 `/sub/`（鉴权分开）；`sync.go` 是同机自动下发器（防抖、重试、版本守卫、手动 `/apply` 端点）；`agent.go` 是 Master 侧 Agent hub（WebSocket/HTTP 端点、服务器注册/吊销/删除、心跳清理器）
 - `internal/core` — 用户 / 套餐 / 节点 / 流量领域逻辑
 - `internal/sub` — 订阅中间模型 + Clash / SingBox / 通用链接 renderer
 - `internal/xrayconf` — VLESS+REALITY 期望配置生成（合并全部有效 clients）、`xray -test` 校验、备份（最近 5 份）、回滚、Xray 进程管理与 TCP 探活
 - `.tools/xray/` — Xray-core v26.11.9 二进制（gitignored）+ `install.sh` / `README.md`（下载与 SHA-256 校验）
-- `internal/agentproto` — Master-Agent 协议（指令 ID、配置版本、幂等、Token 鉴权）
-- `internal/store` — 仓储接口 + SQLite 实现 + 版本化 migration（10 张核心表）
+- `internal/agentproto` — Master-Agent 协议（信封、hello/command/commands/result/heartbeat、AppliedVersion、版本守卫、心跳与离线常量）
+- `internal/store` — 仓储接口 + SQLite 实现 + 版本化 migration（10 张核心表；迁移 005 给 servers 表加 `is_local` / `xray_running`）
 - `internal/cert`、`internal/probe` — v0.2 占位（接口 + TODO）
 - `web/` — React + Vite + TypeScript，构建产物由 Go embed 嵌入
 

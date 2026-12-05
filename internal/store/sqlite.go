@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"embed"
 	"fmt"
@@ -257,8 +258,8 @@ func (s *SQLiteStore) ListPlans(ctx context.Context) ([]core.Plan, error) {
 
 func (s *SQLiteStore) CreateServer(ctx context.Context, sv *core.Server) error {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO servers (name,address,agent_token_hash,agent_version,status) VALUES (?,?,?,?,?)`,
-		sv.Name, sv.Address, sv.AgentTokenHash, sv.AgentVersion, sv.Status)
+		`INSERT INTO servers (name,address,agent_token_hash,agent_version,status,is_local,xray_running) VALUES (?,?,?,?,?,?,?)`,
+		sv.Name, sv.Address, sv.AgentTokenHash, sv.AgentVersion, sv.Status, boolToInt(sv.IsLocal), boolToInt(sv.XrayRunning))
 	if err != nil {
 		return err
 	}
@@ -267,11 +268,30 @@ func (s *SQLiteStore) CreateServer(ctx context.Context, sv *core.Server) error {
 	return nil
 }
 
+// GetServerByTokenHash resolves an Agent token to its server row. The
+// caller hashes the presented token first; only hashes are stored.
+// It scans all servers because the token hash is not indexed — the
+// server count is small and agent auth happens once per connection,
+// not per request. Returns (nil, nil) when no server matches.
+func (s *SQLiteStore) GetServerByTokenHash(ctx context.Context, tokenHash string) (*core.Server, error) {
+	servers, err := s.ListServers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range servers {
+		if subtle.ConstantTimeCompare([]byte(servers[i].AgentTokenHash), []byte(tokenHash)) == 1 {
+			return &servers[i], nil
+		}
+	}
+	return nil, nil
+}
+
 func scanServer(row *sql.Row) (*core.Server, error) {
 	var sv core.Server
 	var lastSeen sql.NullTime
 	var address sql.NullString
-	err := row.Scan(&sv.ID, &sv.Name, &address, &sv.AgentTokenHash, &sv.AgentVersion, &lastSeen, &sv.Status, &sv.CreatedAt, &sv.UpdatedAt)
+	var isLocal, xrayRunning int
+	err := row.Scan(&sv.ID, &sv.Name, &address, &sv.AgentTokenHash, &sv.AgentVersion, &lastSeen, &sv.Status, &isLocal, &xrayRunning, &sv.CreatedAt, &sv.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -279,17 +299,19 @@ func scanServer(row *sql.Row) (*core.Server, error) {
 		sv.Address = address.String
 	}
 	sv.LastSeenAt = ptrTime(lastSeen)
+	sv.IsLocal = isLocal != 0
+	sv.XrayRunning = xrayRunning != 0
 	return &sv, nil
 }
 
 func (s *SQLiteStore) GetServerByID(ctx context.Context, id int64) (*core.Server, error) {
 	return scanServer(s.db.QueryRowContext(ctx,
-		`SELECT id,name,address,agent_token_hash,agent_version,last_seen_at,status,created_at,updated_at FROM servers WHERE id=?`, id))
+		`SELECT id,name,address,agent_token_hash,agent_version,last_seen_at,status,is_local,xray_running,created_at,updated_at FROM servers WHERE id=?`, id))
 }
 
 func (s *SQLiteStore) ListServers(ctx context.Context) ([]core.Server, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,name,address,agent_token_hash,agent_version,last_seen_at,status,created_at,updated_at FROM servers ORDER BY id`)
+		`SELECT id,name,address,agent_token_hash,agent_version,last_seen_at,status,is_local,xray_running,created_at,updated_at FROM servers ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -299,13 +321,16 @@ func (s *SQLiteStore) ListServers(ctx context.Context) ([]core.Server, error) {
 		var sv core.Server
 		var lastSeen sql.NullTime
 		var address sql.NullString
-		if err := rows.Scan(&sv.ID, &sv.Name, &address, &sv.AgentTokenHash, &sv.AgentVersion, &lastSeen, &sv.Status, &sv.CreatedAt, &sv.UpdatedAt); err != nil {
+		var isLocal, xrayRunning int
+		if err := rows.Scan(&sv.ID, &sv.Name, &address, &sv.AgentTokenHash, &sv.AgentVersion, &lastSeen, &sv.Status, &isLocal, &xrayRunning, &sv.CreatedAt, &sv.UpdatedAt); err != nil {
 			return nil, err
 		}
 		if address.Valid {
 			sv.Address = address.String
 		}
 		sv.LastSeenAt = ptrTime(lastSeen)
+		sv.IsLocal = isLocal != 0
+		sv.XrayRunning = xrayRunning != 0
 		out = append(out, sv)
 	}
 	return out, rows.Err()
@@ -313,8 +338,13 @@ func (s *SQLiteStore) ListServers(ctx context.Context) ([]core.Server, error) {
 
 func (s *SQLiteStore) UpdateServer(ctx context.Context, sv *core.Server) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE servers SET name=?,address=?,agent_token_hash=?,agent_version=?,last_seen_at=?,status=?,updated_at=datetime('now') WHERE id=?`,
-		sv.Name, sv.Address, sv.AgentTokenHash, sv.AgentVersion, nullTime(sv.LastSeenAt), sv.Status, sv.ID)
+		`UPDATE servers SET name=?,address=?,agent_token_hash=?,agent_version=?,last_seen_at=?,status=?,is_local=?,xray_running=?,updated_at=datetime('now') WHERE id=?`,
+		sv.Name, sv.Address, sv.AgentTokenHash, sv.AgentVersion, nullTime(sv.LastSeenAt), sv.Status, boolToInt(sv.IsLocal), boolToInt(sv.XrayRunning), sv.ID)
+	return err
+}
+
+func (s *SQLiteStore) DeleteServer(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM servers WHERE id=?`, id)
 	return err
 }
 

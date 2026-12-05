@@ -77,6 +77,98 @@ docker compose logs -f qiming
 curl http://127.0.0.1:12889/api/v1/health
 ```
 
+## 多服务器部署（v0.2）
+
+Master 一台，Agent 每台远端服务器一个。Agent 永远主动连 Master
+（WebSocket 主通道 + HTTP 拉取兜底），Master 不向 Agent 发起连接。
+设计与安全说明见 `docs/adr/ADR-005.md`，端到端验证见
+`scripts/e2e-agent.sh`。
+
+### 1. 在 Master 上注册服务器
+
+面板「服务器」页 → 「注册新服务器」，或：
+
+```bash
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/servers \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"edge-1","address":"<Agent 服务器的公网 IP 或域名>"}'
+# 响应：{"server": {..., "status": "offline", ...}, "token": "<64 位 hex>"}
+```
+
+`token` 明文**只在本次响应里出现一次**，库里只存 SHA-256 哈希——
+请立即保存到 Agent 服务器的启动配置里（环境变量、systemd unit 或
+密钥管理），不要写进仓库。丢了就吊销重签：
+
+```bash
+# 吊销并重签（旧 token 立即失效，响应里返回新 token，同样只显示一次）
+curl -s -b cookies.txt -X POST $BASE/api/v1/admin/servers/2/revoke \
+  -H 'Content-Type: application/json' -d '{}'
+# 删除（仅当该服务器上没有任何入站时可删；要切断一台 Agent，吊销即可）
+curl -s -b cookies.txt -X DELETE $BASE/api/v1/admin/servers/2
+```
+
+### 2. 在 Agent 服务器上部署并启动
+
+Agent 服务器需要：`qiming-agent` 二进制（与 Master 同版本）、Xray-core
+v26.11.9（与 Master 同版本，SHA-256 校验见 `.tools/xray/README.md`）、
+一个数据目录（存 live 配置、备份、已应用版本 `agent-state.json`）。
+
+```bash
+# 构建（在 Master 机器上或 CI 里）
+make build   # 产物 ./bin/qiming-agent
+# 把 ./bin/qiming-agent 与 Xray 二进制拷到 Agent 服务器，例如 /opt/qiming-panel/
+
+# 启动（前台示例；生产用 systemd，见 deploy/ 下的 unit 模板思路）
+/opt/qiming-panel/qiming-agent \
+  -master http://<Master 地址>:12889 \
+  -token <注册时返回的 token> \
+  -config-dir /opt/qiming-panel/agent-xray \
+  -xray-bin /opt/qiming-panel/xray
+# 可选参数：-heartbeat-interval 30s（默认 30s）、-pull-interval 30s（默认 30s）、
+#   -disable-websocket（只走 HTTP 拉取，用于排障或纯 HTTP 环境）
+```
+
+Agent 启动后立即连 Master：hello 上报已应用版本 → Master 下发落后的
+入站（最终状态）→ Agent 合并成本机一份 live 配置 → `xray -test` →
+备份 → 写入 → 重启 Xray → TCP 探活 → 回执 synced/failed。WebSocket
+断开时自动切到 HTTP 拉取（`GET /api/v1/agent/pull`），恢复后切回；
+断线期间入站只停留在 `pending`，Agent 上线后自动追上。
+
+### 3. 在远端服务器上建入站
+
+与本机流程完全一致，只是建入站时 `server_id` 填注册得到的服务器 id
+（面板入站页有服务器选择器；curl 则在建入站 JSON 里写 `"server_id":2`）。
+之后开通 client、签发订阅、改入站、停用用户都由 Agent 下发；本机自动
+下发器永远不会碰远端入站。订阅里的节点地址取该服务器的 `address` 字段。
+
+### 4. 看状态与排障
+
+```bash
+# 服务器列表：在线/离线、Agent 版本、Xray 运行状态、最后心跳、入站数/待同步数
+curl -s -b cookies.txt $BASE/api/v1/admin/servers | python3 -m json.tool
+# 某台服务器的入站同步状态
+curl -s -b cookies.txt "$BASE/api/v1/admin/inbounds?server_id=2" | python3 -m json.tool
+# Agent 日志：连上 / 收到命令 / 应用结果 / 心跳与重连都在标准输出
+tail -n 50 /opt/qiming-panel/agent.log
+# Agent 的 Xray 日志与 live 配置
+tail -n 20 /opt/qiming-panel/agent-xray/xray.log
+cat /opt/qiming-panel/agent-xray/config.json
+```
+
+常见问题：
+
+| 现象 | 排查 |
+|---|---|
+| 服务器一直 offline | Agent 没连上：检查 `-master` 地址、token 是否被吊销、Master 的 12889 是否可达、Agent 日志里的 `websocket connect failed` / `pull failed` |
+| 入站一直 pending | Agent 在线但应用失败：看入站 `sync_detail`（失败原因）与 Agent 的 Xray 日志；端口被占、配置校验失败都会回滚并停在 failed |
+| Agent 重启后重复下发 | 不应发生：已应用版本存在 `agent-state.json`；若该文件丢失，hello 报空版本，Master 会把最终状态重发一次（幂等，无害） |
+| token 泄露 | 立即吊销重签；每台服务器的 token 独立，泄露一台不影响其他服务器 |
+
+> **安全提醒**：当前 Master 默认是明文 HTTP，Agent token 以 Bearer 头
+> 明文传输——只应在可信网络（内网/VPC）内使用，或放在反向代理的 TLS
+> 后面；不要把 Master 的 Agent 端口暴露到公网明文传输。ACME 自动证书
+> 是 v0.2 的下一个切片，届时 Agent 走 `https://` / `wss://`。
+
 ## 写接口完整流程（curl）
 
 全部写接口仅管理员可用，写操作落 `audit_logs`。完整顺序——登录 → 建套餐 → 建用户 → 建入站（自动同步节点）→ 开通 → 签发订阅 → 拉订阅：

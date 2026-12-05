@@ -46,8 +46,17 @@ type PlanStore interface {
 type ServerStore interface {
 	CreateServer(ctx context.Context, s *core.Server) error
 	GetServerByID(ctx context.Context, id int64) (*core.Server, error)
+	// GetServerByTokenHash resolves an Agent token (already hashed by
+	// the caller) to its server row, or (nil, nil) when no server
+	// matches. Only hashes are stored; the plaintext is shown once
+	// at registration (see internal/api/agent.go).
+	GetServerByTokenHash(ctx context.Context, tokenHash string) (*core.Server, error)
 	ListServers(ctx context.Context) ([]core.Server, error)
 	UpdateServer(ctx context.Context, s *core.Server) error
+	// DeleteServer removes a server row. The API refuses it for the
+	// local server and for servers that still have inbounds, so the
+	// implementation does not need to cascade.
+	DeleteServer(ctx context.Context, id int64) error
 }
 
 type InboundStore interface {

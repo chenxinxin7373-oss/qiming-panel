@@ -198,6 +198,13 @@ func (a *AutoApplier) Start(ctx context.Context) error {
 		return err
 	}
 	for _, sv := range servers {
+		// v0.2: remote servers are ensured by their Agents (hello →
+		// Master sends the final state), never by the local
+		// applier — it would write another server's config into
+		// the local Xray.
+		if !isLocalServer(&sv) {
+			continue
+		}
 		inbounds, err := a.store.ListInboundsByServer(ctx, sv.ID)
 		if err != nil {
 			return err
