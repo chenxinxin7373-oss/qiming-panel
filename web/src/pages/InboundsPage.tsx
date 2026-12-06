@@ -1134,6 +1134,13 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
   // and the filter chips must stay stable while filtering.
   const [groupFilter, setGroupFilter] = useState<string>('all')
   const [formServerId, setFormServerId] = useState<number | null>(null)
+  // 列表工具栏：客户端搜索（节点名 / 端口 / 协议 / 分组）+ 同步状态
+  // 筛选 + 排序。只影响展示；拖动排序在筛选或排序激活时暂停
+  // （拖的是完整列表的子集会写坏顺序，见 canDrag）。
+  const [listSearch, setListSearch] = useState('')
+  const [syncFilter, setSyncFilter] = useState<'all' | 'synced' | 'pending' | 'syncing' | 'failed' | 'stopped'>('all')
+  const [sortKey, setSortKey] = useState<'port' | 'traffic' | null>(null)
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
 
   // --- simple mode state ---
   // 'simple' is the default: no JSON, no command line. 'expert' is
@@ -1883,6 +1890,55 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
   const servingInbounds = inbounds.filter((ib) => ib.protocol !== 'tunnel')
   const tunnels = inbounds.filter((ib) => ib.protocol === 'tunnel')
   const visibleInbounds = groupFilter === 'all' ? servingInbounds : servingInbounds.filter((ib) => (ib.group ?? '') === groupFilter)
+  // 客户端过滤 + 排序后的入站（只影响展示；下发 / 克隆 / 拖动逻辑
+  // 读的仍是原始顺序）。搜索匹配节点名、端口、协议与分组。
+  const lq = listSearch.trim().toLowerCase()
+  const displayedInbounds = visibleInbounds
+    .filter((ib) => {
+      if (syncFilter === 'stopped' && !isEmptyStopped(ib)) return false
+      if (syncFilter !== 'all' && syncFilter !== 'stopped' && ib.sync_status !== syncFilter) return false
+      if (!lq) return true
+      const nodeName = nodes[ib.id]?.[0]?.name ?? ''
+      return (
+        nodeName.toLowerCase().includes(lq) ||
+        String(ib.port).includes(lq) ||
+        ib.protocol.toLowerCase().includes(lq) ||
+        (ib.group ?? '').toLowerCase().includes(lq)
+      )
+    })
+    .sort((a, b) => {
+      if (!sortKey) return 0
+      const dir = sortDir === 'asc' ? 1 : -1
+      if (sortKey === 'port') return (a.port - b.port) * dir
+      return ((a.traffic_total_bytes ?? 0) - (b.traffic_total_bytes ?? 0)) * dir
+    })
+  // 拖动排序只在“全部分组、无搜索、无同步筛选、无排序”时可用：
+  // 拖的是完整列表，子集顺序写回去会打乱其余入站（与分组筛选
+  // 暂停拖动的道理相同，ADR-023）。
+  const canDrag = groupFilter === 'all' && lq === '' && syncFilter === 'all' && sortKey === null && !reordering
+
+  // 可排序表头：点一下升序、再点降序、第三下取消排序。
+  function toggleSort(key: 'port' | 'traffic', defaultDir: 'asc' | 'desc') {
+    if (sortKey !== key) {
+      setSortKey(key)
+      setSortDir(defaultDir)
+    } else if (sortDir === 'asc') {
+      setSortDir('desc')
+    } else {
+      setSortKey(null)
+    }
+  }
+  function sortTh(label: string, key: 'port' | 'traffic', defaultDir: 'asc' | 'desc') {
+    const active = sortKey === key
+    const cls = active ? (sortDir === 'asc' ? 'th-sort asc' : 'th-sort desc') : 'th-sort'
+    return (
+      <th style={{ whiteSpace: 'nowrap' }}>
+        <button type="button" className={cls} onClick={() => toggleSort(key, defaultDir)} title="点击排序">
+          {label}
+        </button>
+      </th>
+    )
+  }
 
   return (
     <section>
@@ -1929,9 +1985,9 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         下发失败时状态显示「下发失败」并给出原因，可点「重试下发」手动再试一次。
         入站没有有效用户时下发空配置，状态显示「无有效用户，已停服」——这是正常停服，
         不是失败；重新开通用户后自动恢复服务。
-        {groupFilter === 'all'
+        {canDrag
           ? '拖动每行左侧的 ⋮⋮ 可以调整顺序，松开即保存；顺序同时决定订阅里节点的排列和下发配置里入站的顺序。'
-          : '按分组筛选时不可拖动排序：切回「全部分组」再拖。'}
+          : '筛选或排序激活时不可拖动排序：清空搜索、切回「全部分组」并取消排序后再拖。'}
       </p>
 
       {crossOp && (
@@ -2089,39 +2145,77 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
       )}
 
       {servingInbounds.length === 0 ? (
-        <p className="muted">这台服务器上还没有入站。点右上角「新建入站」，先建一个入站（VLESS / Trojan + REALITY，或 Shadowsocks）。</p>
-      ) : visibleInbounds.length === 0 ? (
-        <p className="muted">这个分组下没有入站。换个分组，或给入站填上这个分组。</p>
+        <div className="empty">这台服务器上还没有入站。点右上角「新建入站」，先建一个入站（VLESS / Trojan + REALITY，或 Shadowsocks）。</div>
       ) : (
-        <table className="table">
-          <thead>
-            <tr>
-              <th title="拖动调整顺序">⋮⋮</th>
-              <th>节点 / 端口</th>
-              <th>协议</th>
-              <th>节点倍率</th>
-              <th>分组</th>
-              <th>客户端</th>
-              <th>流量（今日 / 累计）</th>
-              <th>版本</th>
-              <th>同步状态</th>
-              <th>入站</th>
-              <th>节点</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visibleInbounds.map((ib, index) => {
+        <>
+          <div className="toolbar">
+            <input
+              className="toolbar-search"
+              type="search"
+              value={listSearch}
+              onChange={(e) => setListSearch(e.target.value)}
+              placeholder="搜索节点名、端口、协议或分组…"
+              aria-label="搜索入站"
+            />
+            <div className="row" role="group" aria-label="同步状态筛选">
+              {(
+                [
+                  ['all', '全部'],
+                  ['synced', '已同步'],
+                  ['pending', '待下发'],
+                  ['syncing', '下发中'],
+                  ['failed', '下发失败'],
+                  ['stopped', '已停服'],
+                ] as const
+              ).map(([v, label]) => (
+                <button
+                  key={v}
+                  type="button"
+                  className={syncFilter === v ? 'chip active' : 'chip'}
+                  onClick={() => setSyncFilter(v)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="muted">
+              共 {visibleInbounds.length} 个入站，筛选出 {displayedInbounds.length} 个
+            </span>
+          </div>
+          {displayedInbounds.length === 0 ? (
+            <div className="empty">没有匹配的入站，换个关键词或筛选条件试试。</div>
+          ) : (
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th title="拖动调整顺序">⋮⋮</th>
+                    {sortTh('节点 / 端口', 'port', 'asc')}
+                    <th>协议</th>
+                    <th>节点倍率</th>
+                    <th>分组</th>
+                    <th>客户端</th>
+                    {sortTh('流量（今日 / 累计）', 'traffic', 'desc')}
+                    <th>版本</th>
+                    <th>同步状态</th>
+                    <th>入站</th>
+                    <th>节点</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {displayedInbounds.map((ib, index) => {
               const ns = nodes[ib.id] ?? []
               const n = ns[0]
               const ping = pings[ib.id]
               // HTML5 drag-and-drop, no library (ADR-023): the grip
               // cell is the handle — dragging a row by its buttons
               // would fight with clicking them. Dragging is off
-              // while a group filter is on (a filtered list is a
-              // subset; persisting a subset order would corrupt the
-              // rest) and while a reorder is in flight.
-              const draggable = groupFilter === 'all' && !reordering
+              // while any filter or sort is on (a filtered/sorted
+              // list is a subset or a different order; persisting
+              // it would corrupt the rest) and while a reorder is
+              // in flight — see canDrag above.
+              const draggable = canDrag
               return (
                 <tr
                   key={ib.id}
@@ -2144,13 +2238,13 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
                   onDrop={(e) => {
                     e.preventDefault()
                     if (dragId === null || dragId === ib.id) return
-                    const next = visibleInbounds.filter((x) => x.id !== dragId)
+                    const next = displayedInbounds.filter((x) => x.id !== dragId)
                     // Dropping on a row takes that row's place
                     // (the row shifts by one); dropping past the
                     // last row (dropIndex null after dragLeave)
                     // appends at the end.
                     const at = dropIndex === null ? next.length : Math.min(dropIndex, next.length)
-                    const dragged = visibleInbounds.find((x) => x.id === dragId)
+                    const dragged = displayedInbounds.find((x) => x.id === dragId)
                     if (!dragged) return
                     next.splice(at, 0, dragged)
                     // Tunnels (ADR-024) are not draggable, but the
@@ -2174,7 +2268,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
                         : undefined
                   }
                 >
-                  <td title={draggable ? '拖动调整顺序' : groupFilter === 'all' ? '' : '按分组筛选时不可拖动排序'} style={{ cursor: draggable ? 'grab' : undefined, userSelect: 'none' }}>
+                  <td title={draggable ? '拖动调整顺序' : '筛选或排序激活时不可拖动排序'} style={{ cursor: draggable ? 'grab' : undefined, userSelect: 'none' }}>
                     ⋮⋮
                   </td>
                   <td>
@@ -2214,11 +2308,21 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
                       </div>
                     )}
                   </td>
-                  <td>{ib.enabled ? '启用' : '停用'}</td>
+                  <td>
+                    {ib.enabled ? (
+                      <span className="badge badge-ok">启用</span>
+                    ) : (
+                      <span className="badge badge-bad">停用</span>
+                    )}
+                  </td>
                   <td>
                     {n ? (
                       <>
-                        {n.enabled ? '启用' : '关闭'}
+                        {n.enabled ? (
+                          <span className="badge badge-ok">启用</span>
+                        ) : (
+                          <span className="badge badge-neutral">关闭</span>
+                        )}{' '}
                         <button className="btn btn-ghost btn-sm" onClick={() => toggleNode(n)}>
                           {n.enabled ? '关闭节点' : '开启节点'}
                         </button>
@@ -2289,7 +2393,10 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
               )
             })}
           </tbody>
-        </table>
+              </table>
+            </div>
+          )}
+        </>
       )}
 
       <h3>Tunnel（端口转发）</h3>
@@ -2365,59 +2472,67 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         </form>
       )}
       {tunnels.length === 0 ? (
-        <p className="muted">这台服务器还没有 Tunnel。</p>
+        <div className="empty">这台服务器还没有 Tunnel。点上方「新建 Tunnel」添加一个端口转发。</div>
       ) : (
-        <table className="table">
-          <thead>
-            <tr>
-              <th>监听端口</th>
-              <th>目标</th>
-              <th>UDP</th>
-              <th>版本</th>
-              <th>同步状态</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {tunnels.map((ib) => {
-              const dest = tunnelDest(ib)
-              return (
-                <tr key={ib.id}>
-                  <td>
-                    <strong>:{ib.port}</strong>
-                    {!ib.enabled && <span className="badge badge-bad">已停用</span>}
-                  </td>
-                  <td>{dest ? `${dest.address}:${dest.port}` : <span className="muted">—</span>}</td>
-                  <td>{dest?.udp ? '是' : '否'}</td>
-                  <td>v{ib.config_version}</td>
-                  <td>{syncBadge(ib.sync_status, ib.sync_detail)}</td>
-                  <td className="row">
-                    <button
-                      className="btn btn-sm"
-                      onClick={() => applyInbound(ib)}
-                      disabled={applyingId === ib.id || ib.sync_status === 'syncing'}
-                    >
-                      {applyingId === ib.id || ib.sync_status === 'syncing'
-                        ? '下发中…'
-                        : ib.sync_status === 'failed'
-                          ? '重试下发'
-                          : '立即下发'}
-                    </button>
-                    {ib.enabled ? (
-                      <button className="btn btn-danger btn-sm" onClick={() => void deleteTunnel(ib)}>
-                        删除
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>监听端口</th>
+                <th>目标</th>
+                <th>UDP</th>
+                <th>版本</th>
+                <th>同步状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {tunnels.map((ib) => {
+                const dest = tunnelDest(ib)
+                return (
+                  <tr key={ib.id}>
+                    <td>
+                      <strong>:{ib.port}</strong>
+                      {!ib.enabled && <span className="badge badge-bad">已停用</span>}
+                    </td>
+                    <td>{dest ? `${dest.address}:${dest.port}` : <span className="muted">—</span>}</td>
+                    <td>
+                      {dest?.udp ? (
+                        <span className="badge badge-info">是</span>
+                      ) : (
+                        <span className="badge badge-neutral">否</span>
+                      )}
+                    </td>
+                    <td>v{ib.config_version}</td>
+                    <td>{syncBadge(ib.sync_status, ib.sync_detail)}</td>
+                    <td className="row">
+                      <button
+                        className="btn btn-sm"
+                        onClick={() => applyInbound(ib)}
+                        disabled={applyingId === ib.id || ib.sync_status === 'syncing'}
+                      >
+                        {applyingId === ib.id || ib.sync_status === 'syncing'
+                          ? '下发中…'
+                          : ib.sync_status === 'failed'
+                            ? '重试下发'
+                            : '立即下发'}
                       </button>
-                    ) : (
-                      <button className="btn btn-sm" onClick={() => void enableInbound(ib)}>
-                        启用
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              )
-            })}
-          </tbody>
-        </table>
+                      {ib.enabled ? (
+                        <button className="btn btn-danger btn-sm" onClick={() => void deleteTunnel(ib)}>
+                          删除
+                        </button>
+                      ) : (
+                        <button className="btn btn-sm" onClick={() => void enableInbound(ib)}>
+                          启用
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
       )}
     </section>
   )

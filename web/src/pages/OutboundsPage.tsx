@@ -181,6 +181,10 @@ export default function OutboundsPage({ onAuthError }: { onAuthError: () => void
   const [kind, setKind] = useState<Kind>('vless')
   const [form, setForm] = useState<SettingsForm>(EMPTY_FORM)
   const [saving, setSaving] = useState(false)
+  // 列表工具栏：客户端搜索（名称 / 远端地址）+ 协议筛选 + 启用筛选。
+  const [search, setSearch] = useState('')
+  const [kindFilter, setKindFilter] = useState<'all' | Kind>('all')
+  const [enabledFilter, setEnabledFilter] = useState<'all' | 'enabled' | 'disabled'>('all')
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -338,6 +342,15 @@ export default function OutboundsPage({ onAuthError }: { onAuthError: () => void
   if (loading) return <Loading />
 
   const showForm = creating || editing !== null
+  // 客户端过滤后的出站（只影响展示，不影响表单与引用关系）。
+  const q = search.trim().toLowerCase()
+  const visibleOutbounds = outbounds.filter((o) => {
+    if (kindFilter !== 'all' && o.kind !== kindFilter) return false
+    if (enabledFilter === 'enabled' && !o.enabled) return false
+    if (enabledFilter === 'disabled' && o.enabled) return false
+    if (!q) return true
+    return o.name.toLowerCase().includes(q) || settingsSummary(o).toLowerCase().includes(q)
+  })
   const securityOptions =
     kind === 'vless'
       ? [
@@ -444,56 +457,109 @@ export default function OutboundsPage({ onAuthError }: { onAuthError: () => void
       </div>
 
       {outbounds.length === 0 ? (
-        <p className="muted">这台服务器还没有自定义出站。流量默认全部直连（freedom）。</p>
+        <div className="empty">这台服务器还没有自定义出站。流量默认全部直连（freedom）。点右上角「新建出站」添加一个远端出站。</div>
       ) : (
-        <table className="table">
-          <thead>
-            <tr>
-              <th>名称</th>
-              <th>协议</th>
-              <th>远端</th>
-              <th>标签</th>
-              <th>启用</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {outbounds.map((o) => (
-              <tr key={o.id}>
-                <td>
-                  <strong>{o.name}</strong>
-                </td>
-                <td>{KIND_LABEL[o.kind]}</td>
-                <td>{settingsSummary(o)}</td>
-                <td>
-                  <code>qm-out-{o.id}</code>
-                </td>
-                <td>
-                  {o.enabled ? (
-                    <span className="badge badge-ok">启用</span>
-                  ) : (
-                    <span className="badge badge-bad">停用</span>
-                  )}
-                </td>
-                <td>
-                  {o.kind === 'warp' ? (
-                    <span className="muted">注册管理（配置不可手改）</span>
-                  ) : (
-                    <button className="btn btn-ghost btn-sm" onClick={() => startEdit(o)}>
-                      编辑
-                    </button>
-                  )}{' '}
-                  <button className="btn btn-ghost btn-sm" onClick={() => void toggleEnabled(o)}>
-                    {o.enabled ? '停用' : '启用'}
-                  </button>{' '}
-                  <button className="btn btn-ghost btn-sm" onClick={() => void remove(o)}>
-                    删除
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <>
+          <div className="toolbar">
+            <input
+              className="toolbar-search"
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索出站名称或远端地址…"
+              aria-label="搜索出站"
+            />
+            <div className="row" role="group" aria-label="协议筛选">
+              {(['all', 'vless', 'trojan', 'shadowsocks', 'vmess', 'warp'] as const).map((k) => (
+                <button
+                  key={k}
+                  type="button"
+                  className={kindFilter === k ? 'chip active' : 'chip'}
+                  onClick={() => setKindFilter(k)}
+                >
+                  {k === 'all' ? '全部协议' : KIND_LABEL[k]}
+                </button>
+              ))}
+            </div>
+            <div className="row" role="group" aria-label="启用筛选">
+              {(
+                [
+                  ['all', '全部'],
+                  ['enabled', '已启用'],
+                  ['disabled', '已停用'],
+                ] as const
+              ).map(([v, label]) => (
+                <button
+                  key={v}
+                  type="button"
+                  className={enabledFilter === v ? 'chip active' : 'chip'}
+                  onClick={() => setEnabledFilter(v)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="muted">
+              共 {outbounds.length} 个出站，筛选出 {visibleOutbounds.length} 个
+            </span>
+          </div>
+          {visibleOutbounds.length === 0 ? (
+            <div className="empty">没有匹配的出站，换个关键词或筛选条件试试。</div>
+          ) : (
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>名称</th>
+                    <th>协议</th>
+                    <th>远端</th>
+                    <th>标签</th>
+                    <th>启用</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleOutbounds.map((o) => (
+                    <tr key={o.id}>
+                      <td>
+                        <strong>{o.name}</strong>
+                      </td>
+                      <td>
+                        <span className="badge badge-neutral">{KIND_LABEL[o.kind]}</span>
+                      </td>
+                      <td>{settingsSummary(o)}</td>
+                      <td>
+                        <code>qm-out-{o.id}</code>
+                      </td>
+                      <td>
+                        {o.enabled ? (
+                          <span className="badge badge-ok">启用</span>
+                        ) : (
+                          <span className="badge badge-bad">停用</span>
+                        )}
+                      </td>
+                      <td>
+                        {o.kind === 'warp' ? (
+                          <span className="muted">注册管理（配置不可手改）</span>
+                        ) : (
+                          <button className="btn btn-ghost btn-sm" onClick={() => startEdit(o)}>
+                            编辑
+                          </button>
+                        )}{' '}
+                        <button className="btn btn-ghost btn-sm" onClick={() => void toggleEnabled(o)}>
+                          {o.enabled ? '停用' : '启用'}
+                        </button>{' '}
+                        <button className="btn btn-ghost btn-sm" onClick={() => void remove(o)}>
+                          删除
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
       )}
       <p className="muted">
         <small>

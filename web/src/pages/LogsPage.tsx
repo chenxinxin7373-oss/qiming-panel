@@ -80,7 +80,9 @@ export default function LogsPage({ onAuthError }: { onAuthError: () => void }) {
 
   return (
     <div>
-      <h2>Xray 日志</h2>
+      <div className="page-head">
+        <h2>Xray 日志</h2>
+      </div>
       <ErrorBox msg={err} />
       <section className="card">
         <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'end' }}>
@@ -135,10 +137,16 @@ export default function LogsPage({ onAuthError }: { onAuthError: () => void }) {
         )}
         {log && (
           <p className="muted">
-            来源：{log.source === 'local' ? '本机' : '远端 Agent'} · 匹配 {log.matched} 行
+            来源：
+            <span className="badge badge-neutral">{log.source === 'local' ? '本机' : '远端 Agent'}</span>
+            {' '}· 匹配 {log.matched} 行
             {log.truncated && '（只显示最新部分，请缩小范围或加关键字）'}
             {log.window_truncated && '（日志文件很大，只读了最新 1 MiB）'}
-            {!log.exists && '（日志文件尚不存在：Xray 还没启动过）'}
+            {!log.exists && (
+              <>
+                {' '}<span className="badge badge-warn">日志文件尚不存在：Xray 还没启动过</span>
+              </>
+            )}
           </p>
         )}
         <pre

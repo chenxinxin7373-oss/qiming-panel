@@ -66,6 +66,35 @@ export default function ProbePage({ onAuthError }: { onAuthError: () => void }) 
   const [selected, setSelected] = useState<Target | null>(null)
   const [history, setHistory] = useState<ProbeRecord[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
+  // 列表工具栏：客户端搜索 + 状态筛选 + 延迟排序（只影响展示）。
+  const [serverSearch, setServerSearch] = useState('')
+  const [serverStatus, setServerStatus] = useState<'all' | 'online' | 'offline' | 'local'>('all')
+  const [serverSort, setServerSort] = useState<'latency-asc' | 'latency-desc' | null>(null)
+  const [inboundSearch, setInboundSearch] = useState('')
+  const [inboundStatus, setInboundStatus] = useState<'all' | 'ok' | 'failed' | 'disabled'>('all')
+  const [inboundSort, setInboundSort] = useState<'latency-asc' | 'latency-desc' | null>(null)
+
+  // 可排序表头：点一下升序、再点降序、第三下取消排序。
+  function sortTh(
+    label: string,
+    current: 'latency-asc' | 'latency-desc' | null,
+    setSort: (v: 'latency-asc' | 'latency-desc' | null) => void,
+  ) {
+    const cls =
+      current === 'latency-asc' ? 'th-sort asc' : current === 'latency-desc' ? 'th-sort desc' : 'th-sort'
+    return (
+      <th style={{ whiteSpace: 'nowrap' }}>
+        <button
+          type="button"
+          className={cls}
+          onClick={() => setSort(current === 'latency-asc' ? 'latency-desc' : current === 'latency-desc' ? null : 'latency-asc')}
+          title="点击按延迟排序"
+        >
+          {label}
+        </button>
+      </th>
+    )
+  }
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -138,6 +167,45 @@ export default function ProbePage({ onAuthError }: { onAuthError: () => void }) 
   const inbounds: ProbeInboundItem[] = summary?.inbounds ?? []
   const prober = summary?.prober
 
+  // 客户端过滤 + 排序后的服务器（只影响展示；探测与心跳逻辑不变）。
+  const sq = serverSearch.trim().toLowerCase()
+  const visibleServers = servers
+    .filter((sv) => {
+      if (serverStatus === 'local' && !sv.is_local) return false
+      if (serverStatus === 'online' && (sv.is_local || sv.status !== 'online')) return false
+      if (serverStatus === 'offline' && (sv.is_local || sv.status !== 'offline')) return false
+      if (!sq) return true
+      return sv.name.toLowerCase().includes(sq) || (sv.address ?? '').toLowerCase().includes(sq)
+    })
+    .sort((a, b) => {
+      if (!serverSort) return 0
+      const av = a.rtt_ms ?? Number.POSITIVE_INFINITY
+      const bv = b.rtt_ms ?? Number.POSITIVE_INFINITY
+      return serverSort === 'latency-asc' ? av - bv : bv - av
+    })
+
+  // 客户端过滤 + 排序后的入站（只影响展示）。
+  const iq = inboundSearch.trim().toLowerCase()
+  const visibleInbounds = inbounds
+    .filter((ib) => {
+      if (inboundStatus === 'disabled' && ib.enabled) return false
+      if (inboundStatus === 'ok' && (!ib.enabled || !ib.latest?.ok)) return false
+      if (inboundStatus === 'failed' && (!ib.enabled || ib.latest?.ok !== false)) return false
+      if (!iq) return true
+      return (
+        ib.name.toLowerCase().includes(iq) ||
+        String(ib.port).includes(iq) ||
+        ib.protocol.toLowerCase().includes(iq) ||
+        (ib.group ?? '').toLowerCase().includes(iq)
+      )
+    })
+    .sort((a, b) => {
+      if (!inboundSort) return 0
+      const av = a.latest?.latency_ms != null && a.latest.latency_ms >= 0 ? a.latest.latency_ms : Number.POSITIVE_INFINITY
+      const bv = b.latest?.latency_ms != null && b.latest.latency_ms >= 0 ? b.latest.latency_ms : Number.POSITIVE_INFINITY
+      return inboundSort === 'latency-asc' ? av - bv : bv - av
+    })
+
   return (
     <section>
       <div className="page-head">
@@ -165,140 +233,226 @@ export default function ProbePage({ onAuthError }: { onAuthError: () => void }) 
 
       <h3>服务器</h3>
       {servers.length === 0 ? (
-        <p className="muted">还没有服务器。</p>
+        <div className="empty">还没有服务器。先去服务器管理注册一台。</div>
       ) : (
-        <table className="table">
-          <thead>
-            <tr>
-              <th>服务器</th>
-              <th>状态</th>
-              <th>Xray</th>
-              <th>延迟</th>
-              <th>主机</th>
-              <th>最后心跳</th>
-              <th>最近探测</th>
-              <th>探测时间</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {servers.map((sv) => (
-              <tr key={sv.id}>
-                <td>
-                  <strong>{sv.name}</strong>
-                  <br />
-                  <span className="muted">{sv.address || '—'}</span>
-                </td>
-                <td>
-                  {sv.is_local ? (
-                    <span className="badge badge-ok">本机</span>
-                  ) : sv.status === 'online' ? (
-                    <span className="badge badge-ok">在线</span>
-                  ) : (
-                    <span className="badge badge-bad">离线</span>
-                  )}
-                </td>
-                <td>{sv.xray_running ? '运行中' : '已停止'}</td>
-                <td>
-                  {sv.rtt_ms != null ? (
-                    <>
-                      {sv.rtt_ms}ms{sv.is_local ? <span className="muted">（本地回环）</span> : null}
-                    </>
-                  ) : (
-                    '—'
-                  )}
-                </td>
-                <td title={sv.metrics_at ? `采集于 ${fmtDate(sv.metrics_at)}` : undefined}>
-                  {fmtHostMetrics(sv.cpu_percent, sv.mem_percent, sv.disk_percent)}
-                </td>
-                <td>{sv.is_local ? '—' : sv.last_seen_at ? fmtDate(sv.last_seen_at) : '从未上报'}</td>
-                <td>
-                  {latestCell(sv.latest, '暂无快照')}
-                  {sv.latest && !sv.latest.ok && sv.latest.error && (
-                    <div className="muted">
-                      <small>{sv.latest.error}</small>
-                    </div>
-                  )}
-                </td>
-                <td>{sv.latest ? fmtDate(sv.latest.created_at) : '—'}</td>
-                <td>
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => void selectTarget({ kind: 'server', id: sv.id, label: `服务器 ${sv.name}` })}
-                  >
-                    看历史
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <>
+          <div className="toolbar">
+            <input
+              className="toolbar-search"
+              type="search"
+              value={serverSearch}
+              onChange={(e) => setServerSearch(e.target.value)}
+              placeholder="搜索服务器名称或地址…"
+              aria-label="搜索服务器"
+            />
+            <div className="row" role="group" aria-label="服务器状态筛选">
+              {(
+                [
+                  ['all', '全部'],
+                  ['online', '在线'],
+                  ['offline', '离线'],
+                  ['local', '本机'],
+                ] as const
+              ).map(([v, label]) => (
+                <button
+                  key={v}
+                  type="button"
+                  className={serverStatus === v ? 'chip active' : 'chip'}
+                  onClick={() => setServerStatus(v)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="muted">
+              共 {servers.length} 台服务器，筛选出 {visibleServers.length} 台
+            </span>
+          </div>
+          {visibleServers.length === 0 ? (
+            <div className="empty">没有匹配的服务器，换个关键词或筛选条件试试。</div>
+          ) : (
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>服务器</th>
+                    <th>状态</th>
+                    <th>Xray</th>
+                    {sortTh('延迟', serverSort, setServerSort)}
+                    <th>主机</th>
+                    <th>最后心跳</th>
+                    <th>最近探测</th>
+                    <th>探测时间</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleServers.map((sv) => (
+                    <tr key={sv.id}>
+                      <td>
+                        <strong>{sv.name}</strong>
+                        <br />
+                        <span className="muted">{sv.address || '—'}</span>
+                      </td>
+                      <td>
+                        {sv.is_local ? (
+                          <span className="badge badge-ok">本机</span>
+                        ) : sv.status === 'online' ? (
+                          <span className="badge badge-ok">在线</span>
+                        ) : (
+                          <span className="badge badge-bad">离线</span>
+                        )}
+                      </td>
+                      <td>
+                        {sv.xray_running ? (
+                          <span className="badge badge-ok">运行中</span>
+                        ) : (
+                          <span className="badge badge-bad">已停止</span>
+                        )}
+                      </td>
+                      <td>
+                        {sv.rtt_ms != null ? (
+                          <>
+                            {sv.rtt_ms}ms{sv.is_local ? <span className="muted">（本地回环）</span> : null}
+                          </>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td title={sv.metrics_at ? `采集于 ${fmtDate(sv.metrics_at)}` : undefined}>
+                        {fmtHostMetrics(sv.cpu_percent, sv.mem_percent, sv.disk_percent)}
+                      </td>
+                      <td>{sv.is_local ? '—' : sv.last_seen_at ? fmtDate(sv.last_seen_at) : '从未上报'}</td>
+                      <td>
+                        {latestCell(sv.latest, '暂无快照')}
+                        {sv.latest && !sv.latest.ok && sv.latest.error && (
+                          <div className="muted">
+                            <small>{sv.latest.error}</small>
+                          </div>
+                        )}
+                      </td>
+                      <td>{sv.latest ? fmtDate(sv.latest.created_at) : '—'}</td>
+                      <td>
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => void selectTarget({ kind: 'server', id: sv.id, label: `服务器 ${sv.name}` })}
+                        >
+                          看历史
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
       )}
 
       <h3>入站</h3>
       {inbounds.length === 0 ? (
-        <p className="muted">还没有入站。先去入站管理建一个。</p>
+        <div className="empty">还没有入站。先去入站管理建一个。</div>
       ) : (
-        <table className="table">
-          <thead>
-            <tr>
-              <th>节点 / 端口</th>
-              <th>协议</th>
-              <th>分组</th>
-              <th>同步状态</th>
-              <th>最近延迟</th>
-              <th>探测时间</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {inbounds.map((ib) => (
-              <tr key={ib.id}>
-                <td>
-                  <strong>{ib.name}</strong>
-                  <br />
-                  <span className="muted">:{ib.port}</span>
-                </td>
-                <td>{ib.protocol}</td>
-                <td>{ib.group || <span className="muted">未分组</span>}</td>
-                <td>
-                  {ib.sync_status === 'synced' ? (
-                    <span className="badge badge-ok">已同步</span>
-                  ) : ib.sync_status === 'failed' ? (
-                    <span className="badge badge-bad">下发失败</span>
-                  ) : (
-                    <span className="badge badge-warn">{ib.sync_status === 'pending' ? '待下发' : '下发中'}</span>
-                  )}
-                </td>
-                <td>
-                  {!ib.enabled ? (
-                    <span className="muted">已停用，不探测</span>
-                  ) : ib.protocol === 'hysteria2' && !ib.server_is_local && !ib.latest ? (
-                    <span className="muted">远端 UDP，暂不支持探测</span>
-                  ) : (
-                    <>
-                      {latestCell(ib.latest, ib.enabled ? '暂无探测记录' : undefined)}
-                      {ib.latest && !ib.latest.ok && ib.latest.error && (
-                        <div className="muted">
-                          <small>{ib.latest.error}</small>
-                        </div>
-                      )}
-                    </>
-                  )}
-                </td>
-                <td>{ib.latest ? fmtDate(ib.latest.created_at) : '—'}</td>
-                <td>
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => void selectTarget({ kind: 'inbound', id: ib.id, label: `${ib.name} :${ib.port}` })}
-                  >
-                    看历史
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <>
+          <div className="toolbar">
+            <input
+              className="toolbar-search"
+              type="search"
+              value={inboundSearch}
+              onChange={(e) => setInboundSearch(e.target.value)}
+              placeholder="搜索节点名、端口、协议或分组…"
+              aria-label="搜索入站"
+            />
+            <div className="row" role="group" aria-label="入站探测状态筛选">
+              {(
+                [
+                  ['all', '全部'],
+                  ['ok', '探测正常'],
+                  ['failed', '探测失败'],
+                  ['disabled', '已停用'],
+                ] as const
+              ).map(([v, label]) => (
+                <button
+                  key={v}
+                  type="button"
+                  className={inboundStatus === v ? 'chip active' : 'chip'}
+                  onClick={() => setInboundStatus(v)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="muted">
+              共 {inbounds.length} 个入站，筛选出 {visibleInbounds.length} 个
+            </span>
+          </div>
+          {visibleInbounds.length === 0 ? (
+            <div className="empty">没有匹配的入站，换个关键词或筛选条件试试。</div>
+          ) : (
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>节点 / 端口</th>
+                    <th>协议</th>
+                    <th>分组</th>
+                    <th>同步状态</th>
+                    {sortTh('最近延迟', inboundSort, setInboundSort)}
+                    <th>探测时间</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleInbounds.map((ib) => (
+                    <tr key={ib.id}>
+                      <td>
+                        <strong>{ib.name}</strong>
+                        <br />
+                        <span className="muted">:{ib.port}</span>
+                      </td>
+                      <td>{ib.protocol}</td>
+                      <td>{ib.group || <span className="muted">未分组</span>}</td>
+                      <td>
+                        {ib.sync_status === 'synced' ? (
+                          <span className="badge badge-ok">已同步</span>
+                        ) : ib.sync_status === 'failed' ? (
+                          <span className="badge badge-bad">下发失败</span>
+                        ) : (
+                          <span className="badge badge-warn">{ib.sync_status === 'pending' ? '待下发' : '下发中'}</span>
+                        )}
+                      </td>
+                      <td>
+                        {!ib.enabled ? (
+                          <span className="badge badge-neutral">已停用，不探测</span>
+                        ) : ib.protocol === 'hysteria2' && !ib.server_is_local && !ib.latest ? (
+                          <span className="muted">远端 UDP，暂不支持探测</span>
+                        ) : (
+                          <>
+                            {latestCell(ib.latest, ib.enabled ? '暂无探测记录' : undefined)}
+                            {ib.latest && !ib.latest.ok && ib.latest.error && (
+                              <div className="muted">
+                                <small>{ib.latest.error}</small>
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </td>
+                      <td>{ib.latest ? fmtDate(ib.latest.created_at) : '—'}</td>
+                      <td>
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => void selectTarget({ kind: 'inbound', id: ib.id, label: `${ib.name} :${ib.port}` })}
+                        >
+                          看历史
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
       )}
 
       {selected && (
@@ -307,44 +461,46 @@ export default function ProbePage({ onAuthError }: { onAuthError: () => void }) 
           {historyLoading ? (
             <Loading text="正在加载历史…" />
           ) : history.length === 0 ? (
-            <p className="muted">这条目标还没有探测记录（停用的入站和远端 UDP 入站不产生记录）。</p>
+            <div className="empty">这条目标还没有探测记录（停用的入站和远端 UDP 入站不产生记录）。</div>
           ) : (
             <>
               {selected.kind === 'inbound' && <LatencySparkline rows={history} />}
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>时间</th>
-                    <th>结果</th>
-                    <th>延迟</th>
-                    {selected.kind === 'server' && (
-                      <>
-                        <th>CPU</th>
-                        <th>内存</th>
-                        <th>磁盘</th>
-                      </>
-                    )}
-                    <th>原因</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {history.map((r) => (
-                    <tr key={r.id}>
-                      <td>{fmtDate(r.created_at)}</td>
-                      <td>{r.ok ? <span className="badge badge-ok">成功</span> : <span className="badge badge-bad">失败</span>}</td>
-                      <td>{r.latency_ms >= 0 ? `${r.latency_ms}ms` : '—'}</td>
+              <div className="table-wrap">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>结果</th>
+                      <th>延迟</th>
                       {selected.kind === 'server' && (
                         <>
-                          <td>{pct(r.cpu_percent)}</td>
-                          <td>{pct(r.mem_percent)}</td>
-                          <td>{pct(r.disk_percent)}</td>
+                          <th>CPU</th>
+                          <th>内存</th>
+                          <th>磁盘</th>
                         </>
                       )}
-                      <td>{r.error ? <small className="muted">{r.error}</small> : '—'}</td>
+                      <th>原因</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {history.map((r) => (
+                      <tr key={r.id}>
+                        <td>{fmtDate(r.created_at)}</td>
+                        <td>{r.ok ? <span className="badge badge-ok">成功</span> : <span className="badge badge-bad">失败</span>}</td>
+                        <td>{r.latency_ms >= 0 ? `${r.latency_ms}ms` : '—'}</td>
+                        {selected.kind === 'server' && (
+                          <>
+                            <td>{pct(r.cpu_percent)}</td>
+                            <td>{pct(r.mem_percent)}</td>
+                            <td>{pct(r.disk_percent)}</td>
+                          </>
+                        )}
+                        <td>{r.error ? <small className="muted">{r.error}</small> : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
               <p className="muted">
                 <small>最多显示最近 100 条；更早的按保留策略清理（最近 {prober?.retention_hours ?? 24} 小时内、每目标 100 条）。</small>
               </p>

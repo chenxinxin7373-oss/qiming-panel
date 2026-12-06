@@ -29,8 +29,8 @@ function upgradeBadge(sv: Server) {
         升级失败：{sv.upgrade_error ?? '原因未知'}
       </span>
     )
-  if (st === 'upgrading') return <span className="badge">升级中…（{sv.upgrade_target_version ?? ''}）</span>
-  return <span className="badge">待下发（{sv.upgrade_target_version ?? ''}）</span>
+  if (st === 'upgrading') return <span className="badge badge-info">升级中…（{sv.upgrade_target_version ?? ''}）</span>
+  return <span className="badge badge-warn">待下发（{sv.upgrade_target_version ?? ''}）</span>
 }
 
 export default function ServersPage({ onAuthError }: { onAuthError: () => void }) {
@@ -61,6 +61,12 @@ export default function ServersPage({ onAuthError }: { onAuthError: () => void }
   // Per-server upgrade form: which server + which release version.
   const [upgradeServerId, setUpgradeServerId] = useState<number | null>(null)
   const [upgradeVersion, setUpgradeVersion] = useState('')
+  // 列表工具栏：卡片 / 列表视图切换（默认卡片）、客户端搜索、
+  // 状态筛选、排序。只影响展示；注册 / 吊销 / 删除 / 升级不变。
+  const [view, setView] = useState<'card' | 'list'>('card')
+  const [search, setSearch] = useState('')
+  const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline' | 'local'>('all')
+  const [sort, setSort] = useState<{ key: 'name' | 'inbounds' | 'rtt'; dir: 'asc' | 'desc' } | null>(null)
 
   const loadReleases = useCallback(async () => {
     try {
@@ -231,7 +237,129 @@ export default function ServersPage({ onAuthError }: { onAuthError: () => void }
     }
   }
 
+  // Per-server actions (shared by the card view and the list
+  // view): one-click upgrade, token revoke, delete. The local
+  // server cannot be revoked, deleted or upgraded.
+  function renderServerActions(sv: Server) {
+    if (sv.is_local) return <span className="muted">本地服务器不可吊销、删除、升级</span>
+    return (
+      <>
+        {upgradeServerId === sv.id ? (
+          <>
+            <select value={upgradeVersion} onChange={(e) => setUpgradeVersion(e.target.value)}>
+              <option value="">选版本…</option>
+              {releases
+                .filter((rel) =>
+                  rel.binaries.some((b) => b.platform === (sv.agent_platform || 'linux/amd64')),
+                )
+                .map((rel) => (
+                  <option key={rel.version} value={rel.version}>
+                    {rel.version}
+                  </option>
+                ))}
+            </select>
+            <button
+              className="btn btn-sm"
+              onClick={() => void upgradeAgent(sv)}
+              disabled={!upgradeVersion || busyId === sv.id}
+            >
+              {busyId === sv.id ? '下发中…' : '确认升级'}
+            </button>
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                setUpgradeServerId(null)
+                setUpgradeVersion('')
+              }}
+            >
+              取消
+            </button>
+          </>
+        ) : (
+          <button
+            className="btn btn-sm"
+            onClick={() => {
+              setUpgradeServerId(sv.id)
+              setUpgradeVersion('')
+            }}
+            disabled={
+              busyId === sv.id ||
+              sv.upgrade_status === 'pending' ||
+              sv.upgrade_status === 'upgrading' ||
+              releases.length === 0
+            }
+            title={
+              releases.length === 0
+                ? '先在上方上传一个 Agent 发布版本'
+                : sv.upgrade_status === 'pending' || sv.upgrade_status === 'upgrading'
+                  ? '已有升级在进行中'
+                  : !sv.agent_platform
+                    ? 'Agent 从未连过 Master，平台未知，无法选版本'
+                    : '一键升级 Agent'
+            }
+          >
+            升级 Agent
+          </button>
+        )}
+        <button className="btn btn-sm" onClick={() => revoke(sv)} disabled={busyId === sv.id}>
+          {busyId === sv.id ? '处理中…' : '吊销并重签 token'}
+        </button>
+        <button className="btn btn-danger btn-sm" onClick={() => remove(sv)} disabled={busyId === sv.id}>
+          删除
+        </button>
+      </>
+    )
+  }
+
+  // 可排序表头：点一下升序、再点降序、第三下取消排序。
+  function sortTh(label: string, key: 'name' | 'inbounds' | 'rtt') {
+    const active = sort?.key === key
+    const cls = active ? (sort?.dir === 'asc' ? 'th-sort asc' : 'th-sort desc') : 'th-sort'
+    return (
+      <th style={{ whiteSpace: 'nowrap' }}>
+        <button
+          type="button"
+          className={cls}
+          onClick={() =>
+            setSort((prev) =>
+              prev?.key !== key
+                ? { key, dir: 'asc' }
+                : prev.dir === 'asc'
+                  ? { key, dir: 'desc' }
+                  : null,
+            )
+          }
+          title="点击排序"
+        >
+          {label}
+        </button>
+      </th>
+    )
+  }
+
   if (loading) return <Loading />
+
+  // 客户端过滤 + 排序后的服务器（只影响展示）。
+  const sq = search.trim().toLowerCase()
+  const visibleServers = servers
+    .filter((sv) => {
+      if (statusFilter === 'local' && !sv.is_local) return false
+      if (statusFilter === 'online' && (sv.is_local || sv.status !== 'online')) return false
+      if (statusFilter === 'offline' && (sv.is_local || sv.status !== 'offline')) return false
+      if (!sq) return true
+      return sv.name.toLowerCase().includes(sq) || sv.address.toLowerCase().includes(sq)
+    })
+    .sort((a, b) => {
+      if (!sort) return 0
+      const dir = sort.dir === 'asc' ? 1 : -1
+      if (sort.key === 'name') return a.name.localeCompare(b.name) * dir
+      if (sort.key === 'inbounds') return (a.inbound_count - b.inbound_count) * dir
+      const av = a.rtt_ms ?? Number.POSITIVE_INFINITY
+      const bv = b.rtt_ms ?? Number.POSITIVE_INFINITY
+      return (av - bv) * dir
+    })
+  const onlineCount = servers.filter((sv) => sv.is_local || sv.status === 'online').length
+  const offlineCount = servers.filter((sv) => !sv.is_local && sv.status === 'offline').length
 
   return (
     <section>
@@ -375,136 +503,179 @@ export default function ServersPage({ onAuthError }: { onAuthError: () => void }
         </form>
       )}
 
+      <div className="toolbar">
+        <input
+          className="toolbar-search"
+          type="search"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="搜索服务器名称或地址…"
+          aria-label="搜索服务器"
+        />
+        <div className="row" role="group" aria-label="服务器状态筛选">
+          {(
+            [
+              ['all', '全部'],
+              ['online', '在线'],
+              ['offline', '离线'],
+              ['local', '本机'],
+            ] as const
+          ).map(([v, label]) => (
+            <button
+              key={v}
+              type="button"
+              className={statusFilter === v ? 'chip active' : 'chip'}
+              onClick={() => setStatusFilter(v)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="row" role="group" aria-label="视图切换">
+          <button
+            type="button"
+            className={view === 'card' ? 'chip active' : 'chip'}
+            onClick={() => setView('card')}
+          >
+            卡片
+          </button>
+          <button
+            type="button"
+            className={view === 'list' ? 'chip active' : 'chip'}
+            onClick={() => setView('list')}
+          >
+            列表
+          </button>
+        </div>
+        <span className="muted">
+          共 {servers.length} 台服务器（在线 {onlineCount} · 离线 {offlineCount}），筛选出{' '}
+          {visibleServers.length} 台
+        </span>
+      </div>
+
       {servers.length === 0 ? (
-        <p className="muted">还没有服务器。</p>
+        <div className="empty">还没有服务器。点右上角「注册新服务器」，或直接用本机服务器建入站。</div>
+      ) : visibleServers.length === 0 ? (
+        <div className="empty">没有匹配的服务器，换个关键词或筛选条件试试。</div>
+      ) : view === 'card' ? (
+        <div className="card-grid">
+          {visibleServers.map((sv) => (
+            <div className="card" key={sv.id} style={{ margin: 0 }}>
+              <div className="row">
+                <span
+                  aria-hidden
+                  style={{
+                    width: 10,
+                    height: 10,
+                    borderRadius: '50%',
+                    background: sv.is_local || sv.status === 'online' ? '#16a34a' : '#dc2626',
+                    display: 'inline-block',
+                    flexShrink: 0,
+                  }}
+                />
+                <strong>{sv.name}</strong>
+                {statusBadge(sv)}
+              </div>
+              <p className="muted" style={{ margin: '8px 0' }}>
+                {sv.address}
+                {sv.is_local && ' · 本机服务器（Master 直接管理，无 Agent）'}
+              </p>
+              <div className="stat-grid">
+                <div className="stat-card">
+                  <div className="stat-label">Xray</div>
+                  <div style={{ marginTop: 4 }}>
+                    {sv.xray_running ? (
+                      <span className="badge badge-ok">运行中</span>
+                    ) : (
+                      <span className="badge badge-bad">未运行</span>
+                    )}
+                  </div>
+                </div>
+                <div className="stat-card">
+                  <div className="stat-label">入站 / 待同步</div>
+                  <div className="stat-value">
+                    {sv.inbound_count} / {sv.pending_count}
+                  </div>
+                </div>
+                <div className="stat-card">
+                  <div className="stat-label">延迟</div>
+                  <div className="stat-value">{sv.rtt_ms != null ? `${sv.rtt_ms}ms` : '—'}</div>
+                </div>
+              </div>
+              <p className="muted" style={{ margin: '8px 0' }}>
+                Agent {sv.is_local ? '—' : sv.agent_version || '—'}
+                {' · '}
+                {sv.is_local ? '—' : sv.agent_platform || '—'}
+                {' · '}
+                主机 {fmtHostMetrics(sv.cpu_percent, sv.mem_percent, sv.disk_percent)}
+                <br />
+                最后心跳：{sv.is_local ? '—' : sv.last_seen_at ? fmtDate(sv.last_seen_at) : '从未上报'}
+                {sv.is_local ? null : (
+                  <>
+                    <br />
+                    升级：{upgradeBadge(sv)}
+                  </>
+                )}
+              </p>
+              <div className="row">{renderServerActions(sv)}</div>
+            </div>
+          ))}
+        </div>
       ) : (
-        <table className="table">
-          <thead>
-            <tr>
-              <th>服务器</th>
-              <th>状态</th>
-              <th>Agent 版本</th>
-              <th>平台</th>
-              <th>Xray</th>
-              <th>主机</th>
-              <th>最后心跳</th>
-              <th>入站 / 待同步</th>
-              <th>升级状态</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {servers.map((sv) => (
-              <tr key={sv.id}>
-                <td>
-                  <strong>{sv.name}</strong>
-                  <br />
-                  <span className="muted">{sv.address}</span>
-                  {sv.is_local && (
-                    <>
-                      <br />
-                      <span className="muted">本机服务器（Master 直接管理，无 Agent）</span>
-                    </>
-                  )}
-                </td>
-                <td>{statusBadge(sv)}</td>
-                <td>{sv.is_local ? '—' : sv.agent_version || '—'}</td>
-                <td>{sv.is_local ? '—' : sv.agent_platform || '—'}</td>
-                <td>{sv.xray_running ? '运行中' : '未运行'}</td>
-                <td title={sv.metrics_at ? `采集于 ${fmtDate(sv.metrics_at)}` : undefined}>
-                  {fmtHostMetrics(sv.cpu_percent, sv.mem_percent, sv.disk_percent)}
-                </td>
-                <td>{sv.is_local ? '—' : sv.last_seen_at ? fmtDate(sv.last_seen_at) : '从未上报'}</td>
-                <td>
-                  {sv.inbound_count} / {sv.pending_count}
-                </td>
-                <td>{sv.is_local ? <span className="muted">—</span> : upgradeBadge(sv)}</td>
-                <td className="row">
-                  {sv.is_local ? (
-                    <span className="muted">本地服务器不可吊销、删除、升级</span>
-                  ) : (
-                    <>
-                      {upgradeServerId === sv.id ? (
-                        <>
-                          <select
-                            value={upgradeVersion}
-                            onChange={(e) => setUpgradeVersion(e.target.value)}
-                          >
-                            <option value="">选版本…</option>
-                            {releases
-                              .filter((rel) =>
-                                rel.binaries.some((b) => b.platform === (sv.agent_platform || 'linux/amd64')),
-                              )
-                              .map((rel) => (
-                                <option key={rel.version} value={rel.version}>
-                                  {rel.version}
-                                </option>
-                              ))}
-                          </select>
-                          <button
-                            className="btn btn-sm"
-                            onClick={() => void upgradeAgent(sv)}
-                            disabled={!upgradeVersion || busyId === sv.id}
-                          >
-                            {busyId === sv.id ? '下发中…' : '确认升级'}
-                          </button>
-                          <button
-                            className="btn btn-ghost btn-sm"
-                            onClick={() => {
-                              setUpgradeServerId(null)
-                              setUpgradeVersion('')
-                            }}
-                          >
-                            取消
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          className="btn btn-sm"
-                          onClick={() => {
-                            setUpgradeServerId(sv.id)
-                            setUpgradeVersion('')
-                          }}
-                          disabled={
-                            busyId === sv.id ||
-                            sv.upgrade_status === 'pending' ||
-                            sv.upgrade_status === 'upgrading' ||
-                            releases.length === 0
-                          }
-                          title={
-                            releases.length === 0
-                              ? '先在上方上传一个 Agent 发布版本'
-                              : sv.upgrade_status === 'pending' || sv.upgrade_status === 'upgrading'
-                                ? '已有升级在进行中'
-                                : !sv.agent_platform
-                                  ? 'Agent 从未连过 Master，平台未知，无法选版本'
-                                  : '一键升级 Agent'
-                          }
-                        >
-                          升级 Agent
-                        </button>
-                      )}
-                      <button
-                        className="btn btn-sm"
-                        onClick={() => revoke(sv)}
-                        disabled={busyId === sv.id}
-                      >
-                        {busyId === sv.id ? '处理中…' : '吊销并重签 token'}
-                      </button>
-                      <button
-                        className="btn btn-danger btn-sm"
-                        onClick={() => remove(sv)}
-                        disabled={busyId === sv.id}
-                      >
-                        删除
-                      </button>
-                    </>
-                  )}
-                </td>
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                {sortTh('服务器', 'name')}
+                <th>状态</th>
+                <th>Agent 版本</th>
+                <th>平台</th>
+                <th>Xray</th>
+                <th>主机</th>
+                <th>最后心跳</th>
+                {sortTh('入站 / 待同步', 'inbounds')}
+                <th>升级状态</th>
+                <th>操作</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {visibleServers.map((sv) => (
+                <tr key={sv.id}>
+                  <td>
+                    <strong>{sv.name}</strong>
+                    <br />
+                    <span className="muted">{sv.address}</span>
+                    {sv.is_local && (
+                      <>
+                        <br />
+                        <span className="muted">本机服务器（Master 直接管理，无 Agent）</span>
+                      </>
+                    )}
+                  </td>
+                  <td>{statusBadge(sv)}</td>
+                  <td>{sv.is_local ? '—' : sv.agent_version || '—'}</td>
+                  <td>{sv.is_local ? '—' : sv.agent_platform || '—'}</td>
+                  <td>
+                    {sv.xray_running ? (
+                      <span className="badge badge-ok">运行中</span>
+                    ) : (
+                      <span className="badge badge-bad">未运行</span>
+                    )}
+                  </td>
+                  <td title={sv.metrics_at ? `采集于 ${fmtDate(sv.metrics_at)}` : undefined}>
+                    {fmtHostMetrics(sv.cpu_percent, sv.mem_percent, sv.disk_percent)}
+                  </td>
+                  <td>{sv.is_local ? '—' : sv.last_seen_at ? fmtDate(sv.last_seen_at) : '从未上报'}</td>
+                  <td>
+                    {sv.inbound_count} / {sv.pending_count}
+                  </td>
+                  <td>{sv.is_local ? <span className="muted">—</span> : upgradeBadge(sv)}</td>
+                  <td className="row">{renderServerActions(sv)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </section>
   )

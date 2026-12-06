@@ -33,6 +33,10 @@ export default function UserDetailPage({
   const [tempExpires, setTempExpires] = useState('')
   const [tempErr, setTempErr] = useState('')
   const [issuingTemp, setIssuingTemp] = useState(false)
+  // 客户端 / 订阅列表的客户端过滤（只影响展示）。
+  const [clientSearch, setClientSearch] = useState('')
+  const [clientStatus, setClientStatus] = useState<'all' | 'enabled' | 'disabled'>('all')
+  const [subStatusFilter, setSubStatusFilter] = useState<'all' | 'active' | 'expired' | 'exhausted'>('all')
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -206,11 +210,32 @@ export default function UserDetailPage({
   // Temporary subscription display (ADR-013): remaining uses and status
   // come from the backend, derived at read time.
   const subStatus = (s: Subscription) =>
-    s.status === 'expired' ? '已过期' : s.status === 'exhausted' ? '已用完' : '有效'
+    s.status === 'expired' ? 'expired' : s.status === 'exhausted' ? 'exhausted' : 'active'
+  const subStatusBadge = (s: Subscription) => {
+    const st = subStatus(s)
+    if (st === 'expired') return <span className="badge badge-warn">已过期</span>
+    if (st === 'exhausted') return <span className="badge badge-bad">已用完</span>
+    return <span className="badge badge-ok">有效</span>
+  }
   const subRemaining = (s: Subscription) =>
     s.max_uses == null
       ? '不限'
       : `${s.remaining_uses ?? Math.max(0, s.max_uses - s.use_count)}/${s.max_uses}`
+
+  // 客户端过滤后的客户端 / 订阅（只影响展示）。
+  const cq = clientSearch.trim().toLowerCase()
+  const visibleClients = clients.filter((c) => {
+    if (clientStatus === 'enabled' && !c.enabled) return false
+    if (clientStatus === 'disabled' && c.enabled) return false
+    if (!cq) return true
+    return (
+      inboundName(c.inbound_id).toLowerCase().includes(cq) ||
+      c.uuid.toLowerCase().includes(cq)
+    )
+  })
+  const visibleSubs = subs.filter(
+    (s) => subStatusFilter === 'all' || subStatus(s) === subStatusFilter,
+  )
 
   return (
     <section>
@@ -229,7 +254,15 @@ export default function UserDetailPage({
         </div>
       )}
       <p className="muted">
-        角色 {user.role} · 状态 {user.status} · 到期 {fmtDate(user.expires_at)} · 流量上限{' '}
+        角色 {user.role} · 状态{' '}
+        {user.status === 'active' ? (
+          <span className="badge badge-ok">启用</span>
+        ) : user.status === 'expired' ? (
+          <span className="badge badge-warn">已到期</span>
+        ) : (
+          <span className="badge badge-bad">已停用</span>
+        )}
+        {' '}· 到期 {fmtDate(user.expires_at)} · 流量上限{' '}
         {(user.traffic_limit_bytes / (1024 * 1024 * 1024)).toFixed(1)} GB
       </p>
 
@@ -267,56 +300,103 @@ export default function UserDetailPage({
             </div>
           )}
           {traffic.daily.length === 0 ? (
-            <p className="muted">30 天内没有流量记录。</p>
+            <div className="empty">30 天内没有流量记录。</div>
           ) : (
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>日期</th>
-                  <th>上行</th>
-                  <th>下行</th>
-                  <th>合计</th>
-                </tr>
-              </thead>
-              <tbody>
-                {[...traffic.daily].reverse().map((d) => (
-                  <tr key={d.date}>
-                    <td>{d.date}</td>
-                    <td>{fmtBytes(d.up_bytes)}</td>
-                    <td>{fmtBytes(d.down_bytes)}</td>
-                    <td>{fmtBytes(d.up_bytes + d.down_bytes)}</td>
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>日期</th>
+                    <th>上行</th>
+                    <th>下行</th>
+                    <th>合计</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {[...traffic.daily].reverse().map((d) => (
+                    <tr key={d.date}>
+                      <td>{d.date}</td>
+                      <td>{fmtBytes(d.up_bytes)}</td>
+                      <td>{fmtBytes(d.down_bytes)}</td>
+                      <td>{fmtBytes(d.up_bytes + d.down_bytes)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </>
       )}
 
       <h3>开通入站（clients）</h3>
       {clients.length === 0 ? (
-        <p className="muted">该用户还没有开通任何入站。</p>
+        <div className="empty">该用户还没有开通任何入站。用下方表单开通一个。</div>
       ) : (
-        <table className="table">
-          <thead>
-            <tr>
-              <th>入站</th>
-              <th>UUID</th>
-              <th>状态</th>
-            </tr>
-          </thead>
-          <tbody>
-            {clients.map((c) => (
-              <tr key={c.id}>
-                <td>{inboundName(c.inbound_id)}</td>
-                <td>
-                  <code>{c.uuid}</code>
-                </td>
-                <td>{c.enabled ? '启用' : '禁用'}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <>
+          <div className="toolbar">
+            <input
+              className="toolbar-search"
+              type="search"
+              value={clientSearch}
+              onChange={(e) => setClientSearch(e.target.value)}
+              placeholder="搜索入站名或 UUID…"
+              aria-label="搜索客户端"
+            />
+            <div className="row" role="group" aria-label="客户端状态筛选">
+              {(
+                [
+                  ['all', '全部'],
+                  ['enabled', '已启用'],
+                  ['disabled', '已禁用'],
+                ] as const
+              ).map(([v, label]) => (
+                <button
+                  key={v}
+                  type="button"
+                  className={clientStatus === v ? 'chip active' : 'chip'}
+                  onClick={() => setClientStatus(v)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="muted">
+              共 {clients.length} 个客户端，筛选出 {visibleClients.length} 个
+            </span>
+          </div>
+          {visibleClients.length === 0 ? (
+            <div className="empty">没有匹配的客户端，换个关键词或筛选条件试试。</div>
+          ) : (
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>入站</th>
+                    <th>UUID</th>
+                    <th>状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleClients.map((c) => (
+                    <tr key={c.id}>
+                      <td>{inboundName(c.inbound_id)}</td>
+                      <td>
+                        <code>{c.uuid}</code>
+                      </td>
+                      <td>
+                        {c.enabled ? (
+                          <span className="badge badge-ok">启用</span>
+                        ) : (
+                          <span className="badge badge-bad">禁用</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
       )}
       <form className="card" onSubmit={grant}>
         <h3>开通新入站</h3>
@@ -361,33 +441,35 @@ export default function UserDetailPage({
             </button>
           </div>
           {copied && <p className="muted">{copied}</p>}
-          <table className="table">
-            <thead>
-              <tr>
-                <th>客户端</th>
-                <th>订阅地址</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {subLinks.map(([label, url]) => (
-                <tr key={label}>
-                  <td>{label}</td>
-                  <td>
-                    <code className="break">{url}</code>
-                  </td>
-                  <td className="row">
-                    <button className="btn btn-ghost btn-sm" onClick={() => copy(url, `${label} 地址`)}>
-                      复制
-                    </button>
-                    <a className="btn btn-ghost btn-sm" href={url} target="_blank" rel="noreferrer">
-                      打开
-                    </a>
-                  </td>
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>客户端</th>
+                  <th>订阅地址</th>
+                  <th></th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {subLinks.map(([label, url]) => (
+                  <tr key={label}>
+                    <td>{label}</td>
+                    <td>
+                      <code className="break">{url}</code>
+                    </td>
+                    <td className="row">
+                      <button className="btn btn-ghost btn-sm" onClick={() => copy(url, `${label} 地址`)}>
+                        复制
+                      </button>
+                      <a className="btn btn-ghost btn-sm" href={url} target="_blank" rel="noreferrer">
+                        打开
+                      </a>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
       <button className="btn" onClick={issue}>
@@ -417,40 +499,72 @@ export default function UserDetailPage({
         </button>
       </form>
       {subs.length === 0 ? (
-        <p className="muted">该用户还没有订阅 token。签发后 token 明文只显示一次。</p>
+        <div className="empty">该用户还没有订阅 token。签发后 token 明文只显示一次。</div>
       ) : (
-        <table className="table">
-          <thead>
-            <tr>
-              <th>ID</th>
-              <th>签发时间</th>
-              <th>最后访问</th>
-              <th>最后访问 UA</th>
-              <th>剩余次数</th>
-              <th>过期时间</th>
-              <th>状态</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {subs.map((s) => (
-              <tr key={s.id}>
-                <td>{s.id}</td>
-                <td>{fmtDate(s.created_at)}</td>
-                <td>{fmtDate(s.last_access_at)}</td>
-                <td className="muted">{s.last_user_agent ?? '—'}</td>
-                <td>{subRemaining(s)}</td>
-                <td>{fmtDate(s.expires_at)}</td>
-                <td>{subStatus(s)}</td>
-                <td>
-                  <button className="btn btn-danger btn-sm" onClick={() => revoke(s.id)}>
-                    吊销
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <>
+          <div className="toolbar">
+            <div className="row" role="group" aria-label="订阅状态筛选">
+              {(
+                [
+                  ['all', '全部'],
+                  ['active', '有效'],
+                  ['expired', '已过期'],
+                  ['exhausted', '已用完'],
+                ] as const
+              ).map(([v, label]) => (
+                <button
+                  key={v}
+                  type="button"
+                  className={subStatusFilter === v ? 'chip active' : 'chip'}
+                  onClick={() => setSubStatusFilter(v)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="muted">
+              共 {subs.length} 个订阅，筛选出 {visibleSubs.length} 个
+            </span>
+          </div>
+          {visibleSubs.length === 0 ? (
+            <div className="empty">没有匹配的订阅，换个筛选条件试试。</div>
+          ) : (
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>签发时间</th>
+                    <th>最后访问</th>
+                    <th>最后访问 UA</th>
+                    <th>剩余次数</th>
+                    <th>过期时间</th>
+                    <th>状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleSubs.map((s) => (
+                    <tr key={s.id}>
+                      <td>{s.id}</td>
+                      <td>{fmtDate(s.created_at)}</td>
+                      <td>{fmtDate(s.last_access_at)}</td>
+                      <td className="muted">{s.last_user_agent ?? '—'}</td>
+                      <td>{subRemaining(s)}</td>
+                      <td>{fmtDate(s.expires_at)}</td>
+                      <td>{subStatusBadge(s)}</td>
+                      <td>
+                        <button className="btn btn-danger btn-sm" onClick={() => revoke(s.id)}>
+                          吊销
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
       )}
       <p className="muted">列表里不展示 token 明文与哈希——明文只在签发当次出现，哈希永远不展示。吊销后该订阅地址立即返回 404；临时订阅用完或过期后返回 410。</p>
     </section>

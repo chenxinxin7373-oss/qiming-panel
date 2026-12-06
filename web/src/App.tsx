@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError, AuthError } from './api'
 import type { Me } from './types'
 import { ErrorBox, Loading } from './ui'
+import OverviewPage from './pages/OverviewPage'
 import InboundsPage from './pages/InboundsPage'
 import ProbePage from './pages/ProbePage'
 import RoutingPage from './pages/RoutingPage'
@@ -15,14 +16,72 @@ import TelegramPage from './pages/TelegramPage'
 import SecurityPage from './pages/SecurityPage'
 import LogsPage from './pages/LogsPage'
 
-type View = 'inbounds' | 'routing' | 'outbounds' | 'probe' | 'servers' | 'users' | 'userDetail' | 'cert' | 'audit' | 'telegram' | 'security' | 'logs'
+type View =
+  | 'overview'
+  | 'inbounds'
+  | 'routing'
+  | 'outbounds'
+  | 'probe'
+  | 'servers'
+  | 'users'
+  | 'userDetail'
+  | 'cert'
+  | 'audit'
+  | 'telegram'
+  | 'security'
+  | 'logs'
+
+// Sidebar groups (ADR-026 §1): the same pages as the old horizontal
+// nav, grouped by area instead of one long wrapping row.
+const NAV_GROUPS: { title: string; items: { view: View; label: string }[] }[] = [
+  { title: '总览', items: [{ view: 'overview', label: '总览' }] },
+  {
+    title: '服务器与节点',
+    items: [
+      { view: 'servers', label: '服务器' },
+      { view: 'inbounds', label: '入站' },
+      { view: 'routing', label: '路由' },
+      { view: 'outbounds', label: '出站' },
+    ],
+  },
+  { title: '用户与订阅', items: [{ view: 'users', label: '用户与套餐' }] },
+  {
+    title: '监控',
+    items: [
+      { view: 'probe', label: '探针' },
+      { view: 'logs', label: '日志' },
+    ],
+  },
+  {
+    title: '系统',
+    items: [
+      { view: 'cert', label: '证书' },
+      { view: 'audit', label: '审计' },
+      { view: 'telegram', label: 'Telegram' },
+      { view: 'security', label: '安全设置' },
+    ],
+  },
+]
+
+type Theme = 'light' | 'dark'
+
+const THEME_KEY = 'qiming-theme'
+
+// The theme the shell starts with: main.tsx already applied the
+// stored / system theme to <html> before first paint, so reading
+// the attribute here keeps the toggle in sync with what is shown.
+function initialTheme(): Theme {
+  const attr = document.documentElement.dataset.theme
+  if (attr === 'light' || attr === 'dark') return attr
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+}
 
 export default function App() {
   const [health, setHealth] = useState('检查中…')
   const [version, setVersion] = useState('')
   const [me, setMe] = useState<Me | null>(null)
   const [authState, setAuthState] = useState<'checking' | 'login' | 'authed' | 'forbidden'>('checking')
-  const [view, setView] = useState<View>('inbounds')
+  const [view, setView] = useState<View>('overview')
   const [selectedUser, setSelectedUser] = useState<number | null>(null)
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -34,6 +93,31 @@ export default function App() {
   const [totpCode, setTotpCode] = useState('')
   const [loginErr, setLoginErr] = useState('')
   const [loggingIn, setLoggingIn] = useState(false)
+  const [theme, setTheme] = useState<Theme>(initialTheme)
+  const [drawerOpen, setDrawerOpen] = useState(false)
+
+  // Theme: one attribute on <html> drives every variable in
+  // index.css; the choice persists in localStorage. main.tsx
+  // applies it before first paint so there is no light flash.
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    try {
+      localStorage.setItem(THEME_KEY, theme)
+    } catch {
+      // Private mode / blocked storage: the theme still applies
+      // for this session, it just is not remembered.
+    }
+  }, [theme])
+
+  // Close the mobile drawer with Escape.
+  useEffect(() => {
+    if (!drawerOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDrawerOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [drawerOpen])
 
   const probe = useCallback(async () => {
     try {
@@ -101,9 +185,15 @@ export default function App() {
     }
     setMe(null)
     setAuthState('login')
-    setView('inbounds')
+    setView('overview')
     setSelectedUser(null)
   }
+
+  const navigate = useCallback((v: View) => {
+    setView(v)
+    setSelectedUser(null)
+    setDrawerOpen(false)
+  }, [])
 
   if (authState === 'checking') {
     return (
@@ -168,150 +258,98 @@ export default function App() {
     )
   }
 
+  const isActive = (v: View) => view === v || (v === 'users' && view === 'userDetail')
+
   return (
-    <main className="shell">
-      <header className="topbar">
-        <div>
+    <div className="app-shell">
+      {drawerOpen && (
+        <button className="drawer-overlay" aria-label="关闭导航" onClick={() => setDrawerOpen(false)} />
+      )}
+      <aside className={drawerOpen ? 'sidebar open' : 'sidebar'} aria-label="管理导航">
+        <div className="sidebar-brand">
           <h1>启明 Qiming</h1>
-          <p className="muted">
-            {version && <span>版本 {version} · </span>}Master 健康状态：<strong>{health}</strong>
-            {me && <span> · 已登录：{me.username}</span>}
-          </p>
+          <p className="muted">{version ? `版本 ${version}` : '开源 Xray 管理面板'}</p>
         </div>
-        <button className="btn btn-ghost" onClick={logout}>
-          退出
-        </button>
-      </header>
-      <nav className="nav" aria-label="管理导航">
-        <button
-          className={view === 'inbounds' ? 'nav-btn active' : 'nav-btn'}
-          onClick={() => {
-            setView('inbounds')
-            setSelectedUser(null)
-          }}
-        >
-          入站管理
-        </button>
-        <button
-          className={view === 'routing' ? 'nav-btn active' : 'nav-btn'}
-          onClick={() => {
-            setView('routing')
-            setSelectedUser(null)
-          }}
-        >
-          路由规则
-        </button>
-        <button
-          className={view === 'outbounds' ? 'nav-btn active' : 'nav-btn'}
-          onClick={() => {
-            setView('outbounds')
-            setSelectedUser(null)
-          }}
-        >
-          出站管理
-        </button>
-        <button
-          className={view === 'servers' ? 'nav-btn active' : 'nav-btn'}
-          onClick={() => {
-            setView('servers')
-            setSelectedUser(null)
-          }}
-        >
-          服务器 / Agent
-        </button>
-        <button
-          className={view === 'probe' ? 'nav-btn active' : 'nav-btn'}
-          onClick={() => {
-            setView('probe')
-            setSelectedUser(null)
-          }}
-        >
-          探针监控
-        </button>
-        <button
-          className={view === 'users' || view === 'userDetail' ? 'nav-btn active' : 'nav-btn'}
-          onClick={() => {
-            setView('users')
-            setSelectedUser(null)
-          }}
-        >
-          用户与套餐
-        </button>
-        <button
-          className={view === 'cert' ? 'nav-btn active' : 'nav-btn'}
-          onClick={() => {
-            setView('cert')
-            setSelectedUser(null)
-          }}
-        >
-          证书 / ACME
-        </button>
-        <button
-          className={view === 'audit' ? 'nav-btn active' : 'nav-btn'}
-          onClick={() => {
-            setView('audit')
-            setSelectedUser(null)
-          }}
-        >
-          审计日志
-        </button>
-        <button
-          className={view === 'telegram' ? 'nav-btn active' : 'nav-btn'}
-          onClick={() => {
-            setView('telegram')
-            setSelectedUser(null)
-          }}
-        >
-          Telegram
-        </button>
-        <button
-          className={view === 'security' ? 'nav-btn active' : 'nav-btn'}
-          onClick={() => {
-            setView('security')
-            setSelectedUser(null)
-          }}
-        >
-          安全设置
-        </button>
-        <button
-          className={view === 'logs' ? 'nav-btn active' : 'nav-btn'}
-          onClick={() => {
-            setView('logs')
-            setSelectedUser(null)
-          }}
-        >
-          日志
-        </button>
-      </nav>
-      {view === 'inbounds' && <InboundsPage onAuthError={handleAuthError} />}
-      {view === 'security' && <SecurityPage onAuthError={handleAuthError} />}
-      {view === 'logs' && <LogsPage onAuthError={handleAuthError} />}
-      {view === 'routing' && <RoutingPage onAuthError={handleAuthError} />}
-      {view === 'outbounds' && <OutboundsPage onAuthError={handleAuthError} />}
-      {view === 'probe' && <ProbePage onAuthError={handleAuthError} />}
-      {view === 'telegram' && <TelegramPage onAuthError={handleAuthError} />}
-      {view === 'servers' && <ServersPage onAuthError={handleAuthError} />}
-      {view === 'cert' && <CertPage onAuthError={handleAuthError} />}
-      {view === 'audit' && <AuditPage onAuthError={handleAuthError} />}
-      {view === 'users' && (
-        <UsersPage
-          onAuthError={handleAuthError}
-          onSelectUser={(id) => {
-            setSelectedUser(id)
-            setView('userDetail')
-          }}
-        />
-      )}
-      {view === 'userDetail' && selectedUser !== null && (
-        <UserDetailPage
-          userId={selectedUser}
-          onBack={() => {
-            setSelectedUser(null)
-            setView('users')
-          }}
-          onAuthError={handleAuthError}
-        />
-      )}
-    </main>
+        <nav>
+          {NAV_GROUPS.map((g) => (
+            <div className="nav-group" key={g.title}>
+              <div className="nav-group-title">{g.title}</div>
+              {g.items.map((item) => (
+                <button
+                  key={item.view}
+                  className={isActive(item.view) ? 'nav-item active' : 'nav-item'}
+                  aria-current={isActive(item.view) ? 'page' : undefined}
+                  onClick={() => navigate(item.view)}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          ))}
+        </nav>
+      </aside>
+      <div className="app-main">
+        <header className="topbar">
+          <div className="topbar-status">
+            <button className="btn btn-ghost btn-sm menu-btn" aria-label="打开导航" onClick={() => setDrawerOpen(true)}>
+              ☰ 菜单
+            </button>
+            <p className="muted">
+              Master 健康状态：<strong>{health}</strong>
+              {me && (
+                <span className="hide-mobile">
+                  {' · '}已登录：{me.username}
+                </span>
+              )}
+            </p>
+          </div>
+          <div className="topbar-actions">
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+              aria-pressed={theme === 'dark'}
+              title={theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
+            >
+              {theme === 'dark' ? '☀ 浅色' : '☾ 深色'}
+            </button>
+            <button className="btn btn-ghost btn-sm" onClick={logout}>
+              退出
+            </button>
+          </div>
+        </header>
+        <main className="app-content">
+          {view === 'overview' && <OverviewPage onAuthError={handleAuthError} onNavigate={navigate} />}
+          {view === 'inbounds' && <InboundsPage onAuthError={handleAuthError} />}
+          {view === 'security' && <SecurityPage onAuthError={handleAuthError} />}
+          {view === 'logs' && <LogsPage onAuthError={handleAuthError} />}
+          {view === 'routing' && <RoutingPage onAuthError={handleAuthError} />}
+          {view === 'outbounds' && <OutboundsPage onAuthError={handleAuthError} />}
+          {view === 'probe' && <ProbePage onAuthError={handleAuthError} />}
+          {view === 'telegram' && <TelegramPage onAuthError={handleAuthError} />}
+          {view === 'servers' && <ServersPage onAuthError={handleAuthError} />}
+          {view === 'cert' && <CertPage onAuthError={handleAuthError} />}
+          {view === 'audit' && <AuditPage onAuthError={handleAuthError} />}
+          {view === 'users' && (
+            <UsersPage
+              onAuthError={handleAuthError}
+              onSelectUser={(id) => {
+                setSelectedUser(id)
+                setView('userDetail')
+              }}
+            />
+          )}
+          {view === 'userDetail' && selectedUser !== null && (
+            <UserDetailPage
+              userId={selectedUser}
+              onBack={() => {
+                setSelectedUser(null)
+                setView('users')
+              }}
+              onAuthError={handleAuthError}
+            />
+          )}
+        </main>
+      </div>
+    </div>
   )
 }

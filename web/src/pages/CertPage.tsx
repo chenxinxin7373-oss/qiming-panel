@@ -94,21 +94,44 @@ export default function CertPage({ onAuthError }: { onAuthError: () => void }) {
 
   return (
     <div>
+      <div className="page-head">
+        <h2>证书与 ACME</h2>
+      </div>
       <ErrorBox msg={err} />
       {notice && <div className="ok" role="status">{notice}</div>}
       <section className="card">
         <h2>证书状态</h2>
         {status && (
           <dl className="kv">
-            <div><dt>ACME</dt><dd>{status.enabled ? '已启用' : '未启用'}</dd></div>
+            <div>
+              <dt>ACME</dt>
+              <dd>
+                {status.enabled ? (
+                  <span className="badge badge-ok">已启用</span>
+                ) : (
+                  <span className="badge badge-neutral">未启用</span>
+                )}
+              </dd>
+            </div>
             <div><dt>域名</dt><dd>{status.domain || status.configured_domain || '未设置'}</dd></div>
-            <div><dt>环境</dt><dd>{status.staging ? 'Staging（测试，不被浏览器信任）' : 'Production'}</dd></div>
+            <div>
+              <dt>环境</dt>
+              <dd>
+                {status.staging ? (
+                  <span className="badge badge-warn">Staging（测试，不被浏览器信任）</span>
+                ) : (
+                  <span className="badge badge-ok">Production</span>
+                )}
+              </dd>
+            </div>
             <div>
               <dt>证书</dt>
               <dd>
-                {status.has_cert
-                  ? `已签发（${status.issuer || '未知颁发者'}）`
-                  : '尚未签发'}
+                {status.has_cert ? (
+                  <span className="badge badge-ok">已签发（{status.issuer || '未知颁发者'}）</span>
+                ) : (
+                  <span className="badge badge-warn">尚未签发</span>
+                )}
               </dd>
             </div>
             {status.has_cert && status.not_after && (
@@ -116,11 +139,27 @@ export default function CertPage({ onAuthError }: { onAuthError: () => void }) {
                 <dt>过期时间</dt>
                 <dd>
                   {fmtDate(status.not_after)}（还剩 {status.days_left ?? '?'} 天
-                  {status.renewal_due ? '，已进入续期窗口' : ''}）
+                  {status.renewal_due ? (
+                    <>
+                      ，<span className="badge badge-warn">已进入续期窗口</span>
+                    </>
+                  ) : (
+                    ''
+                  )}
+                  ）
                 </dd>
               </div>
             )}
-            <div><dt>自动续期</dt><dd>{status.auto_renew ? '开启（到期前约 30 天自动续）' : '关闭'}</dd></div>
+            <div>
+              <dt>自动续期</dt>
+              <dd>
+                {status.auto_renew ? (
+                  <span className="badge badge-ok">开启（到期前约 30 天自动续）</span>
+                ) : (
+                  <span className="badge badge-neutral">关闭</span>
+                )}
+              </dd>
+            </div>
             {status.cache_dir && (
               <div><dt>证书缓存</dt><dd>{status.cache_dir}</dd></div>
             )}

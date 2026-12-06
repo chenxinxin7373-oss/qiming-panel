@@ -42,6 +42,13 @@ function targetLabel(r: RoutingRule, outbounds: Outbound[]): string {
   return o ? `出站 ${o.name}` : `出站 #${r.target_outbound_id ?? '?'}（已删除？）`
 }
 
+// 目标出站徽章：直连中性、拦截红色、自定义出站蓝色。
+function targetBadge(r: RoutingRule, outbounds: Outbound[]) {
+  if (r.target_kind === 'freedom') return <span className="badge badge-neutral">直连（freedom）</span>
+  if (r.target_kind === 'blackhole') return <span className="badge badge-bad">拦截（blackhole）</span>
+  return <span className="badge badge-info">{targetLabel(r, outbounds)}</span>
+}
+
 export default function RoutingPage({ onAuthError }: { onAuthError: () => void }) {
   const [servers, setServers] = useState<Server[]>([])
   const [serverId, setServerId] = useState<number>(1)
@@ -57,6 +64,9 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
   // Rule form.
   const [editing, setEditing] = useState<RoutingRule | null>(null)
   const [creating, setCreating] = useState(false)
+  // 规则列表工具栏：客户端搜索（名称 / 匹配值）+ 类型筛选。
+  const [ruleSearch, setRuleSearch] = useState('')
+  const [kindFilter, setKindFilter] = useState<'all' | RuleKind>('all')
   const [ruleName, setRuleName] = useState('')
   const [ruleKind, setRuleKind] = useState<RuleKind>('domain')
   const [matchText, setMatchText] = useState('')
@@ -277,6 +287,17 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
 
   const showForm = creating || editing !== null
   const enabledOutbounds = outbounds.filter((o) => o.enabled)
+  // 客户端过滤后的规则（只影响展示；匹配顺序仍按 sort，不参与排序）。
+  const rq = ruleSearch.trim().toLowerCase()
+  const visibleRules = rules.filter((r) => {
+    if (kindFilter !== 'all' && r.kind !== kindFilter) return false
+    if (!rq) return true
+    return (
+      (r.name ?? '').toLowerCase().includes(rq) ||
+      matchSummary(r).toLowerCase().includes(rq) ||
+      targetLabel(r, outbounds).toLowerCase().includes(rq)
+    )
+  })
 
   return (
     <section>
@@ -407,70 +428,108 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
 
       <h3>路由规则（按匹配顺序）</h3>
       {rules.length === 0 ? (
-        <p className="muted">这台服务器还没有路由规则，全部流量默认直连。</p>
+        <div className="empty">这台服务器还没有路由规则，全部流量默认直连。点右上角「新建规则」添加第一条。</div>
       ) : (
-        <table className="table">
-          <thead>
-            <tr>
-              <th>顺序</th>
-              <th>名称</th>
-              <th>类型</th>
-              <th>匹配</th>
-              <th>用户</th>
-              <th>目标出站</th>
-              <th>启用</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rules.map((r, idx) => (
-              <tr key={r.id}>
-                <td>{r.sort}</td>
-                <td>{r.name || <span className="muted">—</span>}</td>
-                <td>{KIND_LABEL[r.kind]}</td>
-                <td>
-                  <code>{matchSummary(r)}</code>
-                </td>
-                <td>{userLabel(r, users)}</td>
-                <td>{targetLabel(r, outbounds)}</td>
-                <td>
-                  {r.enabled ? (
-                    <span className="badge badge-ok">启用</span>
-                  ) : (
-                    <span className="badge badge-bad">停用</span>
-                  )}
-                </td>
-                <td>
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => void moveRule(idx, -1)}
-                    disabled={idx === 0}
-                    title="上移（更优先）"
-                  >
-                    ↑
-                  </button>{' '}
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => void moveRule(idx, 1)}
-                    disabled={idx === rules.length - 1}
-                    title="下移"
-                  >
-                    ↓
-                  </button>{' '}
-                  <button className="btn btn-ghost btn-sm" onClick={() => startEdit(r)}>
-                    编辑
-                  </button>{' '}
-                  <button className="btn btn-ghost btn-sm" onClick={() => void toggleRule(r)}>
-                    {r.enabled ? '停用' : '启用'}
-                  </button>{' '}
-                  <button className="btn btn-ghost btn-sm" onClick={() => void removeRule(r)}>
-                    删除
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <>
+          <div className="toolbar">
+            <input
+              className="toolbar-search"
+              type="search"
+              value={ruleSearch}
+              onChange={(e) => setRuleSearch(e.target.value)}
+              placeholder="搜索规则名称、匹配值或目标…"
+              aria-label="搜索路由规则"
+            />
+            <div className="row" role="group" aria-label="规则类型筛选">
+              {(['all', 'domain', 'ip', 'port', 'protocol', 'inbound'] as const).map((k) => (
+                <button
+                  key={k}
+                  type="button"
+                  className={kindFilter === k ? 'chip active' : 'chip'}
+                  onClick={() => setKindFilter(k)}
+                >
+                  {k === 'all' ? '全部类型' : KIND_LABEL[k]}
+                </button>
+              ))}
+            </div>
+            <span className="muted">
+              共 {rules.length} 条规则，筛选出 {visibleRules.length} 条
+            </span>
+          </div>
+          {visibleRules.length === 0 ? (
+            <div className="empty">没有匹配的规则，换个关键词或筛选条件试试。</div>
+          ) : (
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>顺序</th>
+                    <th>名称</th>
+                    <th>类型</th>
+                    <th>匹配</th>
+                    <th>用户</th>
+                    <th>目标出站</th>
+                    <th>启用</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleRules.map((r) => {
+                    const idx = rules.indexOf(r)
+                    return (
+                      <tr key={r.id}>
+                        <td>{r.sort}</td>
+                        <td>{r.name || <span className="muted">—</span>}</td>
+                        <td>
+                          <span className="badge badge-neutral">{KIND_LABEL[r.kind]}</span>
+                        </td>
+                        <td>
+                          <code>{matchSummary(r)}</code>
+                        </td>
+                        <td>{userLabel(r, users)}</td>
+                        <td>{targetBadge(r, outbounds)}</td>
+                        <td>
+                          {r.enabled ? (
+                            <span className="badge badge-ok">启用</span>
+                          ) : (
+                            <span className="badge badge-bad">停用</span>
+                          )}
+                        </td>
+                        <td>
+                          <button
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => void moveRule(idx, -1)}
+                            disabled={idx === 0}
+                            title="上移（更优先）"
+                          >
+                            ↑
+                          </button>{' '}
+                          <button
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => void moveRule(idx, 1)}
+                            disabled={idx === rules.length - 1}
+                            title="下移"
+                          >
+                            ↓
+                          </button>{' '}
+                          <button className="btn btn-ghost btn-sm" onClick={() => startEdit(r)}>
+                            编辑
+                          </button>{' '}
+                          <button className="btn btn-ghost btn-sm" onClick={() => void toggleRule(r)}>
+                            {r.enabled ? '停用' : '启用'}
+                          </button>{' '}
+                          <button className="btn btn-ghost btn-sm" onClick={() => void removeRule(r)}>
+                            删除
+                          </button>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
       )}
 
       {showForm && (
@@ -597,56 +656,58 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
         </small>
       </p>
       {inbounds.length === 0 ? (
-        <p className="muted">这台服务器还没有入站。</p>
+        <div className="empty">这台服务器还没有入站。先去入站管理建一个入站，再回来设置转发链。</div>
       ) : (
-        <table className="table">
-          <thead>
-            <tr>
-              <th>入站</th>
-              <th>协议 / 端口</th>
-              <th>转发到</th>
-            </tr>
-          </thead>
-          <tbody>
-            {inbounds.map((ib) => {
-              const chain = chainByInbound.get(ib.id)
-              const value =
-                !chain || !chain.enabled
-                  ? 'freedom'
-                  : chain.target_kind === 'blackhole'
-                    ? 'blackhole'
-                    : String(chain.target_outbound_id ?? 'freedom')
-              return (
-                <tr key={ib.id}>
-                  <td>
-                    <strong>:{ib.port}</strong>
-                    {ib.group ? <span className="muted"> · {ib.group}</span> : null}
-                  </td>
-                  <td>
-                    {ib.protocol}
-                    {!ib.enabled && <span className="badge badge-bad">已停用</span>}
-                  </td>
-                  <td>
-                    <select
-                      value={value}
-                      onChange={(e) => void setChain(ib.id, e.target.value)}
-                      aria-label={`入站 :${ib.port} 的转发目标`}
-                    >
-                      <option value="freedom">直连（freedom）</option>
-                      <option value="blackhole">拦截（blackhole）</option>
-                      {enabledOutbounds.map((o) => (
-                        <option key={o.id} value={o.id}>
-                          出站 {o.name}（{o.kind}）
-                        </option>
-                      ))}
-                    </select>
-                    {chain && !chain.enabled && <span className="muted"> （链已停用，实际直连）</span>}
-                  </td>
-                </tr>
-              )
-            })}
-          </tbody>
-        </table>
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>入站</th>
+                <th>协议 / 端口</th>
+                <th>转发到</th>
+              </tr>
+            </thead>
+            <tbody>
+              {inbounds.map((ib) => {
+                const chain = chainByInbound.get(ib.id)
+                const value =
+                  !chain || !chain.enabled
+                    ? 'freedom'
+                    : chain.target_kind === 'blackhole'
+                      ? 'blackhole'
+                      : String(chain.target_outbound_id ?? 'freedom')
+                return (
+                  <tr key={ib.id}>
+                    <td>
+                      <strong>:{ib.port}</strong>
+                      {ib.group ? <span className="muted"> · {ib.group}</span> : null}
+                    </td>
+                    <td>
+                      {ib.protocol}
+                      {!ib.enabled && <span className="badge badge-bad">已停用</span>}
+                    </td>
+                    <td>
+                      <select
+                        value={value}
+                        onChange={(e) => void setChain(ib.id, e.target.value)}
+                        aria-label={`入站 :${ib.port} 的转发目标`}
+                      >
+                        <option value="freedom">直连（freedom）</option>
+                        <option value="blackhole">拦截（blackhole）</option>
+                        {enabledOutbounds.map((o) => (
+                          <option key={o.id} value={o.id}>
+                            出站 {o.name}（{o.kind}）
+                          </option>
+                        ))}
+                      </select>
+                      {chain && !chain.enabled && <span className="muted"> （链已停用，实际直连）</span>}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
       )}
     </section>
   )

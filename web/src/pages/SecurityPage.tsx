@@ -26,6 +26,8 @@ export default function SecurityPage({ onAuthError }: { onAuthError: () => void 
   const [regenPassword, setRegenPassword] = useState('')
   const [regenCode, setRegenCode] = useState('')
   const [busy, setBusy] = useState(false)
+  // 会话列表的客户端过滤（按用户或客户端标识模糊匹配）。
+  const [sessionSearch, setSessionSearch] = useState('')
 
   const load = useCallback(async () => {
     try {
@@ -159,9 +161,22 @@ export default function SecurityPage({ onAuthError }: { onAuthError: () => void 
 
   if (loading) return <Loading text="正在加载安全设置…" />
 
+  // 客户端过滤后的会话（只影响展示，不影响吊销操作）。
+  const q = sessionSearch.trim().toLowerCase()
+  const visibleSessions = q
+    ? sessions.filter(
+        (s) =>
+          (s.username ?? '').toLowerCase().includes(q) ||
+          String(s.user_id).includes(q) ||
+          (s.user_agent ?? '').toLowerCase().includes(q),
+      )
+    : sessions
+
   return (
     <div>
-      <h2>安全设置</h2>
+      <div className="page-head">
+        <h2>安全设置</h2>
+      </div>
       <ErrorBox msg={err} />
       {notice && <p className="ok">{notice}</p>}
 
@@ -293,47 +308,61 @@ export default function SecurityPage({ onAuthError }: { onAuthError: () => void 
         <p className="muted">
           会话存在数据库里，重启面板后仍然有效。看到不认识的会话请立即吊销；怀疑凭据泄露时用“吊销其他全部会话”。
         </p>
+        <div className="toolbar">
+          <input
+            className="toolbar-search"
+            type="search"
+            value={sessionSearch}
+            onChange={(e) => setSessionSearch(e.target.value)}
+            placeholder="搜索用户或客户端…"
+            aria-label="搜索会话"
+          />
+          <span className="muted">
+            共 {sessions.length} 个会话，筛选出 {visibleSessions.length} 个
+          </span>
+        </div>
         <button className="btn btn-danger" onClick={revokeAll}>
           吊销其他全部会话
         </button>
-        <table className="table">
-          <thead>
-            <tr>
-              <th>用户</th>
-              <th>客户端</th>
-              <th>创建时间</th>
-              <th>最后活跃</th>
-              <th>过期时间</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {sessions.map((s) => (
-              <tr key={s.id}>
-                <td>
-                  {s.username ?? s.user_id}
-                  {s.current && <span className="badge badge-ok">当前会话</span>}
-                </td>
-                <td className="muted">{s.user_agent || '—'}</td>
-                <td>{fmtDate(s.created_at)}</td>
-                <td>{fmtDate(s.last_seen_at)}</td>
-                <td>{fmtDate(s.expires_at)}</td>
-                <td>
-                  <button className="btn btn-ghost" onClick={() => void revokeSession(s.id, s.current)}>
-                    吊销
-                  </button>
-                </td>
-              </tr>
-            ))}
-            {sessions.length === 0 && (
-              <tr>
-                <td colSpan={6} className="muted">
-                  暂无会话
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+        {visibleSessions.length === 0 ? (
+          <div className="empty">
+            {sessions.length === 0 ? '暂无会话。' : '没有匹配的会话，换个关键词试试。'}
+          </div>
+        ) : (
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>用户</th>
+                  <th>客户端</th>
+                  <th>创建时间</th>
+                  <th>最后活跃</th>
+                  <th>过期时间</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleSessions.map((s) => (
+                  <tr key={s.id}>
+                    <td>
+                      {s.username ?? s.user_id}
+                      {s.current && <span className="badge badge-ok">当前会话</span>}
+                    </td>
+                    <td className="muted">{s.user_agent || '—'}</td>
+                    <td>{fmtDate(s.created_at)}</td>
+                    <td>{fmtDate(s.last_seen_at)}</td>
+                    <td>{fmtDate(s.expires_at)}</td>
+                    <td>
+                      <button className="btn btn-ghost" onClick={() => void revokeSession(s.id, s.current)}>
+                        吊销
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
     </div>
   )

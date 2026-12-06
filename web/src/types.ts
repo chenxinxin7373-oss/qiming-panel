@@ -516,3 +516,55 @@ export interface RouteTestResult {
   rule_id?: number
   inbound_id?: number
 }
+
+// --- Overview (v0.2, ADR-026) ---
+//
+// Mirrors GET /api/v1/admin/overview (internal/api/overview.go).
+// Daily is whole-inbound traffic (attributed + unattributed); the
+// today/month totals are attributed user traffic, so the two can
+// differ slightly — see ADR-026 §4.
+
+export interface OverviewDailyPoint {
+  date: string
+  up_bytes: number
+  down_bytes: number
+}
+
+export interface OverviewExpiringUser {
+  user_id: number
+  username: string
+  expires_at: string
+  days_left: number
+}
+
+export interface OverviewOverLimitUser {
+  user_id: number
+  username: string
+  traffic_limit_bytes: number
+  billed_30d_bytes: number
+}
+
+export interface OverviewFailedInbound {
+  inbound_id: number
+  server_id: number
+  server_name: string
+  protocol: string
+  port: number
+  sync_detail: string
+}
+
+export interface OverviewResponse {
+  servers_total: number
+  servers_online: number
+  inbounds_total: number
+  users_total: number
+  users_active: number
+  traffic_today_bytes: number
+  traffic_month_bytes: number
+  daily: OverviewDailyPoint[]
+  expiring_users: OverviewExpiringUser[]
+  over_limit_users: OverviewOverLimitUser[]
+  failed_inbounds: OverviewFailedInbound[]
+  cert: CertStatus
+  recent_audit: AuditLog[]
+}

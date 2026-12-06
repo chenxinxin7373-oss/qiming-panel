@@ -128,9 +128,25 @@ export default function TelegramPage({ onAuthError }: { onAuthError: () => void 
       <div className="card">
         <h3>状态</h3>
         {status && (
-          <p>
-            Token：{status.configured ? '已配置' : '未配置'} · 启用：
-            {status.enabled ? '是' : '否'} · 运行中：{status.running ? '是' : '否'}
+          <p className="row">
+            Token：
+            {status.configured ? (
+              <span className="badge badge-ok">已配置</span>
+            ) : (
+              <span className="badge badge-warn">未配置</span>
+            )}
+            启用：
+            {status.enabled ? (
+              <span className="badge badge-ok">已启用</span>
+            ) : (
+              <span className="badge badge-neutral">未启用</span>
+            )}
+            运行中：
+            {status.running ? (
+              <span className="badge badge-ok">运行中</span>
+            ) : (
+              <span className="badge badge-bad">未运行</span>
+            )}
             {status.username ? (
               <>
                 {' '}

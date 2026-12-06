@@ -359,6 +359,17 @@ func TestHeartbeatHostAndRTT(t *testing.T) {
 	if hb.RTTMs != 37 {
 		t.Fatalf("heartbeat RTTMs = %d, want 37 after recordRTT", hb.RTTMs)
 	}
+	// Sub-millisecond round trips clamp to 1ms: a loopback
+	// ping/pong usually takes well under a millisecond, and
+	// Milliseconds() would truncate that to 0 — but 0 is the wire
+	// sentinel for "not measured yet", so an unclamped 0 would make
+	// a healthy sub-millisecond link look like it never reported
+	// (e2e-agent.sh step 8b failed exactly this way: metrics
+	// present, rtt_ms null, six runs in a row).
+	a.recordRTT(0)
+	if got := a.heartbeat().RTTMs; got != 1 {
+		t.Fatalf("heartbeat RTTMs = %d after recordRTT(0), want 1 (1ms floor)", got)
+	}
 	// Second sample: the CPU delta exists once the counters move.
 	// Two heartbeats in the same kernel jiffy see identical
 	// counters (nil is the correct answer there), so retry briefly.

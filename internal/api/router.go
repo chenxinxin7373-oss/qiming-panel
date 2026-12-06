@@ -360,6 +360,7 @@ func (s *Server) Handler() http.Handler {
 	// Admin routes.
 	admin := http.NewServeMux()
 	admin.HandleFunc("GET /users", s.handleListUsers)
+	admin.HandleFunc("GET /overview", s.handleOverview)
 	admin.HandleFunc("POST /users", s.handleCreateUser)
 	admin.HandleFunc("GET /users/{id}/clients", s.handleListUserClients)
 	admin.HandleFunc("GET /users/{id}/subscriptions", s.handleListUserSubscriptions)

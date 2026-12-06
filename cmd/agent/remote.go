@@ -214,7 +214,16 @@ func (a *remoteAgent) lastRTT() int64 {
 
 // recordRTT stores a fresh round-trip measurement. Only completed
 // round trips are recorded (a failed dial has no latency to report).
+// A completed round trip is at least 1ms for reporting: on loopback
+// a ping/pong usually takes well under a millisecond, and
+// Milliseconds() would truncate that to 0 — but 0 is the wire
+// sentinel for "not measured yet" (Heartbeat.RTTMs omits it, the
+// Master leaves the stored RTT alone), so an unclamped 0 would make
+// a healthy sub-millisecond link look like it never reported.
 func (a *remoteAgent) recordRTT(ms int64) {
+	if ms < 1 {
+		ms = 1
+	}
 	a.rttMu.Lock()
 	a.lastRTTMs = ms
 	a.rttMu.Unlock()

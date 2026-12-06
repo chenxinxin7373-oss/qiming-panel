@@ -34,6 +34,57 @@ export default function UsersPage({
   const [pwUser, setPwUser] = useState<User | null>(null)
   const [pw, setPw] = useState('')
   const [pwErr, setPwErr] = useState('')
+  // 用户列表工具栏：客户端搜索（用户名 / 套餐）+ 状态筛选 + 排序。
+  const [userSearch, setUserSearch] = useState('')
+  const [userStatus, setUserStatus] = useState<'all' | 'normal' | 'over' | 'expiring' | 'disabled'>('all')
+  const [userSort, setUserSort] = useState<{ key: 'username' | 'expires' | 'traffic'; dir: 'asc' | 'desc' } | null>(null)
+
+  // 用户状态判定（展示用，与扫描器的停服逻辑一致的方向）：
+  // 停用 > 超限 > 即将到期（7 天内，含已过期但未停用的）> 正常。
+  function userState(u: User): 'normal' | 'over' | 'expiring' | 'disabled' {
+    if (u.status !== 'active') return 'disabled'
+    if (u.traffic_limit_bytes > 0 && (u.traffic_30d_bytes ?? 0) >= u.traffic_limit_bytes) return 'over'
+    if (u.expires_at && new Date(u.expires_at).getTime() <= Date.now() + 7 * 24 * 60 * 60 * 1000) return 'expiring'
+    return 'normal'
+  }
+
+  function userStatusBadge(u: User) {
+    const st = userState(u)
+    if (st === 'disabled')
+      return <span className="badge badge-bad">{u.status === 'expired' ? '已到期' : '已停用'}</span>
+    if (st === 'over') return <span className="badge badge-bad">已超限</span>
+    if (st === 'expiring') return <span className="badge badge-warn">即将到期</span>
+    return <span className="badge badge-ok">正常</span>
+  }
+
+  // 可排序表头：点一下升序、再点降序、第三下取消排序。
+  function sortTh(
+    label: string,
+    key: 'username' | 'expires' | 'traffic',
+  ) {
+    const active = userSort?.key === key
+    const cls = active ? (userSort?.dir === 'asc' ? 'th-sort asc' : 'th-sort desc') : 'th-sort'
+    return (
+      <th style={{ whiteSpace: 'nowrap' }}>
+        <button
+          type="button"
+          className={cls}
+          onClick={() =>
+            setUserSort((prev) =>
+              prev?.key !== key
+                ? { key, dir: 'asc' }
+                : prev.dir === 'asc'
+                  ? { key, dir: 'desc' }
+                  : null,
+            )
+          }
+          title="点击排序"
+        >
+          {label}
+        </button>
+      </th>
+    )
+  }
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -251,6 +302,29 @@ export default function UsersPage({
 
   if (loading) return <Loading />
 
+  // 客户端过滤 + 排序后的用户（只影响展示；续费 / 停用等操作不变）。
+  const uq = userSearch.trim().toLowerCase()
+  const visibleUsers = users
+    .filter((u) => {
+      if (userStatus !== 'all' && userState(u) !== userStatus) return false
+      if (!uq) return true
+      return (
+        u.username.toLowerCase().includes(uq) ||
+        planName(u.plan_id).toLowerCase().includes(uq)
+      )
+    })
+    .sort((a, b) => {
+      if (!userSort) return 0
+      const dir = userSort.dir === 'asc' ? 1 : -1
+      if (userSort.key === 'username') return a.username.localeCompare(b.username) * dir
+      if (userSort.key === 'expires') {
+        const av = a.expires_at ? new Date(a.expires_at).getTime() : Number.POSITIVE_INFINITY
+        const bv = b.expires_at ? new Date(b.expires_at).getTime() : Number.POSITIVE_INFINITY
+        return (av - bv) * dir
+      }
+      return ((a.traffic_30d_bytes ?? 0) - (b.traffic_30d_bytes ?? 0)) * dir
+    })
+
   return (
     <section>
       <div className="page-head">
@@ -438,145 +512,190 @@ export default function UsersPage({
 
       <h3>套餐</h3>
       {plans.length === 0 ? (
-        <p className="muted">还没有套餐，先新建一个套餐，再建用户时绑定。</p>
+        <div className="empty">还没有套餐，先新建一个套餐，再建用户时绑定。</div>
       ) : (
-        <table className="table">
-          <thead>
-            <tr>
-              <th>名称</th>
-              <th>流量上限</th>
-              <th>时长</th>
-              <th>方向倍率</th>
-              <th>降级套餐</th>
-              <th>宽限期</th>
-              <th>节点组</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {plans.map((p) => (
-              <tr key={p.id}>
-                <td>{p.name}</td>
-                <td>{fmtGB(p.traffic_limit_bytes)}</td>
-                <td>{p.duration_days} 天</td>
-                <td>×{p.direction_multiplier ?? 1}{p.direction_multiplier === 2 ? '（双向）' : '（单向）'}</td>
-                <td>{p.fallback_plan_id ? planName(p.fallback_plan_id) : '—'}</td>
-                <td>{p.grace_days ? `${p.grace_days} 天` : '—'}</td>
-                <td>{p.node_group_id ?? '—'}</td>
-                <td className="row">
-                  <button className="btn btn-ghost btn-sm" onClick={() => startEditPlan(p)}>
-                    编辑
-                  </button>
-                  <button className="btn btn-danger btn-sm" onClick={() => deletePlan(p)}>
-                    删除
-                  </button>
-                </td>
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>流量上限</th>
+                <th>时长</th>
+                <th>方向倍率</th>
+                <th>降级套餐</th>
+                <th>宽限期</th>
+                <th>节点组</th>
+                <th>操作</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {plans.map((p) => (
+                <tr key={p.id}>
+                  <td>{p.name}</td>
+                  <td>{fmtGB(p.traffic_limit_bytes)}</td>
+                  <td>{p.duration_days} 天</td>
+                  <td>×{p.direction_multiplier ?? 1}{p.direction_multiplier === 2 ? '（双向）' : '（单向）'}</td>
+                  <td>{p.fallback_plan_id ? planName(p.fallback_plan_id) : '—'}</td>
+                  <td>{p.grace_days ? `${p.grace_days} 天` : '—'}</td>
+                  <td>{p.node_group_id ?? '—'}</td>
+                  <td className="row">
+                    <button className="btn btn-ghost btn-sm" onClick={() => startEditPlan(p)}>
+                      编辑
+                    </button>
+                    <button className="btn btn-danger btn-sm" onClick={() => deletePlan(p)}>
+                      删除
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
 
       <h3>用户</h3>
       {users.length === 0 ? (
-        <p className="muted">还没有用户（除初始管理员外）。点右上角「新建用户」。</p>
+        <div className="empty">还没有用户（除初始管理员外）。点右上角「新建用户」。</div>
       ) : (
-        <table className="table">
-          <thead>
-            <tr>
-              <th>用户名</th>
-              <th>角色</th>
-              <th>状态</th>
-              <th>套餐</th>
-              <th>到期</th>
-              <th>流量上限</th>
-              <th>30 天计费流量</th>
-              {renewView && <th>续费</th>}
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {users.map((u) => (
-              <tr key={u.id}>
-                <td>
-                  <button className="link" onClick={() => onSelectUser(u.id)}>
-                    {u.username}
-                  </button>
-                </td>
-                <td>{u.role}</td>
-                <td>
-                  {u.status === 'active' ? (
-                    <span className="badge badge-ok">启用</span>
-                  ) : (
-                    <span className="badge badge-bad">{u.status}</span>
-                  )}
-                </td>
-                <td>
-                  {planName(u.plan_id)}
-                  {u.original_plan_id && (
-                    <span className="badge badge-warn" title={`原套餐 ${planName(u.original_plan_id)}，宽限期至 ${fmtDate(u.grace_expires_at)}`}>
-                      已降级
-                    </span>
-                  )}
-                </td>
-                <td>{fmtDate(u.expires_at)}</td>
-                <td>{fmtGB(u.traffic_limit_bytes)}</td>
-                {/* 30-day usage (ADR-012/025): folded (billable)
-                    bytes in the same window the scanner's quota
-                    check uses — not the raw byte count. */}
-                <td>{fmtBytes(u.traffic_30d_bytes ?? 0)}</td>
-                {renewView && (
-                  <td className="row">
-                    {[30, 60, 90, 365].map((d) => (
-                      <button
-                        key={d}
-                        className="btn btn-ghost btn-sm"
-                        disabled={renewBusy === u.id}
-                        onClick={() => void renewUser(u, d)}
-                      >
-                        +{d} 天
-                      </button>
-                    ))}
-                    <button
-                      className="btn btn-ghost btn-sm"
-                      disabled={renewBusy === u.id}
-                      onClick={() => void resetUserTraffic(u)}
-                    >
-                      重置流量
-                    </button>
-                  </td>
-                )}
-                <td className="row">
-                  <button className="btn btn-ghost btn-sm" onClick={() => onSelectUser(u.id)}>
-                    详情 / 订阅
-                  </button>
-                  <button className="btn btn-ghost btn-sm" onClick={() => startEdit(u)}>
-                    编辑
-                  </button>
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => {
-                      setPwUser(u)
-                      setPw('')
-                      setPwErr('')
-                    }}
-                  >
-                    改密码
-                  </button>
-                  {u.status === 'disabled' ? (
-                    <button className="btn btn-sm" onClick={() => enableUser(u)}>
-                      启用
-                    </button>
-                  ) : (
-                    <button className="btn btn-danger btn-sm" onClick={() => disableUser(u)}>
-                      停用
-                    </button>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <>
+          <div className="toolbar">
+            <input
+              className="toolbar-search"
+              type="search"
+              value={userSearch}
+              onChange={(e) => setUserSearch(e.target.value)}
+              placeholder="搜索用户名或套餐…"
+              aria-label="搜索用户"
+            />
+            <div className="row" role="group" aria-label="用户状态筛选">
+              {(
+                [
+                  ['all', '全部'],
+                  ['normal', '正常'],
+                  ['over', '超限'],
+                  ['expiring', '即将到期'],
+                  ['disabled', '已停用'],
+                ] as const
+              ).map(([v, label]) => (
+                <button
+                  key={v}
+                  type="button"
+                  className={userStatus === v ? 'chip active' : 'chip'}
+                  onClick={() => setUserStatus(v)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="muted">
+              共 {users.length} 个用户，筛选出 {visibleUsers.length} 个
+            </span>
+          </div>
+          {visibleUsers.length === 0 ? (
+            <div className="empty">没有匹配的用户，换个关键词或筛选条件试试。</div>
+          ) : (
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    {sortTh('用户名', 'username')}
+                    <th>角色</th>
+                    <th>状态</th>
+                    <th>套餐</th>
+                    {sortTh('到期', 'expires')}
+                    <th>流量上限</th>
+                    {sortTh('30 天计费流量', 'traffic')}
+                    {renewView && <th>续费</th>}
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleUsers.map((u) => (
+                    <tr key={u.id}>
+                      <td>
+                        <button className="link" onClick={() => onSelectUser(u.id)}>
+                          {u.username}
+                        </button>
+                      </td>
+                      <td>{u.role}</td>
+                      <td>{userStatusBadge(u)}</td>
+                      <td>
+                        {planName(u.plan_id)}
+                        {u.original_plan_id && (
+                          <span className="badge badge-warn" title={`原套餐 ${planName(u.original_plan_id)}，宽限期至 ${fmtDate(u.grace_expires_at)}`}>
+                            已降级
+                          </span>
+                        )}
+                      </td>
+                      <td>{fmtDate(u.expires_at)}</td>
+                      <td>{fmtGB(u.traffic_limit_bytes)}</td>
+                      {/* 30-day usage (ADR-012/025): folded (billable)
+                          bytes in the same window the scanner's quota
+                          check uses — not the raw byte count. */}
+                      <td>
+                        {fmtBytes(u.traffic_30d_bytes ?? 0)}
+                        {userState(u) === 'over' && (
+                          <>
+                            {' '}
+                            <span className="badge badge-bad">已超限</span>
+                          </>
+                        )}
+                      </td>
+                      {renewView && (
+                        <td className="row">
+                          {[30, 60, 90, 365].map((d) => (
+                            <button
+                              key={d}
+                              className="btn btn-ghost btn-sm"
+                              disabled={renewBusy === u.id}
+                              onClick={() => void renewUser(u, d)}
+                            >
+                              +{d} 天
+                            </button>
+                          ))}
+                          <button
+                            className="btn btn-ghost btn-sm"
+                            disabled={renewBusy === u.id}
+                            onClick={() => void resetUserTraffic(u)}
+                          >
+                            重置流量
+                          </button>
+                        </td>
+                      )}
+                      <td className="row">
+                        <button className="btn btn-ghost btn-sm" onClick={() => onSelectUser(u.id)}>
+                          详情 / 订阅
+                        </button>
+                        <button className="btn btn-ghost btn-sm" onClick={() => startEdit(u)}>
+                          编辑
+                        </button>
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => {
+                            setPwUser(u)
+                            setPw('')
+                            setPwErr('')
+                          }}
+                        >
+                          改密码
+                        </button>
+                        {u.status === 'disabled' ? (
+                          <button className="btn btn-sm" onClick={() => enableUser(u)}>
+                            启用
+                          </button>
+                        ) : (
+                          <button className="btn btn-danger btn-sm" onClick={() => disableUser(u)}>
+                            停用
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
       )}
 
       {editing && (

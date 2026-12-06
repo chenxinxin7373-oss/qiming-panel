@@ -1,11 +1,96 @@
+/* Qiming panel styles (ADR-026): every color is a CSS variable so
+ * the dark theme is a variable swap, not a second stylesheet.
+ * [data-theme="dark"] on <html> selects it; the default (no
+ * attribute, or "light") is the light theme. main.tsx applies the
+ * stored / system theme before first paint; App.tsx owns the
+ * toggle. Shared classes for the other UI groups (B group) live
+ * here too: .toolbar, .chip, .stat-grid, .empty, .table-wrap,
+ * .badge-info, .badge-neutral, .skeleton, .th-sort, .card-grid,
+ * .attention-list, .chart-bar. */
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-muted: #f9fafb;
+  --surface-hover: #f3f4f6;
+  --text: #1a1a1a;
+  --muted: #6b7280;
+  --border: #e5e7eb;
+  --border-strong: #d1d5db;
+  --accent: #2563eb;
+  --accent-soft: #dbeafe;
+  --accent-text: #1d4ed8;
+  --btn-bg: #1a1a1a;
+  --btn-text: #ffffff;
+  --danger: #b91c1c;
+  --danger-bg: #fee2e2;
+  --danger-text: #991b1b;
+  --danger-border: #fca5a5;
+  --ok-bg: #dcfce7;
+  --ok-text: #166534;
+  --ok-border: #86efac;
+  --warn-bg: #fef3c7;
+  --warn-text: #92400e;
+  --warn-border: #fcd34d;
+  --warn-soft: #fffbeb;
+  --info-bg: #dbeafe;
+  --info-text: #1e40af;
+  --neutral-bg: #e5e7eb;
+  --neutral-text: #374151;
+  --input-bg: #ffffff;
+  --input-disabled-bg: #f3f4f6;
+  --shadow: 0 1px 3px rgb(0 0 0 / 0.08);
+  --chart-up: #2563eb;
+  --chart-down: #38bdf8;
+  --chart-grid: #e5e7eb;
+}
+[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0f1115;
+  --surface: #171a21;
+  --surface-muted: #1f232d;
+  --surface-hover: #262b37;
+  --text: #e6e8eb;
+  --muted: #9aa3b2;
+  --border: #2a2f3a;
+  --border-strong: #3a4150;
+  --accent: #6ea8fe;
+  --accent-soft: #1e3a5f;
+  --accent-text: #93c5fd;
+  --btn-bg: #e6e8eb;
+  --btn-text: #111827;
+  --danger: #f87171;
+  --danger-bg: #450a0a;
+  --danger-text: #fca5a5;
+  --danger-border: #7f1d1d;
+  --ok-bg: #14532d;
+  --ok-text: #86efac;
+  --ok-border: #166534;
+  --warn-bg: #451a03;
+  --warn-text: #fcd34d;
+  --warn-border: #92400e;
+  --warn-soft: #292524;
+  --info-bg: #172554;
+  --info-text: #93c5fd;
+  --neutral-bg: #2a2f3a;
+  --neutral-text: #cbd5e1;
+  --input-bg: #171a21;
+  --input-disabled-bg: #1f232d;
+  --shadow: 0 1px 3px rgb(0 0 0 / 0.4);
+  --chart-up: #6ea8fe;
+  --chart-down: #38bdf8;
+  --chart-grid: #2a2f3a;
+}
+
 body {
   margin: 0;
-  color: #1a1a1a;
-  background: #f6f7f9;
+  color: var(--text);
+  background: var(--bg);
   font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 a {
-  color: #2563eb;
+  color: var(--accent);
 }
 code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -15,6 +100,118 @@ code {
 .break {
   word-break: break-all;
 }
+.muted {
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+/* --- App shell: fixed sidebar on desktop, drawer on mobile --- */
+.app-shell {
+  display: flex;
+  min-height: 100vh;
+}
+.sidebar {
+  width: 232px;
+  flex-shrink: 0;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  padding: 16px 12px;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+.sidebar-brand {
+  padding: 4px 12px 16px;
+}
+.sidebar-brand h1 {
+  margin: 0 0 4px;
+  font-size: 1.25em;
+}
+.sidebar-brand p {
+  margin: 0;
+}
+.nav-group {
+  margin: 8px 0 4px;
+}
+.nav-group-title {
+  padding: 8px 12px 4px;
+  font-size: 0.8em;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+}
+.nav-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: none;
+  color: var(--text);
+  padding: 9px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 0.95em;
+  font-family: inherit;
+}
+.nav-item:hover {
+  background: var(--surface-hover);
+}
+.nav-item.active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.app-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.app-content {
+  max-width: 1080px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 16px;
+  box-sizing: border-box;
+}
+.topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+.topbar-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.topbar-status .muted {
+  margin: 0;
+}
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.menu-btn {
+  display: none;
+}
+.drawer-overlay {
+  display: none;
+}
+
+/* Narrow centered shell (login / forbidden pages): unchanged. */
 .shell {
   max-width: 1080px;
   margin: 0 auto;
@@ -24,43 +221,31 @@ code {
   max-width: 480px;
   padding-top: 64px;
 }
-.muted {
-  color: #6b7280;
-  font-size: 0.9em;
-}
-.topbar {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 16px;
-}
-.topbar h1 {
-  margin: 0 0 4px;
-  font-size: 1.5em;
-}
-.topbar p {
-  margin: 0;
-}
+
+/* Legacy horizontal nav (kept for compatibility; the sidebar in
+ * App.tsx replaced it as the navigation). */
 .nav {
   display: flex;
   gap: 8px;
   margin: 16px 0;
-  border-bottom: 1px solid #e5e7eb;
+  border-bottom: 1px solid var(--border);
   padding-bottom: 8px;
 }
 .nav-btn {
-  border: 1px solid #d1d5db;
-  background: #fff;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
   padding: 8px 16px;
   border-radius: 6px;
   cursor: pointer;
   font-size: 1em;
 }
 .nav-btn.active {
-  background: #1a1a1a;
-  color: #fff;
-  border-color: #1a1a1a;
+  background: var(--btn-bg);
+  color: var(--btn-text);
+  border-color: var(--btn-bg);
 }
+
 .page-head {
   display: flex;
   justify-content: space-between;
@@ -72,11 +257,12 @@ code {
   margin: 8px 0;
 }
 .card {
-  background: #fff;
-  border: 1px solid #e5e7eb;
+  background: var(--surface);
+  border: 1px solid var(--border);
   border-radius: 8px;
   padding: 16px;
   margin: 16px 0;
+  box-shadow: var(--shadow);
 }
 .field {
   display: block;
@@ -89,7 +275,7 @@ code {
 }
 .field small {
   display: block;
-  color: #6b7280;
+  color: var(--muted);
   margin-top: 4px;
 }
 .field input,
@@ -98,15 +284,16 @@ code {
   width: 100%;
   box-sizing: border-box;
   padding: 8px;
-  border: 1px solid #d1d5db;
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
   font-size: 1em;
   font-family: inherit;
-  background: #fff;
+  background: var(--input-bg);
+  color: var(--text);
 }
 .field input:disabled {
-  background: #f3f4f6;
-  color: #6b7280;
+  background: var(--input-disabled-bg);
+  color: var(--muted);
 }
 .field textarea {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -118,28 +305,30 @@ code {
   gap: 0 16px;
 }
 .btn {
-  border: 1px solid #1a1a1a;
-  background: #1a1a1a;
-  color: #fff;
+  border: 1px solid var(--btn-bg);
+  background: var(--btn-bg);
+  color: var(--btn-text);
   padding: 8px 16px;
   border-radius: 6px;
   cursor: pointer;
   font-size: 0.95em;
   text-decoration: none;
   display: inline-block;
+  font-family: inherit;
 }
 .btn:disabled {
   opacity: 0.6;
   cursor: wait;
 }
 .btn-ghost {
-  background: #fff;
-  color: #1a1a1a;
-  border-color: #d1d5db;
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--border-strong);
 }
 .btn-danger {
-  background: #b91c1c;
-  border-color: #b91c1c;
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
 }
 .btn-sm {
   padding: 4px 10px;
@@ -155,27 +344,28 @@ code {
   background: none;
   border: none;
   padding: 0;
-  color: #2563eb;
+  color: var(--accent);
   cursor: pointer;
   font-size: 1em;
   text-decoration: underline;
+  font-family: inherit;
 }
 .table {
   width: 100%;
   border-collapse: collapse;
-  background: #fff;
+  background: var(--surface);
   margin: 12px 0;
   font-size: 0.95em;
 }
 .table th,
 .table td {
-  border: 1px solid #e5e7eb;
+  border: 1px solid var(--border);
   padding: 8px;
   text-align: left;
   vertical-align: top;
 }
 .table th {
-  background: #f9fafb;
+  background: var(--surface-muted);
 }
 .badge {
   display: inline-block;
@@ -185,21 +375,29 @@ code {
   white-space: nowrap;
 }
 .badge-warn {
-  background: #fef3c7;
-  color: #92400e;
+  background: var(--warn-bg);
+  color: var(--warn-text);
 }
 .badge-ok {
-  background: #dcfce7;
-  color: #166534;
+  background: var(--ok-bg);
+  color: var(--ok-text);
 }
 .badge-bad {
-  background: #fee2e2;
-  color: #991b1b;
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+.badge-info {
+  background: var(--info-bg);
+  color: var(--info-text);
+}
+.badge-neutral {
+  background: var(--neutral-bg);
+  color: var(--neutral-text);
 }
 .err {
-  background: #fee2e2;
-  color: #991b1b;
-  border: 1px solid #fca5a5;
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  border: 1px solid var(--danger-border);
   border-radius: 6px;
   padding: 10px 12px;
   margin: 12px 0;
@@ -209,9 +407,9 @@ code {
   align-items: center;
 }
 .ok {
-  background: #dcfce7;
-  color: #166534;
-  border: 1px solid #86efac;
+  background: var(--ok-bg);
+  color: var(--ok-text);
+  border: 1px solid var(--ok-border);
   border-radius: 6px;
   padding: 10px 12px;
   margin: 12px 0;
@@ -221,8 +419,8 @@ code {
   align-items: center;
 }
 .warn {
-  background: #fffbeb;
-  border: 1px solid #fcd34d;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
   border-radius: 8px;
   padding: 16px;
   margin: 16px 0;
@@ -243,7 +441,7 @@ code {
 }
 .kv dt {
   min-width: 88px;
-  color: #6b7280;
+  color: var(--muted);
 }
 .kv dd {
   margin: 0;
@@ -264,4 +462,250 @@ code {
 }
 .field-check input {
   width: auto;
+}
+
+/* --- Shared classes for the list / table pages (B group) --- */
+
+/* Toolbar: title row + filters above a table or card grid. */
+.toolbar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 12px 0;
+}
+.toolbar-search {
+  flex: 1;
+  min-width: 160px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  font-size: 0.95em;
+  font-family: inherit;
+  background: var(--input-bg);
+  color: var(--text);
+}
+.toolbar-search::placeholder {
+  color: var(--muted);
+}
+
+/* Filter chips (single-select). */
+.chip {
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  padding: 5px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  font-size: 0.9em;
+  font-family: inherit;
+  white-space: nowrap;
+}
+.chip:hover {
+  background: var(--surface-hover);
+}
+.chip.active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+/* Stat cards (overview + probe summary). A <button class="stat-card">
+ * is a navigable card; a <div class="stat-card"> is display-only. */
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin: 16px 0;
+}
+.stat-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+  text-align: left;
+  box-shadow: var(--shadow);
+  font-family: inherit;
+  color: var(--text);
+}
+button.stat-card {
+  cursor: pointer;
+}
+button.stat-card:hover {
+  border-color: var(--accent);
+}
+.stat-value {
+  font-size: 1.6em;
+  font-weight: 700;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+.stat-label {
+  color: var(--muted);
+  font-size: 0.9em;
+  margin-top: 4px;
+}
+
+/* Empty state for a list with no rows. */
+.empty {
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  padding: 32px 16px;
+  margin: 16px 0;
+  text-align: center;
+  color: var(--muted);
+}
+
+/* Horizontal scroll wrapper for wide tables on small screens. */
+.table-wrap {
+  overflow-x: auto;
+  margin: 12px 0;
+}
+.table-wrap .table {
+  margin: 0;
+  min-width: 560px;
+}
+
+/* Loading placeholder: a grey block the size of the content it
+ * stands in for. */
+.skeleton {
+  background: var(--surface-muted);
+  border-radius: 6px;
+  min-height: 1.2em;
+  animation: skeleton-pulse 1.4s ease-in-out infinite;
+}
+@keyframes skeleton-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+/* Sortable table header cell (a <button> inside the <th>). */
+.th-sort {
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+  color: var(--text);
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+}
+.th-sort::after {
+  content: '↕';
+  color: var(--muted);
+  font-size: 0.85em;
+}
+.th-sort.asc::after {
+  content: '↑';
+  color: var(--accent-text);
+}
+.th-sort.desc::after {
+  content: '↓';
+  color: var(--accent-text);
+}
+
+/* Card grid (servers page, probe cards). */
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+  margin: 16px 0;
+}
+.card-grid .card {
+  margin: 0;
+}
+
+/* Attention list (overview "需要注意"). */
+.attention-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.attention-item {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px 4px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  background: none;
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: var(--text);
+}
+.attention-item:last-child {
+  border-bottom: none;
+}
+.attention-item:hover {
+  background: var(--surface-hover);
+}
+.attention-item.warn {
+  border-left: 3px solid var(--warn-border);
+  padding-left: 10px;
+}
+.attention-item.bad {
+  border-left: 3px solid var(--danger);
+  padding-left: 10px;
+}
+
+/* SVG bar chart (overview 7-day traffic): .chart-bar is the up bar,
+ * .chart-bar.down is the down bar. Fill comes from the theme so the
+ * chart stays readable in dark mode. */
+.chart-bar {
+  fill: var(--chart-up);
+}
+.chart-bar.down {
+  fill: var(--chart-down);
+}
+.chart-label {
+  fill: var(--muted);
+  font-size: 11px;
+}
+.chart-grid-line {
+  stroke: var(--chart-grid);
+}
+
+/* --- Mobile: sidebar becomes a slide-in drawer --- */
+@media (max-width: 900px) {
+  .sidebar {
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 30;
+    transform: translateX(-100%);
+    transition: transform 0.2s ease;
+    box-shadow: var(--shadow);
+  }
+  .sidebar.open {
+    transform: translateX(0);
+  }
+  .drawer-overlay {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgb(0 0 0 / 0.5);
+    z-index: 25;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+  }
+  .menu-btn {
+    display: inline-block;
+  }
+  .topbar-status .hide-mobile {
+    display: none;
+  }
 }

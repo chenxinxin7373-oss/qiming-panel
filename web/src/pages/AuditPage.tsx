@@ -108,33 +108,41 @@ export default function AuditPage({ onAuthError }: { onAuthError: () => void }) 
       <ErrorBox msg={err} onClose={() => setErr('')} />
       {loading && <Loading text="加载中…" />}
       {logs.length === 0 && !loading ? (
-        <p className="muted">没有符合条件的审计记录。</p>
+        <div className="empty">没有符合条件的审计记录。换个筛选条件，或等有写操作后再来看。</div>
       ) : (
         <>
-          <table className="table">
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th>操作者</th>
-                <th>操作</th>
-                <th>对象</th>
-                <th>详情</th>
-              </tr>
-            </thead>
-            <tbody>
-              {logs.map((l) => (
-                <tr key={l.id}>
-                  <td>{fmtDate(l.created_at)}</td>
-                  <td>{l.actor_user_id ?? '系统'}</td>
-                  <td>
-                    <code>{l.action}</code>
-                  </td>
-                  <td>{l.target ?? '—'}</td>
-                  <td className="muted">{l.detail ?? '—'}</td>
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>操作者</th>
+                  <th>操作</th>
+                  <th>对象</th>
+                  <th>详情</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {logs.map((l) => (
+                  <tr key={l.id}>
+                    <td>{fmtDate(l.created_at)}</td>
+                    <td>
+                      {l.actor_user_id == null ? (
+                        <span className="badge badge-neutral">系统</span>
+                      ) : (
+                        `#${l.actor_user_id}`
+                      )}
+                    </td>
+                    <td>
+                      <code>{l.action}</code>
+                    </td>
+                    <td>{l.target ?? '—'}</td>
+                    <td className="muted">{l.detail ?? '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
           <div className="row">
             <button className="btn btn-ghost btn-sm" onClick={() => page(-PAGE_SIZE)} disabled={offset === 0}>
               上一页
