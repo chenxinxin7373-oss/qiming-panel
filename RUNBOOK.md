@@ -227,6 +227,9 @@ cat /opt/qiming-panel/agent-xray/config.json
 | 入站一直 pending | Agent 在线但应用失败：看入站 `sync_detail`（失败原因）与 Agent 的 Xray 日志；端口被占、配置校验失败都会回滚并停在 failed |
 | Agent 重启后重复下发 | 不应发生：已应用版本存在 `agent-state.json`；若该文件丢失，hello 报空版本，Master 会把最终状态重发一次（幂等，无害） |
 | 入站/用户流量一直是 0 | 先看入站是否 synced（未下发的入站没有 stats API）；再看 `ss -ltn \| grep 10085`（Master 本机）或 Agent 的 `-stats-api-port` 端口是否在监听；Master 日志搜 `traffic: collect failed`（采集失败原因，切换时只记一次）；Agent 的流量随心跳回传，心跳间隔内才更新 |
+| 计费流量与原始流量对不上 | 计费 =（上行 + 下行）× 套餐方向倍率 × 入站节点倍率（ADR-025），在落库时按当时倍率折算；倍率修改只影响后续增量，历史不重算。用户流量接口同时返回原始值与 `*_billed_bytes`，先对这两个数，再看套餐 `direction_multiplier` 与入站 `billing_multiplier` 当前值 |
+| 用户到期没有降级 | 降级只在 `grace_days > 0` 且配了 `fallback_plan_id` 时触发（默认 0 = 到期直接停用）；已降级过的用户不再二次降级；扫描器 5 分钟一轮，刚到期最多等一轮。看审计 `user.downgraded` / `user.expired` |
+| 续费后用户仍是降级套餐 | 宽限期内续费（PATCH `expires_at` 延到未来）才自动恢复原套餐；宽限期过后恢复不了，手动改 `plan_id`。续费只改到期不清零用量，重置流量是单独的 `POST /users/{id}/reset-traffic` |
 | token 泄露 | 立即吊销重签；每台服务器的 token 独立，泄露一台不影响其他服务器 |
 
 > **安全提醒**：ACME 未开启时 Master 是明文 HTTP，Agent token 以
@@ -318,6 +321,10 @@ curl -s -c cookies.txt -X POST $BASE/api/v1/login \
 curl -s -b cookies.txt -X POST $BASE/api/v1/admin/plans \
   -H 'Content-Type: application/json' \
   -d '{"name":"月卡","traffic_limit_bytes":107374182400,"duration_days":30}'
+
+# 计费字段（ADR-025，都是可选）：direction_multiplier 1=单向 / 2=双向（默认 1）；
+# fallback_plan_id + grace_days 配到期降级（先建降级套餐拿到 id，再 PATCH 月卡加上）。
+# 例：先建 id=2 的“体验版”，再 PATCH 月卡 {"fallback_plan_id":2,"grace_days":7}。
 
 curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users \
   -H 'Content-Type: application/json' \

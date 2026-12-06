@@ -204,7 +204,23 @@ type TrafficStore interface {
 	ListTrafficDailyByUser(ctx context.Context, userID int64, since time.Time) ([]core.TrafficStat, error)
 	// SumTrafficAllUsers returns one total (up+down) per user since
 	// the given date — the users list's 30-day column, in one query.
+	// This is the RAW total, for display; the quota column reads the
+	// billed counterpart below.
 	SumTrafficAllUsers(ctx context.Context, since time.Time) (map[int64]int64, error)
+	// SumBilledTrafficByUser sums one user's folded (billable) bytes
+	// since the given date (ADR-025): this is the quota number — the
+	// scanner, the desired-config filter and the subscription gate
+	// read billed bytes, never the raw up/down sums.
+	SumBilledTrafficByUser(ctx context.Context, userID int64, since time.Time) (int64, error)
+	// SumBilledTrafficAllUsers returns one folded total per user
+	// since the given date — the users list's 30-day column, in one
+	// query (the billed counterpart of SumTrafficAllUsers).
+	SumBilledTrafficAllUsers(ctx context.Context, since time.Time) (map[int64]int64, error)
+	// ResetUserTraffic deletes every traffic_stats row of one user
+	// (ADR-025): the admin "重置流量" action. Inbound totals and
+	// unattributed rows are untouched — only the user's own quota
+	// usage is cleared. It returns how many rows were deleted.
+	ResetUserTraffic(ctx context.Context, userID int64) (int64, error)
 	// RecordInboundTraffic upserts one daily row of an inbound's
 	// whole traffic (ADR-012).
 	RecordInboundTraffic(ctx context.Context, t *core.InboundTrafficStat) error

@@ -83,6 +83,9 @@ interface SimpleForm {
   xhttpPath: string // xhttp only (empty = /xhttp)
   xhttpMode: 'auto' | 'packet-up' | 'stream-up' | 'stream-one' // xhttp only
   xhttpHost: string // xhttp only (empty = none)
+  // Node rate (ADR-025): billed traffic on this inbound is
+  // (up+down) x plan direction rate x this rate. '1' = no markup.
+  billingMultiplier: string
 }
 
 const emptySimpleForm: SimpleForm = {
@@ -99,6 +102,7 @@ const emptySimpleForm: SimpleForm = {
   spiderX: '',
   ssMethod: '2022-blake3-aes-256-gcm',
   ssPassword: '',
+  billingMultiplier: '1',
   trojanSecurity: 'reality',
   vmessNetwork: 'tcp',
   vmessSecurity: '',
@@ -355,7 +359,7 @@ function parseSimpleInbound(ib: Inbound, nodeName: string): SimpleForm | null {
     }
     if (settings && typeof settings !== 'object') return null
     if (settings?.clients && settings.clients.length > 0) return null
-    const base: SimpleForm = { ...emptySimpleForm, port: String(ib.port), name: nodeName, group: ib.group ?? '' }
+    const base: SimpleForm = { ...emptySimpleForm, port: String(ib.port), name: nodeName, group: ib.group ?? '', billingMultiplier: String(ib.billing_multiplier ?? 1) }
     if (ib.protocol === 'shadowsocks') {
       // SS: settings carry method (+ server key for SS2022), the
       // stream is plain TCP. The server key must survive the edit —
@@ -541,9 +545,11 @@ interface InboundForm {
   group: string
   settings: string
   stream: string
+  // Node rate (ADR-025), as above.
+  billingMultiplier: string
 }
 
-const emptyForm: InboundForm = { protocol: 'vless', port: '443', name: '', group: '', settings: DEFAULT_SETTINGS, stream: DEFAULT_STREAM }
+const emptyForm: InboundForm = { protocol: 'vless', port: '443', name: '', group: '', settings: DEFAULT_SETTINGS, stream: DEFAULT_STREAM, billingMultiplier: '1' }
 
 function syncBadge(s: Inbound['sync_status'], detail?: string) {
   if (s === 'pending') return <span className="badge badge-warn">待下发到 Xray</span>
@@ -572,6 +578,8 @@ function isEmptyStopped(ib: Inbound) {
  * the hysteria network, Shadowsocks needs a supported method and
  * plain TCP. */
 function validateForm(f: InboundForm): string | null {
+  const mult = Number(f.billingMultiplier)
+  if (Number.isNaN(mult) || mult < 0.1 || mult > 100) return '节点倍率必须是 0.1–100 的数字'
   const port = Number(f.port)
   if (!Number.isInteger(port) || port < 1 || port > 65535) return '端口必须是 1–65535 的整数'
   if (f.protocol !== 'vless' && f.protocol !== 'trojan' && f.protocol !== 'shadowsocks' && f.protocol !== 'vmess' && f.protocol !== 'hysteria2' && f.protocol !== 'socks5') {
@@ -931,6 +939,18 @@ function SimpleInboundFields(props: {
           maxLength={64}
         />
         <small>自由填写的分组标签；入站列表和探针页可以按分组筛选。改分组不触发下发。</small>
+      </label>
+      <label className="field">
+        <span>节点倍率（0.1–100）</span>
+        <input
+          type="number"
+          min={0.1}
+          max={100}
+          step="any"
+          value={f.billingMultiplier}
+          onChange={(e) => setF({ ...f, billingMultiplier: e.target.value })}
+        />
+        <small>计费流量 =（上行 + 下行）× 套餐方向倍率 × 此倍率。改倍率只影响之后产生的流量，不重算历史，也不触发下发。</small>
       </label>
       {isSS && (
         <label className="field">
@@ -1378,6 +1398,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         group: form.group.trim(),
         settings: JSON.parse(form.settings),
         stream_settings: JSON.parse(form.stream),
+        billing_multiplier: Number(form.billingMultiplier),
       })
       setShowCreate(false)
       setForm(emptyForm)
@@ -1412,6 +1433,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         port,
         name: simpleForm.name.trim() || undefined,
         group: simpleForm.group.trim(),
+        billing_multiplier: Number(simpleForm.billingMultiplier),
       }
       if (simpleForm.protocol === 'shadowsocks') {
         body.method = simpleForm.ssMethod
@@ -1513,6 +1535,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         group: ib.group ?? '',
         settings: JSON.stringify(JSON.parse(ib.settings), null, 2),
         stream: JSON.stringify(JSON.parse(ib.stream_settings), null, 2),
+        billingMultiplier: String(ib.billing_multiplier ?? 1),
       })
     }
   }
@@ -1531,6 +1554,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         group: editForm.group.trim(),
         settings: JSON.parse(editForm.settings),
         stream_settings: JSON.parse(editForm.stream),
+        billing_multiplier: Number(editForm.billingMultiplier),
       })
       setEditing(null)
       setNotice(`入站已更新：config_version=${updated.config_version}，正在自动下发到 Xray，状态会自动刷新。`)
@@ -1548,6 +1572,8 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
     if (!editing) return
     const port = Number(editSimpleForm.port)
     if (!Number.isInteger(port) || port < 1 || port > 65535) return setEditErr('端口必须是 1–65535 的整数')
+    const mult = Number(editSimpleForm.billingMultiplier)
+    if (Number.isNaN(mult) || mult < 0.1 || mult > 100) return setEditErr('节点倍率必须是 0.1–100 的数字')
     if (simpleIsReality(editSimpleForm)) {
       const host = simpleDestHost(editSimpleForm)
       if (!host) return setEditErr('REALITY 域名必填')
@@ -1564,6 +1590,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         group: editSimpleForm.group.trim(),
         settings: JSON.parse(buildSimpleSettings(editSimpleForm)),
         stream_settings: JSON.parse(buildSimpleStream(editSimpleForm)),
+        billing_multiplier: Number(editSimpleForm.billingMultiplier),
       })
       setEditing(null)
       setNotice(`入站已更新：config_version=${updated.config_version}，正在自动下发到 Xray，状态会自动刷新。`)
@@ -1823,6 +1850,18 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         <small>自由填写的分组标签；改分组不触发下发。</small>
       </label>
       <label className="field">
+        <span>节点倍率（0.1–100）</span>
+        <input
+          type="number"
+          min={0.1}
+          max={100}
+          step="any"
+          value={f.billingMultiplier}
+          onChange={(e) => setF({ ...f, billingMultiplier: e.target.value })}
+        />
+        <small>计费流量 =（上行 + 下行）× 套餐方向倍率 × 此倍率。改倍率只影响之后产生的流量，不重算历史，也不触发下发。</small>
+      </label>
+      <label className="field">
         <span>settings（JSON）*</span>
         <textarea rows={4} value={f.settings} onChange={(e) => setF({ ...f, settings: e.target.value })} spellCheck={false} />
       </label>
@@ -2060,6 +2099,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
               <th title="拖动调整顺序">⋮⋮</th>
               <th>节点 / 端口</th>
               <th>协议</th>
+              <th>节点倍率</th>
               <th>分组</th>
               <th>客户端</th>
               <th>流量（今日 / 累计）</th>
@@ -2143,6 +2183,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
                     <span className="muted">:{ib.port}</span>
                   </td>
                   <td>{ib.protocol}</td>
+                  <td>×{ib.billing_multiplier ?? 1}</td>
                   <td>{ib.group ? ib.group : <span className="muted">未分组</span>}</td>
                   <td>{ib.client_count ?? '—'}</td>
                   <td>

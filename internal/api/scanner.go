@@ -51,9 +51,65 @@ type scanResult struct {
 	Restored   int
 	OverLimit  int
 	UnderLimit int
+	Downgraded int
 }
 
-func (r scanResult) changed() int { return r.Expired + r.Restored + r.OverLimit + r.UnderLimit }
+func (r scanResult) changed() int {
+	return r.Expired + r.Restored + r.OverLimit + r.UnderLimit + r.Downgraded
+}
+
+// downgradeUser switches an expired user to its plan's fallback plan
+// (ADR-025) instead of stopping service. It returns false (no error)
+// when no downgrade applies: no plan, no fallback configured, the
+// fallback is missing or is the plan itself, the grace period is 0
+// (no grace: expiry stops service directly), or the user is already
+// downgraded (a fallback plan's own expiry never downgrades again —
+// the original plan is kept, not overwritten).
+//
+// The switch itself: the original plan id is saved (a renewal inside
+// the grace period restores it — see handlePatchUser), the quota and
+// expiry are re-based on the fallback plan (expiry = now + fallback
+// duration; 0 duration = no expiry), the grace deadline is fixed
+// once at downgrade time, and the status stays active. The grants
+// are NOT re-issued: the client UUID / password are unchanged, so
+// subscriptions keep working — the "re-issue" is the config re-apply
+// the caller triggers (markUserInboundsPending), which rebuilds the
+// desired config with the new quota.
+func (s *Server) downgradeUser(ctx context.Context, u *core.User, now time.Time) (bool, error) {
+	if u.OriginalPlanID != nil || u.PlanID == nil {
+		return false, nil
+	}
+	plan, err := s.Store.GetPlanByID(ctx, *u.PlanID)
+	if err != nil || plan == nil {
+		return false, nil
+	}
+	if plan.FallbackPlanID == nil || plan.GraceDays <= 0 {
+		return false, nil
+	}
+	fallback, err := s.Store.GetPlanByID(ctx, *plan.FallbackPlanID)
+	if err != nil || fallback == nil || fallback.ID == plan.ID {
+		return false, nil
+	}
+	orig := *u.PlanID
+	u.OriginalPlanID = &orig
+	u.PlanID = &fallback.ID
+	u.TrafficLimitBytes = fallback.TrafficLimitBytes
+	if fallback.DurationDays > 0 {
+		exp := now.AddDate(0, 0, fallback.DurationDays)
+		u.ExpiresAt = &exp
+	} else {
+		u.ExpiresAt = nil
+	}
+	u.DowngradedAt = &now
+	graceUntil := now.AddDate(0, 0, plan.GraceDays)
+	u.GraceExpiresAt = &graceUntil
+	if err := s.Store.UpdateUser(ctx, u); err != nil {
+		return false, err
+	}
+	s.appendScanAudit(ctx, "user.downgraded", u.Username,
+		fmt.Sprintf("scanner: plan %s expired, downgraded to %s (grace until %s)", plan.Name, fallback.Name, graceUntil.Format(time.RFC3339)))
+	return true, nil
+}
 
 // autoApplyEnabled reports whether automatic triggers are on. The
 // scanner uses it to decide whether a status change may push an
@@ -159,17 +215,57 @@ func (s *Server) ScanUserStatuses(ctx context.Context) (scanResult, error) {
 			s.scannerMu.Unlock()
 			continue
 		}
-		up, down, err := s.Store.SumTrafficByUser(ctx, u.ID, now.AddDate(0, 0, -30))
+		// Quota on folded (billable) bytes (ADR-025): the raw sums
+		// are display only — a 2x node must cut at half the raw
+		// traffic, and a 0.1x node at ten times it.
+		billed, err := s.Store.SumBilledTrafficByUser(ctx, u.ID, now.AddDate(0, 0, -30))
 		if err != nil {
 			return res, err
 		}
 		expired := core.IsExpired(*u, now)
-		overLimit := core.IsOverLimit(*u, up, down)
+		overLimit := core.IsOverLimitBilled(*u, billed)
 		res.Scanned++
-		// Expiry persists as status (active <-> expired).
+		// Expiry persists as status (active <-> expired), with the
+		// downgrade detour (ADR-025) in between:
+		// - A downgraded user whose grace deadline passed finally
+		//   expires: the grace deadline is the only thing that ends
+		//   a downgrade (the fallback expiry is re-based at
+		//   downgrade time, so IsExpired alone cannot end it).
+		// - An active user whose package expired downgrades first
+		//   when its plan names a fallback with a grace period;
+		//   only when no downgrade applies does it expire.
 		switch {
-		case u.Status == core.StatusActive && expired:
+		case u.Status == core.StatusActive && u.DowngradedAt != nil && u.GraceExpiresAt != nil && now.After(*u.GraceExpiresAt):
+			deadline := *u.GraceExpiresAt
 			u.Status = core.StatusExpired
+			u.OriginalPlanID = nil
+			u.DowngradedAt = nil
+			u.GraceExpiresAt = nil
+			if err := s.Store.UpdateUser(ctx, u); err != nil {
+				return res, err
+			}
+			s.appendScanAudit(ctx, "user.expired", u.Username,
+				fmt.Sprintf("scanner: grace period ended %s, downgrade over", deadline.Format(time.RFC3339)))
+			res.Expired++
+			if autoApply {
+				s.markUserInboundsPending(ctx, u.ID)
+			}
+		case u.Status == core.StatusActive && expired:
+			downgraded, err := s.downgradeUser(ctx, u, now)
+			if err != nil {
+				return res, err
+			}
+			if downgraded {
+				res.Downgraded++
+				if autoApply {
+					s.markUserInboundsPending(ctx, u.ID)
+				}
+				break
+			}
+			u.Status = core.StatusExpired
+			u.OriginalPlanID = nil
+			u.DowngradedAt = nil
+			u.GraceExpiresAt = nil
 			if err := s.Store.UpdateUser(ctx, u); err != nil {
 				return res, err
 			}
@@ -207,7 +303,7 @@ func (s *Server) ScanUserStatuses(ctx context.Context) (scanResult, error) {
 			switch {
 			case overLimit && !cut:
 				s.appendScanAudit(ctx, "user.over_limit", u.Username,
-					fmt.Sprintf("scanner: traffic %d bytes over limit %d bytes (30d)", up+down, u.TrafficLimitBytes))
+					fmt.Sprintf("scanner: billed traffic %d bytes over limit %d bytes (30d)", billed, u.TrafficLimitBytes))
 				res.OverLimit++
 				if autoApply {
 					s.markUserInboundsPending(ctx, u.ID)
@@ -227,8 +323,8 @@ func (s *Server) ScanUserStatuses(ctx context.Context) (scanResult, error) {
 		}
 	}
 	if res.changed() > 0 {
-		log.Printf("scanner: scanned %d users, expired=%d restored=%d over_limit=%d under_limit=%d",
-			res.Scanned, res.Expired, res.Restored, res.OverLimit, res.UnderLimit)
+		log.Printf("scanner: scanned %d users, expired=%d restored=%d over_limit=%d under_limit=%d downgraded=%d",
+			res.Scanned, res.Expired, res.Restored, res.OverLimit, res.UnderLimit, res.Downgraded)
 	}
 	return res, nil
 }

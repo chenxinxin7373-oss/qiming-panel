@@ -190,7 +190,7 @@ func TestScannerOverLimitAndRecovery(t *testing.T) {
 	// byte today so the 30-day aggregate trips it.
 	if err := st.RecordTraffic(ctx, &core.TrafficStat{
 		UserID: bob.ID, NodeID: nodes[0].ID, Date: time.Now().Format("2006-01-02"),
-		UpBytes: 107374182400 + 1,
+		UpBytes: 107374182400 + 1, BilledBytes: 107374182400 + 1, // default rates
 	}); err != nil {
 		t.Fatalf("RecordTraffic: %v", err)
 	}

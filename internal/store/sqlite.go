@@ -196,9 +196,10 @@ func (s *SQLiteStore) widenInboundProtocolCheck(ctx context.Context, version, ta
 	    sync_detail     TEXT NOT NULL DEFAULT '',
 	    group_name      TEXT NOT NULL DEFAULT '',
 	    sort            INTEGER NOT NULL DEFAULT 0,
+	    billing_multiplier REAL NOT NULL DEFAULT 1,
 	    UNIQUE (server_id, port)
 	)`
-	cols := "id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,created_at,updated_at,enabled,sync_detail,group_name,sort"
+	cols := "id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,created_at,updated_at,enabled,sync_detail,group_name,sort,billing_multiplier"
 	steps := []string{
 		create,
 		`INSERT INTO inbounds_new (` + cols + `) SELECT ` + cols + ` FROM inbounds`,
@@ -420,10 +421,10 @@ func (s *SQLiteStore) widenOutboundKindCheck(ctx context.Context, version, targe
 
 func (s *SQLiteStore) CreateUser(ctx context.Context, u *core.User) error {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO users (username,password_hash,role,status,plan_id,expires_at,traffic_limit_bytes,traffic_reset_day)
-		 VALUES (?,?,?,?,?,?,?,?)`,
+		`INSERT INTO users (username,password_hash,role,status,plan_id,expires_at,traffic_limit_bytes,traffic_reset_day,original_plan_id,downgraded_at,grace_expires_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
 		u.Username, u.PasswordHash, u.Role, u.Status, nullInt64(u.PlanID), nullTime(u.ExpiresAt),
-		u.TrafficLimitBytes, u.TrafficResetDay)
+		u.TrafficLimitBytes, u.TrafficResetDay, nullInt64(u.OriginalPlanID), nullTime(u.DowngradedAt), nullTime(u.GraceExpiresAt))
 	if err != nil {
 		return err
 	}
@@ -438,11 +439,12 @@ func (s *SQLiteStore) CreateUser(ctx context.Context, u *core.User) error {
 
 func scanUser(row *sql.Row) (*core.User, error) {
 	var u core.User
-	var planID sql.NullInt64
-	var expires, totpEnabledAt sql.NullTime
+	var planID, origPlanID sql.NullInt64
+	var expires, totpEnabledAt, downgradedAt, graceExpiresAt sql.NullTime
 	var totpEnabled int
 	err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.Status,
 		&planID, &expires, &u.TrafficLimitBytes, &u.TrafficResetDay,
+		&origPlanID, &downgradedAt, &graceExpiresAt,
 		&u.TOTPSecretEnc, &u.TOTPPendingSecretEnc, &totpEnabled, &totpEnabledAt,
 		&u.CreatedAt, &u.UpdatedAt)
 	if err != nil {
@@ -450,12 +452,15 @@ func scanUser(row *sql.Row) (*core.User, error) {
 	}
 	u.PlanID = ptrInt64(planID)
 	u.ExpiresAt = ptrTime(expires)
+	u.OriginalPlanID = ptrInt64(origPlanID)
+	u.DowngradedAt = ptrTime(downgradedAt)
+	u.GraceExpiresAt = ptrTime(graceExpiresAt)
 	u.TOTPEnabled = totpEnabled != 0
 	u.TOTPEnabledAt = ptrTime(totpEnabledAt)
 	return &u, nil
 }
 
-const userCols = `id,username,password_hash,role,status,plan_id,expires_at,traffic_limit_bytes,traffic_reset_day,totp_secret_enc,totp_pending_secret_enc,totp_enabled,totp_enabled_at,created_at,updated_at`
+const userCols = `id,username,password_hash,role,status,plan_id,expires_at,traffic_limit_bytes,traffic_reset_day,original_plan_id,downgraded_at,grace_expires_at,totp_secret_enc,totp_pending_secret_enc,totp_enabled,totp_enabled_at,created_at,updated_at`
 
 func (s *SQLiteStore) GetUserByID(ctx context.Context, id int64) (*core.User, error) {
 	return scanUser(s.db.QueryRowContext(ctx,
@@ -477,17 +482,21 @@ func (s *SQLiteStore) ListUsers(ctx context.Context) ([]core.User, error) {
 	out := []core.User{}
 	for rows.Next() {
 		var u core.User
-		var planID sql.NullInt64
-		var expires, totpEnabledAt sql.NullTime
+		var planID, origPlanID sql.NullInt64
+		var expires, totpEnabledAt, downgradedAt, graceExpiresAt sql.NullTime
 		var totpEnabled int
 		if err := rows.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.Status,
 			&planID, &expires, &u.TrafficLimitBytes, &u.TrafficResetDay,
+			&origPlanID, &downgradedAt, &graceExpiresAt,
 			&u.TOTPSecretEnc, &u.TOTPPendingSecretEnc, &totpEnabled, &totpEnabledAt,
 			&u.CreatedAt, &u.UpdatedAt); err != nil {
 			return nil, err
 		}
 		u.PlanID = ptrInt64(planID)
 		u.ExpiresAt = ptrTime(expires)
+		u.OriginalPlanID = ptrInt64(origPlanID)
+		u.DowngradedAt = ptrTime(downgradedAt)
+		u.GraceExpiresAt = ptrTime(graceExpiresAt)
 		u.TOTPEnabled = totpEnabled != 0
 		u.TOTPEnabledAt = ptrTime(totpEnabledAt)
 		out = append(out, u)
@@ -497,9 +506,9 @@ func (s *SQLiteStore) ListUsers(ctx context.Context) ([]core.User, error) {
 
 func (s *SQLiteStore) UpdateUser(ctx context.Context, u *core.User) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE users SET username=?,password_hash=?,role=?,status=?,plan_id=?,expires_at=?,traffic_limit_bytes=?,traffic_reset_day=?,totp_secret_enc=?,totp_pending_secret_enc=?,totp_enabled=?,totp_enabled_at=?,updated_at=datetime('now') WHERE id=?`,
+		`UPDATE users SET username=?,password_hash=?,role=?,status=?,plan_id=?,expires_at=?,traffic_limit_bytes=?,traffic_reset_day=?,original_plan_id=?,downgraded_at=?,grace_expires_at=?,totp_secret_enc=?,totp_pending_secret_enc=?,totp_enabled=?,totp_enabled_at=?,updated_at=datetime('now') WHERE id=?`,
 		u.Username, u.PasswordHash, u.Role, u.Status, nullInt64(u.PlanID), nullTime(u.ExpiresAt),
-		u.TrafficLimitBytes, u.TrafficResetDay, u.TOTPSecretEnc, u.TOTPPendingSecretEnc,
+		u.TrafficLimitBytes, u.TrafficResetDay, nullInt64(u.OriginalPlanID), nullTime(u.DowngradedAt), nullTime(u.GraceExpiresAt), u.TOTPSecretEnc, u.TOTPPendingSecretEnc,
 		boolToInt(u.TOTPEnabled), nullTime(u.TOTPEnabledAt), u.ID)
 	return err
 }
@@ -513,9 +522,13 @@ func (s *SQLiteStore) CountAdmins(ctx context.Context) (int, error) {
 // --- plans ---
 
 func (s *SQLiteStore) CreatePlan(ctx context.Context, p *core.Plan) error {
+	// A 0 direction rate means "unset" (pre-021 callers): fold as 1.
+	if p.DirectionMultiplier == 0 {
+		p.DirectionMultiplier = 1
+	}
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO plans (name,traffic_limit_bytes,duration_days,node_group_id,price_note) VALUES (?,?,?,?,?)`,
-		p.Name, p.TrafficLimitBytes, p.DurationDays, nullInt64(p.NodeGroupID), p.PriceNote)
+		`INSERT INTO plans (name,traffic_limit_bytes,duration_days,node_group_id,price_note,direction_multiplier,fallback_plan_id,grace_days) VALUES (?,?,?,?,?,?,?,?)`,
+		p.Name, p.TrafficLimitBytes, p.DurationDays, nullInt64(p.NodeGroupID), p.PriceNote, p.DirectionMultiplier, nullInt64(p.FallbackPlanID), p.GraceDays)
 	if err != nil {
 		return err
 	}
@@ -528,20 +541,21 @@ func (s *SQLiteStore) CreatePlan(ctx context.Context, p *core.Plan) error {
 
 func (s *SQLiteStore) GetPlanByID(ctx context.Context, id int64) (*core.Plan, error) {
 	var p core.Plan
-	var gid sql.NullInt64
+	var gid, fallbackID sql.NullInt64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id,name,traffic_limit_bytes,duration_days,node_group_id,price_note,created_at,updated_at FROM plans WHERE id=?`, id).
-		Scan(&p.ID, &p.Name, &p.TrafficLimitBytes, &p.DurationDays, &gid, &p.PriceNote, &p.CreatedAt, &p.UpdatedAt)
+		`SELECT id,name,traffic_limit_bytes,duration_days,node_group_id,price_note,direction_multiplier,fallback_plan_id,grace_days,created_at,updated_at FROM plans WHERE id=?`, id).
+		Scan(&p.ID, &p.Name, &p.TrafficLimitBytes, &p.DurationDays, &gid, &p.PriceNote, &p.DirectionMultiplier, &fallbackID, &p.GraceDays, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
 	p.NodeGroupID = ptrInt64(gid)
+	p.FallbackPlanID = ptrInt64(fallbackID)
 	return &p, nil
 }
 
 func (s *SQLiteStore) ListPlans(ctx context.Context) ([]core.Plan, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,name,traffic_limit_bytes,duration_days,node_group_id,price_note,created_at,updated_at FROM plans ORDER BY id`)
+		`SELECT id,name,traffic_limit_bytes,duration_days,node_group_id,price_note,direction_multiplier,fallback_plan_id,grace_days,created_at,updated_at FROM plans ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -549,11 +563,12 @@ func (s *SQLiteStore) ListPlans(ctx context.Context) ([]core.Plan, error) {
 	out := []core.Plan{}
 	for rows.Next() {
 		var p core.Plan
-		var gid sql.NullInt64
-		if err := rows.Scan(&p.ID, &p.Name, &p.TrafficLimitBytes, &p.DurationDays, &gid, &p.PriceNote, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		var gid, fallbackID sql.NullInt64
+		if err := rows.Scan(&p.ID, &p.Name, &p.TrafficLimitBytes, &p.DurationDays, &gid, &p.PriceNote, &p.DirectionMultiplier, &fallbackID, &p.GraceDays, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		p.NodeGroupID = ptrInt64(gid)
+		p.FallbackPlanID = ptrInt64(fallbackID)
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -561,8 +576,8 @@ func (s *SQLiteStore) ListPlans(ctx context.Context) ([]core.Plan, error) {
 
 func (s *SQLiteStore) UpdatePlan(ctx context.Context, p *core.Plan) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE plans SET name=?,traffic_limit_bytes=?,duration_days=?,node_group_id=?,price_note=?,updated_at=datetime('now') WHERE id=?`,
-		p.Name, p.TrafficLimitBytes, p.DurationDays, nullInt64(p.NodeGroupID), p.PriceNote, p.ID)
+		`UPDATE plans SET name=?,traffic_limit_bytes=?,duration_days=?,node_group_id=?,price_note=?,direction_multiplier=?,fallback_plan_id=?,grace_days=?,updated_at=datetime('now') WHERE id=?`,
+		p.Name, p.TrafficLimitBytes, p.DurationDays, nullInt64(p.NodeGroupID), p.PriceNote, p.DirectionMultiplier, nullInt64(p.FallbackPlanID), p.GraceDays, p.ID)
 	return err
 }
 
@@ -690,9 +705,13 @@ func (s *SQLiteStore) DeleteServer(ctx context.Context, id int64) error {
 // --- inbounds ---
 
 func (s *SQLiteStore) CreateInbound(ctx context.Context, in *core.Inbound) error {
+	// A 0 node rate means "unset" (pre-021 callers): fold as 1.0.
+	if in.BillingMultiplier == 0 {
+		in.BillingMultiplier = 1
+	}
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO inbounds (server_id,protocol,port,settings,stream_settings,config_version,sync_status,enabled,group_name,sort) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, boolToInt(in.Enabled), in.Group, in.Sort)
+		`INSERT INTO inbounds (server_id,protocol,port,settings,stream_settings,config_version,sync_status,enabled,group_name,sort,billing_multiplier) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, boolToInt(in.Enabled), in.Group, in.Sort, in.BillingMultiplier)
 	if err != nil {
 		return err
 	}
@@ -705,14 +724,17 @@ func (s *SQLiteStore) CreateInbound(ctx context.Context, in *core.Inbound) error
 // one transaction: a failed node insert must not leave a bare inbound
 // behind, and a failed inbound insert must not leave a bare node.
 func (s *SQLiteStore) CreateInboundWithNode(ctx context.Context, in *core.Inbound, n *core.Node) error {
+	if in.BillingMultiplier == 0 {
+		in.BillingMultiplier = 1
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO inbounds (server_id,protocol,port,settings,stream_settings,config_version,sync_status,enabled,group_name,sort) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, boolToInt(in.Enabled), in.Group, in.Sort)
+		`INSERT INTO inbounds (server_id,protocol,port,settings,stream_settings,config_version,sync_status,enabled,group_name,sort,billing_multiplier) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, boolToInt(in.Enabled), in.Group, in.Sort, in.BillingMultiplier)
 	if err != nil {
 		return err
 	}
@@ -744,8 +766,8 @@ func (s *SQLiteStore) GetInboundByID(ctx context.Context, id int64) (*core.Inbou
 	var enabled int
 	var detail string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,sync_detail,enabled,group_name,sort,created_at,updated_at FROM inbounds WHERE id=?`, id).
-		Scan(&in.ID, &in.ServerID, &in.Protocol, &in.Port, &in.Settings, &in.StreamSettings, &in.ConfigVersion, &in.SyncStatus, &detail, &enabled, &in.Group, &in.Sort, &in.CreatedAt, &in.UpdatedAt)
+		`SELECT id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,sync_detail,enabled,group_name,sort,billing_multiplier,created_at,updated_at FROM inbounds WHERE id=?`, id).
+		Scan(&in.ID, &in.ServerID, &in.Protocol, &in.Port, &in.Settings, &in.StreamSettings, &in.ConfigVersion, &in.SyncStatus, &detail, &enabled, &in.Group, &in.Sort, &in.BillingMultiplier, &in.CreatedAt, &in.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -756,7 +778,7 @@ func (s *SQLiteStore) GetInboundByID(ctx context.Context, id int64) (*core.Inbou
 
 func (s *SQLiteStore) ListInboundsByServer(ctx context.Context, serverID int64) ([]core.Inbound, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,sync_detail,enabled,group_name,sort,created_at,updated_at FROM inbounds WHERE server_id=? ORDER BY sort, id`, serverID)
+		`SELECT id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,sync_detail,enabled,group_name,sort,billing_multiplier,created_at,updated_at FROM inbounds WHERE server_id=? ORDER BY sort, id`, serverID)
 	if err != nil {
 		return nil, err
 	}
@@ -766,7 +788,7 @@ func (s *SQLiteStore) ListInboundsByServer(ctx context.Context, serverID int64) 
 		var in core.Inbound
 		var enabled int
 		var detail string
-		if err := rows.Scan(&in.ID, &in.ServerID, &in.Protocol, &in.Port, &in.Settings, &in.StreamSettings, &in.ConfigVersion, &in.SyncStatus, &detail, &enabled, &in.Group, &in.Sort, &in.CreatedAt, &in.UpdatedAt); err != nil {
+		if err := rows.Scan(&in.ID, &in.ServerID, &in.Protocol, &in.Port, &in.Settings, &in.StreamSettings, &in.ConfigVersion, &in.SyncStatus, &detail, &enabled, &in.Group, &in.Sort, &in.BillingMultiplier, &in.CreatedAt, &in.UpdatedAt); err != nil {
 			return nil, err
 		}
 		in.SyncDetail = detail
@@ -840,8 +862,8 @@ func (s *SQLiteStore) UpdateInboundSorts(ctx context.Context, serverID int64, id
 
 func (s *SQLiteStore) UpdateInbound(ctx context.Context, in *core.Inbound) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE inbounds SET server_id=?,protocol=?,port=?,settings=?,stream_settings=?,config_version=?,sync_status=?,sync_detail=?,enabled=?,group_name=?,sort=?,updated_at=datetime('now') WHERE id=?`,
-		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, in.SyncDetail, boolToInt(in.Enabled), in.Group, in.Sort, in.ID)
+		`UPDATE inbounds SET server_id=?,protocol=?,port=?,settings=?,stream_settings=?,config_version=?,sync_status=?,sync_detail=?,enabled=?,group_name=?,sort=?,billing_multiplier=?,updated_at=datetime('now') WHERE id=?`,
+		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, in.SyncDetail, boolToInt(in.Enabled), in.Group, in.Sort, in.BillingMultiplier, in.ID)
 	return err
 }
 
@@ -1105,11 +1127,12 @@ func (s *SQLiteStore) MoveClientsToInbound(ctx context.Context, fromInboundID, t
 
 func (s *SQLiteStore) RecordTraffic(ctx context.Context, t *core.TrafficStat) error {
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO traffic_stats (user_id,node_id,date,up_bytes,down_bytes) VALUES (?,?,?,?,?)
+		`INSERT INTO traffic_stats (user_id,node_id,date,up_bytes,down_bytes,billed_bytes) VALUES (?,?,?,?,?,?)
 		 ON CONFLICT(user_id,node_id,date) DO UPDATE SET
 		 up_bytes=up_bytes+excluded.up_bytes, down_bytes=down_bytes+excluded.down_bytes,
+		 billed_bytes=billed_bytes+excluded.billed_bytes,
 		 updated_at=datetime('now')`,
-		t.UserID, t.NodeID, t.Date, t.UpBytes, t.DownBytes)
+		t.UserID, t.NodeID, t.Date, t.UpBytes, t.DownBytes, t.BilledBytes)
 	return err
 }
 
@@ -1126,7 +1149,7 @@ func (s *SQLiteStore) SumTrafficByUser(ctx context.Context, userID int64, since 
 
 func (s *SQLiteStore) ListTrafficDailyByUser(ctx context.Context, userID int64, since time.Time) ([]core.TrafficStat, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,user_id,node_id,date,up_bytes,down_bytes,created_at,updated_at FROM traffic_stats
+		`SELECT id,user_id,node_id,date,up_bytes,down_bytes,billed_bytes,created_at,updated_at FROM traffic_stats
 		 WHERE user_id=? AND date>=? ORDER BY date`, userID, since.Format("2006-01-02"))
 	if err != nil {
 		return nil, err
@@ -1135,12 +1158,57 @@ func (s *SQLiteStore) ListTrafficDailyByUser(ctx context.Context, userID int64, 
 	out := []core.TrafficStat{}
 	for rows.Next() {
 		var t core.TrafficStat
-		if err := rows.Scan(&t.ID, &t.UserID, &t.NodeID, &t.Date, &t.UpBytes, &t.DownBytes, &t.CreatedAt, &t.UpdatedAt); err != nil {
+		if err := rows.Scan(&t.ID, &t.UserID, &t.NodeID, &t.Date, &t.UpBytes, &t.DownBytes, &t.BilledBytes, &t.CreatedAt, &t.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// SumBilledTrafficByUser sums one user's folded bytes since the given
+// date (ADR-025) — the quota number.
+func (s *SQLiteStore) SumBilledTrafficByUser(ctx context.Context, userID int64, since time.Time) (int64, error) {
+	var total sql.NullInt64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT SUM(billed_bytes) FROM traffic_stats WHERE user_id=? AND date>=?`,
+		userID, since.Format("2006-01-02")).Scan(&total)
+	if err != nil {
+		return 0, err
+	}
+	return total.Int64, nil
+}
+
+// SumBilledTrafficAllUsers returns one folded total per user since
+// the given date (ADR-025) — the users list's 30-day column.
+func (s *SQLiteStore) SumBilledTrafficAllUsers(ctx context.Context, since time.Time) (map[int64]int64, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT user_id, SUM(billed_bytes) FROM traffic_stats WHERE date>=? GROUP BY user_id`,
+		since.Format("2006-01-02"))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]int64{}
+	for rows.Next() {
+		var userID, total int64
+		if err := rows.Scan(&userID, &total); err != nil {
+			return nil, err
+		}
+		out[userID] = total
+	}
+	return out, rows.Err()
+}
+
+// ResetUserTraffic deletes every traffic_stats row of one user
+// (ADR-025): the admin "重置流量" action. It returns how many rows
+// were deleted. Inbound totals and unattributed rows are untouched.
+func (s *SQLiteStore) ResetUserTraffic(ctx context.Context, userID int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM traffic_stats WHERE user_id=?`, userID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (s *SQLiteStore) SumTrafficAllUsers(ctx context.Context, since time.Time) (map[int64]int64, error) {

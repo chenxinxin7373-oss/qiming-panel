@@ -4,6 +4,8 @@
 #      API 段）→ 真实 Xray 客户端握手、经隧道取回真实公网页面 → 采集器
 #      在流量接口上露出增长 → 扫描器用真实流量判定超限（1000 字节上限）
 #      → 期望配置剔除该用户、订阅变空。
+# 计费（ADR-025）：套餐方向倍率 2，真实握手的计费流量 = 2 × 原始流量；
+# 第 10 步做倍率 API 与重置流量往返，第 11 步做到期降级全流程。
 # 用法：./scripts/e2e-traffic.sh
 # 临时端口：面板 12997 / 入站 24453 / stats API 10087 / 客户端 socks 11104。
 # 临时数据目录 /tmp/qiming-e2e-traffic。
@@ -79,7 +81,7 @@ curl -fsS -c "$E2E/cookies.txt" -X POST "$BASE/api/v1/login" \
   -d '{"username":"admin","password":"AdminPass123"}' | python3 -m json.tool
 curl -fsS -b "$E2E/cookies.txt" -X POST "$BASE/api/v1/admin/plans" \
   -H 'Content-Type: application/json' \
-  -d '{"name":"月卡","traffic_limit_bytes":107374182400,"duration_days":30}' | python3 -m json.tool
+  -d '{"name":"月卡","traffic_limit_bytes":107374182400,"duration_days":30,"direction_multiplier":2}' | python3 -m json.tool
 curl -fsS -b "$E2E/cookies.txt" -X POST "$BASE/api/v1/admin/users" \
   -H 'Content-Type: application/json' \
   -d '{"username":"alice","password":"AlicePass123","role":"user","plan_id":1,"expires_at":"2030-01-01T00:00:00Z","traffic_limit_bytes":30}' | python3 -m json.tool
@@ -231,6 +233,23 @@ for i in $(seq 1 60); do
 done
 [ "$TOTAL" -gt 0 ] || fail "user traffic still 0 after 60s (collector did not record the handshake traffic)"
 echo "user traffic window total: $TOTAL bytes after ~${i}s"
+# Billing (ADR-025): the plan's direction rate is 2 and the node rate
+# is 1, so the billed window total must be exactly 2x the raw total —
+# folded once per recorded increment, at record time.
+curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/users/2/traffic" | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+raw = d["window_up_bytes"] + d["window_down_bytes"]
+billed = d["window_billed_bytes"]
+today_billed = d["today_billed_bytes"]
+assert billed == 2 * raw, (billed, raw)
+assert today_billed == 2 * (d["today_up_bytes"] + d["today_down_bytes"]), d
+print("billed traffic: window", billed, "bytes = 2x raw", raw, "(direction 2, node 1)")'
+curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/users" | python3 -c '
+import sys, json
+u = [x for x in json.load(sys.stdin) if x["username"] == "alice"][0]
+assert u["traffic_30d_bytes"] > 0, u
+print("user list 30d (billed):", u["traffic_30d_bytes"], "bytes")'
 curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/inbounds/1/traffic" | python3 -c '
 import sys, json
 d = json.load(sys.stdin)
@@ -280,6 +299,87 @@ d = json.load(sys.stdin)
 assert d["total"] >= 1 and d["logs"][0]["action"] == "user.over_limit", d
 print("audit: user.over_limit recorded for", d["logs"][0]["target"])'
 echo "scanner summary + audit row confirm the over-limit cut"
+
+step "10. 计费 API（ADR-025）：节点倍率 PATCH 不 bump 版本、非法方向倍率 400、重置流量清零计费"
+# Node rate is billing metadata: changing it must not bump
+# config_version or disturb the synced state.
+curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/inbounds" | python3 -c '
+import sys, json
+d = json.load(sys.stdin)[0]
+assert d["billing_multiplier"] == 1, d
+assert d["config_version"] >= 1, d
+print("inbound billing_multiplier before:", d["billing_multiplier"], "config_version:", d["config_version"])'
+VER_BEFORE=$(curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/inbounds" | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["config_version"])')
+curl -fsS -b "$E2E/cookies.txt" -X PATCH "$BASE/api/v1/admin/inbounds/1" \
+  -H 'Content-Type: application/json' -d '{"billing_multiplier":2.5}' | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+assert d["billing_multiplier"] == 2.5, d
+print("inbound billing_multiplier patched to 2.5")'
+VER_AFTER=$(curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/inbounds" | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["config_version"])')
+[ "$VER_BEFORE" = "$VER_AFTER" ] || fail "billing PATCH bumped config_version ($VER_BEFORE -> $VER_AFTER)"
+echo "billing PATCH did not bump config_version ($VER_AFTER)"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -b "$E2E/cookies.txt" -X PATCH "$BASE/api/v1/admin/plans/1" \
+  -H 'Content-Type: application/json' -d '{"direction_multiplier":3}')
+[ "$CODE" = "400" ] || fail "PATCH plan direction 3: HTTP $CODE, want 400"
+echo "illegal direction_multiplier 3 rejected (400)"
+# Reset traffic: alice's billed usage drops to 0, expiry untouched.
+curl -fsS -b "$E2E/cookies.txt" -X POST "$BASE/api/v1/admin/users/2/reset-traffic" \
+  -H 'Content-Type: application/json' -d '{}' | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+assert d["deleted_rows"] >= 1, d
+print("reset-traffic deleted", d["deleted_rows"], "rows")'
+curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/users/2/traffic" | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+assert d["window_billed_bytes"] == 0 and d["over_limit"] is False, d
+print("after reset: window billed 0, over_limit false")'
+curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/audit-logs?action=user.traffic_reset" | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+assert d["total"] >= 1 and d["logs"][0]["action"] == "user.traffic_reset", d
+print("audit: user.traffic_reset recorded for", d["logs"][0]["target"])'
+
+step "11. 到期降级（ADR-025）：到期切降级套餐、宽限期内续费恢复原套餐"
+curl -fsS -b "$E2E/cookies.txt" -X POST "$BASE/api/v1/admin/plans" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"体验版","traffic_limit_bytes":1073741824,"duration_days":7}' -o "$E2E/plan2.json"
+PLAN2=$(python3 -c 'import json;print(json.load(open("'$E2E'/plan2.json"))["id"])')
+curl -fsS -b "$E2E/cookies.txt" -X POST "$BASE/api/v1/admin/users" \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"bob","password":"BobPass1234","role":"user","plan_id":1,"expires_at":"2030-01-01T00:00:00Z","traffic_limit_bytes":107374182400}' -o "$E2E/bob.json"
+BOB=$(python3 -c 'import json;print(json.load(open("'$E2E'/bob.json"))["id"])')
+echo "fallback plan id $PLAN2, bob id $BOB"
+curl -fsS -b "$E2E/cookies.txt" -X PATCH "$BASE/api/v1/admin/plans/1" \
+  -H 'Content-Type: application/json' -d "{\"fallback_plan_id\":$PLAN2,\"grace_days\":7}" > /dev/null
+curl -fsS -b "$E2E/cookies.txt" -X PATCH "$BASE/api/v1/admin/users/$BOB" \
+  -H 'Content-Type: application/json' -d '{"expires_at":"2020-01-01T00:00:00Z"}' > /dev/null
+# The scanner runs every 5s: bob must downgrade, not expire.
+DOWNGRADED=0
+for i in $(seq 1 60); do
+  DOWNGRADED=$(curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/users" | python3 -c "
+import sys, json
+u = [x for x in json.load(sys.stdin) if x['username'] == 'bob'][0]
+print(1 if (u['plan_id'] == $PLAN2 and u.get('original_plan_id') == 1 and u['status'] == 'active') else 0)")
+  [ "$DOWNGRADED" = "1" ] && break
+  sleep 1
+done
+[ "$DOWNGRADED" = "1" ] || fail "bob did not downgrade within 60s (scanner interval 5s)"
+echo "bob downgraded to plan $PLAN2, original_plan_id=1, status active after ~${i}s"
+curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/audit-logs?action=user.downgraded" | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+assert d["total"] >= 1 and d["logs"][0]["target"] == "bob", d
+print("audit: user.downgraded recorded for bob")'
+# Renewal inside the grace period restores the original plan.
+curl -fsS -b "$E2E/cookies.txt" -X PATCH "$BASE/api/v1/admin/users/$BOB" \
+  -H 'Content-Type: application/json' -d '{"expires_at":"2031-01-01T00:00:00Z"}' | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+assert d["plan_id"] == 1 and d.get("original_plan_id") is None, d
+assert d["traffic_limit_bytes"] == 107374182400, d
+print("renewal restored bob to plan 1 with the original quota")'
 
 echo
 echo "ALL E2E-TRAFFIC CHECKS PASSED"

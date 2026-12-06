@@ -5,12 +5,13 @@
 // in write.go is untouched and stays available for debugging.
 //
 // Endpoints (all admin-only, under /api/v1/admin/):
-//   POST /reality/keypair    — fresh REALITY keypair + shortId
-//   POST /inbounds/simple    — create from plain fields
-//   GET  /inbounds/port-check?server_id=&port= — conflict + suggestion
-//   POST /reality/probe      — TCP latency to dest candidates
-//   GET  /inbounds/{id}/link — vless:// link of the first active client
-//   POST /inbounds/{id}/ping — TCP dial to the inbound port
+//
+//	POST /reality/keypair    — fresh REALITY keypair + shortId
+//	POST /inbounds/simple    — create from plain fields
+//	GET  /inbounds/port-check?server_id=&port= — conflict + suggestion
+//	POST /reality/probe      — TCP latency to dest candidates
+//	GET  /inbounds/{id}/link — vless:// link of the first active client
+//	POST /inbounds/{id}/ping — TCP dial to the inbound port
 package api
 
 import (
@@ -53,10 +54,10 @@ func (s *Server) handleGenerateRealityKeypair(w http.ResponseWriter, r *http.Req
 }
 
 type createSimpleInboundRequest struct {
-	ServerID    int64  `json:"server_id"`
-	Protocol    string `json:"protocol"` // vless (default), trojan, shadowsocks, vmess, hysteria2
-	Port        int    `json:"port"`     // 0 = default 443
-	Name        string `json:"name"`
+	ServerID int64  `json:"server_id"`
+	Protocol string `json:"protocol"` // vless (default), trojan, shadowsocks, vmess, hysteria2
+	Port     int    `json:"port"`     // 0 = default 443
+	Name     string `json:"name"`
 	// Group is the free-text group label (migration 012, ADR-015).
 	Group       string `json:"group"`
 	Dest        string `json:"dest"` // host or host:port, e.g. www.microsoft.com (vless/trojan+reality)
@@ -92,6 +93,9 @@ type createSimpleInboundRequest struct {
 	// unset, otherwise a "/"-prefixed path written to
 	// realitySettings.spiderX. Only the REALITY combinations use it.
 	SpiderX string `json:"spider_x"`
+	// BillingMultiplier is the inbound's node rate (ADR-025):
+	// 0.1–100, default 1.0 when omitted.
+	BillingMultiplier *float64 `json:"billing_multiplier"`
 }
 
 // POST /inbounds/simple — create an inbound from plain fields, no
@@ -168,6 +172,14 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 		http.Error(w, gerr.Error(), http.StatusBadRequest)
 		return
 	}
+	billingMult := 1.0
+	if req.BillingMultiplier != nil {
+		billingMult = *req.BillingMultiplier
+	}
+	if billingMult < 0.1 || billingMult > 100 {
+		http.Error(w, "billing_multiplier must be 0.1-100", http.StatusBadRequest)
+		return
+	}
 	if protocol == "shadowsocks" {
 		method := req.Method
 		if method == "" {
@@ -182,7 +194,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
+		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group, billingMult)
 		if err != nil {
 			http.Error(w, err.Error(), code)
 			return
@@ -200,7 +212,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
+		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group, billingMult)
 		if err != nil {
 			http.Error(w, err.Error(), code)
 			return
@@ -223,7 +235,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 				http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 				return
 			}
-			in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
+			in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group, billingMult)
 			if err != nil {
 				http.Error(w, err.Error(), code)
 				return
@@ -244,7 +256,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
+		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group, billingMult)
 		if err != nil {
 			http.Error(w, err.Error(), code)
 			return
@@ -276,7 +288,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
+		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group, billingMult)
 		if err != nil {
 			http.Error(w, err.Error(), code)
 			return
@@ -315,7 +327,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 				http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 				return
 			}
-			in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
+			in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group, billingMult)
 			if err != nil {
 				http.Error(w, err.Error(), code)
 				return
@@ -350,7 +362,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 				http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 				return
 			}
-			in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
+			in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group, billingMult)
 			if err != nil {
 				http.Error(w, err.Error(), code)
 				return
@@ -393,7 +405,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 				http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 				return
 			}
-			in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
+			in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group, billingMult)
 			if err != nil {
 				http.Error(w, err.Error(), code)
 				return
@@ -448,7 +460,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
+	in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group, billingMult)
 	if err != nil {
 		http.Error(w, err.Error(), code)
 		return
@@ -750,11 +762,11 @@ func (s *Server) inboundLinkNode(ctx context.Context, in *core.Inbound, c *core.
 		Protocol: in.Protocol, Network: network,
 		Security: stream.Security, SNI: sni,
 		PublicKey: stream.Reality.PublicKey, ShortID: stream.Reality.ShortID,
-		SpiderX: stream.Reality.SpiderX,
+		SpiderX:     stream.Reality.SpiderX,
 		Fingerprint: stream.Reality.Fingerprint,
-		WSPath: stream.WS.Path, WSHost: wsHost,
+		WSPath:      stream.WS.Path, WSHost: wsHost,
 		GRPCServiceName: stream.GRPC.ServiceName,
-		XHTTPPath: stream.XHTTP.Path, XHTTPMode: stream.XHTTP.Mode, XHTTPHost: xhttpHost,
+		XHTTPPath:       stream.XHTTP.Path, XHTTPMode: stream.XHTTP.Mode, XHTTPHost: xhttpHost,
 	}
 	switch in.Protocol {
 	case "vless":

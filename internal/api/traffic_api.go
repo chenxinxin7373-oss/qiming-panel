@@ -34,25 +34,32 @@ func todayStart() time.Time {
 }
 
 // trafficDailyPoint is one day of traffic in a detail response.
+// BilledBytes is the day's folded (billable) traffic (ADR-025);
+// Up/DownBytes stay raw.
 type trafficDailyPoint struct {
-	Date      string `json:"date"`
-	UpBytes   int64  `json:"up_bytes"`
-	DownBytes int64  `json:"down_bytes"`
+	Date        string `json:"date"`
+	UpBytes     int64  `json:"up_bytes"`
+	DownBytes   int64  `json:"down_bytes"`
+	BilledBytes int64  `json:"billed_bytes"`
 }
 
 // userTrafficResponse is GET /api/v1/admin/users/{id}/traffic: today
 // + the 30-day quota window (the same window the scanner and the
 // subscription gate use) + the daily history + the quota verdict.
+// The window/today billed totals are the quota numbers (ADR-025);
+// the raw up/down totals are kept alongside for reconciliation.
 type userTrafficResponse struct {
-	UserID          int64               `json:"user_id"`
-	TodayUpBytes    int64               `json:"today_up_bytes"`
-	TodayDownBytes  int64               `json:"today_down_bytes"`
-	WindowUpBytes   int64               `json:"window_up_bytes"`
-	WindowDownBytes int64               `json:"window_down_bytes"`
-	WindowDays      int                 `json:"window_days"`
-	LimitBytes      int64               `json:"limit_bytes"`
-	OverLimit       bool                `json:"over_limit"`
-	Daily           []trafficDailyPoint `json:"daily"`
+	UserID            int64               `json:"user_id"`
+	TodayUpBytes      int64               `json:"today_up_bytes"`
+	TodayDownBytes    int64               `json:"today_down_bytes"`
+	TodayBilledBytes  int64               `json:"today_billed_bytes"`
+	WindowUpBytes     int64               `json:"window_up_bytes"`
+	WindowDownBytes   int64               `json:"window_down_bytes"`
+	WindowBilledBytes int64               `json:"window_billed_bytes"`
+	WindowDays        int                 `json:"window_days"`
+	LimitBytes        int64               `json:"limit_bytes"`
+	OverLimit         bool                `json:"over_limit"`
+	Daily             []trafficDailyPoint `json:"daily"`
 }
 
 // GET /api/v1/admin/users/{id}/traffic — one user's traffic: today,
@@ -92,8 +99,10 @@ func (s *Server) handleUserTraffic(w http.ResponseWriter, r *http.Request) {
 		}
 		p.UpBytes += row.UpBytes
 		p.DownBytes += row.DownBytes
+		p.BilledBytes += row.BilledBytes
 		resp.WindowUpBytes += row.UpBytes
 		resp.WindowDownBytes += row.DownBytes
+		resp.WindowBilledBytes += row.BilledBytes
 	}
 	for _, date := range order {
 		resp.Daily = append(resp.Daily, *byDate[date])
@@ -102,8 +111,10 @@ func (s *Server) handleUserTraffic(w http.ResponseWriter, r *http.Request) {
 	if p, ok := byDate[today]; ok {
 		resp.TodayUpBytes = p.UpBytes
 		resp.TodayDownBytes = p.DownBytes
+		resp.TodayBilledBytes = p.BilledBytes
 	}
-	resp.OverLimit = core.IsOverLimit(*u, resp.WindowUpBytes, resp.WindowDownBytes)
+	// Quota verdict on folded traffic (ADR-025), not raw bytes.
+	resp.OverLimit = core.IsOverLimitBilled(*u, resp.WindowBilledBytes)
 	writeJSON(w, http.StatusOK, resp)
 }
 

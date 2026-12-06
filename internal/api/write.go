@@ -121,16 +121,16 @@ type inboundSettingsJSON struct {
 	// comes from here, default aes-128-gcm, ADR-014 §2).
 	Security string `json:"security"`
 	// Version is the Hysteria settings version (2 = Hysteria2).
-	Version  int    `json:"version"`
-	Clients  []struct {
+	Version int `json:"version"`
+	Clients []struct {
 		ID       string `json:"id"`
 		Password string `json:"password"`
 		// Auth is the Hysteria2 client credential (Xray's "auth"
 		// field, ADR-014 §3). Stored templates leave it empty —
 		// membership is merged from the clients table.
-		Auth     string `json:"auth"`
-		Method   string `json:"method"`
-		Flow     string `json:"flow"`
+		Auth   string `json:"auth"`
+		Method string `json:"method"`
+		Flow   string `json:"flow"`
 	} `json:"clients"`
 }
 
@@ -302,6 +302,7 @@ func transportParams(stream inboundStreamJSON) xrayconf.TransportParams {
 		XHTTPHost:       xhttpHost,
 	}
 }
+
 // validateVMessInbound checks a VMess inbound: the settings clients
 // are only a template (membership is merged from the clients table),
 // so a stored entry just needs a valid uuid when present; the
@@ -880,6 +881,11 @@ type createPlanRequest struct {
 	DurationDays      int    `json:"duration_days"`
 	NodeGroupID       *int64 `json:"node_group_id"`
 	PriceNote         string `json:"price_note"`
+	// Billing (ADR-025): direction rate (1 or 2, default 1),
+	// fallback plan for expiry downgrade, grace days (default 0).
+	DirectionMultiplier *float64 `json:"direction_multiplier"`
+	FallbackPlanID      *int64   `json:"fallback_plan_id"`
+	GraceDays           int      `json:"grace_days"`
 }
 
 func (s *Server) handleCreatePlan(w http.ResponseWriter, r *http.Request) {
@@ -903,9 +909,30 @@ func (s *Server) handleCreatePlan(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "duration_days must be >= 0", http.StatusBadRequest)
 		return
 	}
+	direction := 1.0
+	if req.DirectionMultiplier != nil {
+		direction = *req.DirectionMultiplier
+	}
+	if !core.ValidateDirectionMultiplier(direction) {
+		http.Error(w, "direction_multiplier must be 1 or 2", http.StatusBadRequest)
+		return
+	}
+	if req.GraceDays < 0 {
+		http.Error(w, "grace_days must be >= 0", http.StatusBadRequest)
+		return
+	}
+	var fallbackID *int64
+	if req.FallbackPlanID != nil && *req.FallbackPlanID != 0 {
+		if _, err := s.Store.GetPlanByID(r.Context(), *req.FallbackPlanID); err != nil {
+			http.Error(w, "fallback plan not found", http.StatusBadRequest)
+			return
+		}
+		fallbackID = req.FallbackPlanID
+	}
 	p := &core.Plan{
 		Name: req.Name, TrafficLimitBytes: req.TrafficLimitBytes,
 		DurationDays: req.DurationDays, NodeGroupID: req.NodeGroupID, PriceNote: req.PriceNote,
+		DirectionMultiplier: direction, FallbackPlanID: fallbackID, GraceDays: req.GraceDays,
 	}
 	if err := s.Store.CreatePlan(r.Context(), p); err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -913,6 +940,31 @@ func (s *Server) handleCreatePlan(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, "plan.create", p.Name, fmt.Sprintf("duration_days=%d", p.DurationDays))
 	writeJSON(w, http.StatusCreated, p)
+}
+
+// validateFallbackChain rejects a fallback that would cycle back to
+// the plan itself (directly or through other plans' fallbacks): a
+// cycle would let an expired user downgrade in circles instead of
+// ever expiring. planID is 0 when the plan does not exist yet
+// (create: a cycle is impossible, only existence is checked by the
+// caller).
+func (s *Server) validateFallbackChain(ctx context.Context, planID, fallbackID int64) error {
+	seen := map[int64]bool{}
+	for cur := fallbackID; cur != 0; {
+		if cur == planID {
+			return fmt.Errorf("fallback_plan_id would create a downgrade cycle")
+		}
+		if seen[cur] {
+			return fmt.Errorf("fallback_plan_id would create a downgrade cycle")
+		}
+		seen[cur] = true
+		p, err := s.Store.GetPlanByID(ctx, cur)
+		if err != nil || p == nil || p.FallbackPlanID == nil {
+			return nil
+		}
+		cur = *p.FallbackPlanID
+	}
+	return nil
 }
 
 // GET /api/v1/admin/plans/{id} — one plan.
@@ -931,10 +983,15 @@ func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {
 }
 
 // PATCH /api/v1/admin/plans/{id} — name / traffic_limit_bytes /
-// duration_days / node_group_id (null clears) / price_note. Changing
-// a plan does not touch the users on it: their quota and expiry were
-// copied onto the user row at creation, so a plan edit only affects
-// users bound afterwards.
+// duration_days / node_group_id (null clears) / price_note /
+// direction_multiplier / fallback_plan_id (null clears) / grace_days.
+// Changing a plan does not touch the users on it: their quota and
+// expiry were copied onto the user row at creation, so a plan edit
+// only affects users bound afterwards. The one exception is the
+// downgrade chain: a user already downgraded keeps its saved
+// original plan id, and a renewal restores that plan (see
+// handlePatchUser) — deleting or re-pointing the original plan does
+// not rewrite the saved id, it only affects future downgrades.
 func (s *Server) handlePatchPlan(w http.ResponseWriter, r *http.Request) {
 	planID, err := parsePathID(r, "id")
 	if err != nil {
@@ -1001,6 +1058,50 @@ func (s *Server) handlePatchPlan(w http.ResponseWriter, r *http.Request) {
 			}
 			p.PriceNote = v
 			changed = append(changed, "price_note")
+		case "direction_multiplier":
+			var v float64
+			if err := json.Unmarshal(raw, &v); err != nil || !core.ValidateDirectionMultiplier(v) {
+				http.Error(w, "direction_multiplier must be 1 or 2", http.StatusBadRequest)
+				return
+			}
+			p.DirectionMultiplier = v
+			changed = append(changed, "direction_multiplier")
+		case "fallback_plan_id":
+			if string(raw) == "null" {
+				p.FallbackPlanID = nil
+			} else {
+				var v int64
+				if err := json.Unmarshal(raw, &v); err != nil || v < 0 {
+					http.Error(w, "fallback_plan_id must be a non-negative integer or null", http.StatusBadRequest)
+					return
+				}
+				if v == 0 {
+					p.FallbackPlanID = nil
+				} else {
+					if v == planID {
+						http.Error(w, "fallback_plan_id cannot be the plan itself", http.StatusBadRequest)
+						return
+					}
+					if _, err := s.Store.GetPlanByID(r.Context(), v); err != nil {
+						http.Error(w, "fallback plan not found", http.StatusBadRequest)
+						return
+					}
+					if err := s.validateFallbackChain(r.Context(), planID, v); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					p.FallbackPlanID = &v
+				}
+			}
+			changed = append(changed, "fallback_plan_id")
+		case "grace_days":
+			var v int
+			if err := json.Unmarshal(raw, &v); err != nil || v < 0 {
+				http.Error(w, "grace_days must be >= 0", http.StatusBadRequest)
+				return
+			}
+			p.GraceDays = v
+			changed = append(changed, "grace_days")
 		default:
 			http.Error(w, "unknown field "+k, http.StatusBadRequest)
 			return
@@ -1020,8 +1121,10 @@ func (s *Server) handlePatchPlan(w http.ResponseWriter, r *http.Request) {
 
 // DELETE /api/v1/admin/plans/{id} — physical delete, but only when
 // no user still references the plan (otherwise 409: rebind or delete
-// those users first). Unlike users and inbounds, a plan has no
-// soft-delete — it is a template, not a serving resource.
+// those users first), no other plan names it as its fallback, and no
+// downgraded user still has it saved as its original plan (a delete
+// would strand the renewal-restore). Unlike users and inbounds, a
+// plan has no soft-delete — it is a template, not a serving resource.
 func (s *Server) handleDeletePlan(w http.ResponseWriter, r *http.Request) {
 	planID, err := parsePathID(r, "id")
 	if err != nil {
@@ -1041,6 +1144,21 @@ func (s *Server) handleDeletePlan(w http.ResponseWriter, r *http.Request) {
 	for _, u := range users {
 		if u.PlanID != nil && *u.PlanID == planID {
 			http.Error(w, fmt.Sprintf("plan is still used by user %s", u.Username), http.StatusConflict)
+			return
+		}
+		if u.OriginalPlanID != nil && *u.OriginalPlanID == planID {
+			http.Error(w, fmt.Sprintf("plan is still the saved original plan of downgraded user %s", u.Username), http.StatusConflict)
+			return
+		}
+	}
+	plans, err := s.Store.ListPlans(r.Context())
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	for _, other := range plans {
+		if other.FallbackPlanID != nil && *other.FallbackPlanID == planID {
+			http.Error(w, fmt.Sprintf("plan is still the fallback plan of %s", other.Name), http.StatusConflict)
 			return
 		}
 	}
@@ -1067,6 +1185,10 @@ type createInboundRequest struct {
 	// "" = ungrouped. Display metadata only — it never affects the
 	// desired config.
 	Group string `json:"group"`
+	// BillingMultiplier is the inbound's node rate (ADR-025):
+	// 0.1–100, default 1.0 when omitted. Billing metadata only —
+	// it never affects the desired config.
+	BillingMultiplier *float64 `json:"billing_multiplier"`
 }
 
 // portInUse reports whether an enabled inbound already listens on the
@@ -1133,7 +1255,15 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	in, node, code, err := s.createInboundPersist(r, serverID, protocol, req.Port, req.Settings, req.StreamSettings, req.Name, req.GroupID, req.Sort, "expert", 0, group)
+	billingMult := 1.0
+	if req.BillingMultiplier != nil {
+		billingMult = *req.BillingMultiplier
+	}
+	if !core.ValidateBillingMultiplier(billingMult) {
+		http.Error(w, "billing_multiplier must be 0.1-100", http.StatusBadRequest)
+		return
+	}
+	in, node, code, err := s.createInboundPersist(r, serverID, protocol, req.Port, req.Settings, req.StreamSettings, req.Name, req.GroupID, req.Sort, "expert", 0, group, billingMult)
 	if err != nil {
 		http.Error(w, err.Error(), code)
 		return
@@ -1173,10 +1303,13 @@ func validateGroupName(group string) (string, error) {
 // detail; a clone is audited as inbound.clone with its source, a move
 // as inbound.move with its source and target server, and sourceID
 // is 0 for non-clones. group is the free-text group label (ADR-015);
-// a clone/move inherits its source's group. A tunnel (ADR-024) is
-// the one exception to the node rule: it is persisted with
-// CreateInbound (no node) and the returned node is nil.
-func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol string, port int, settingsRaw, streamRaw json.RawMessage, name string, groupID *int64, sort int, mode string, sourceID int64, group string) (*core.Inbound, *core.Node, int, error) {
+// a clone/move inherits its source's group. billingMultiplier is the
+// node's rate (ADR-025): <= 0 means "unset" (the simple form and
+// older callers pass 0) and folds as 1.0; a clone/move inherits its
+// source's rate. A tunnel (ADR-024) is the one exception to the node
+// rule: it is persisted with CreateInbound (no node) and the returned
+// node is nil.
+func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol string, port int, settingsRaw, streamRaw json.RawMessage, name string, groupID *int64, sort int, mode string, sourceID int64, group string, billingMultiplier float64) (*core.Inbound, *core.Node, int, error) {
 	ctx := r.Context()
 	inUse, err := s.portInUse(ctx, serverID, port, 0)
 	if err != nil {
@@ -1204,7 +1337,13 @@ func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol 
 		ServerID: serverID, Protocol: protocol, Port: port,
 		Settings: string(settingsRaw), StreamSettings: string(streamRaw),
 		ConfigVersion: 1, SyncStatus: "pending", Enabled: true, Group: group,
-		Sort: sort,
+		Sort: sort, BillingMultiplier: billingMultiplier,
+	}
+	// A 0 rate means "unset" (simple form / clone of a pre-021 row):
+	// the store normalises it to 1.0, and so does the response
+	// below — the caller must not see a 0 rate on the created row.
+	if in.BillingMultiplier <= 0 {
+		in.BillingMultiplier = 1
 	}
 	// The inbound is the node's single source of truth (doc §4): the
 	// node is auto-synced at creation. There is no create-node API.
@@ -1509,6 +1648,14 @@ func (s *Server) disableUser(ctx context.Context, u *core.User) error {
 // PATCH /admin/users/{id} — only status / plan_id / expires_at /
 // traffic_limit_bytes are mutable here. Password changes go through
 // POST /admin/users/{id}/password; role/username are immutable.
+//
+// Renewal (ADR-025): extending expires_at into the future
+// re-activates an expired user immediately (the scanner would do the
+// same on its next tick — waiting up to 5 minutes for a paid renewal
+// to take effect is not acceptable). A downgraded user renewed inside
+// its grace period is restored to its original plan (quota re-based
+// on the original plan); an admin explicitly setting plan_id in the
+// same PATCH overrides the restore and clears the downgrade markers.
 func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request) {
 	userID, err := parsePathID(r, "id")
 	if err != nil {
@@ -1526,6 +1673,9 @@ func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request) {
 	}
 	wasDisabled := u.Status == core.StatusDisabled
 	var changed []string
+	_, explicitStatus := fields["status"]
+	_, explicitPlan := fields["plan_id"]
+	_, renewedExpiry := fields["expires_at"]
 	for k, raw := range fields {
 		switch k {
 		case "status":
@@ -1595,6 +1745,32 @@ func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, u)
 		return
 	}
+	// Renewal restore (ADR-025): a downgraded user whose expiry was
+	// extended into the future goes back to its original plan — the
+	// downgrade markers are cleared either way (an explicit plan_id
+	// in this PATCH is the admin's choice and wins over the restore).
+	if u.OriginalPlanID != nil && u.Status != core.StatusDisabled {
+		if explicitPlan {
+			u.OriginalPlanID = nil
+			u.DowngradedAt = nil
+			u.GraceExpiresAt = nil
+		} else if renewedExpiry && u.ExpiresAt != nil && u.ExpiresAt.After(time.Now()) {
+			if orig, err := s.Store.GetPlanByID(r.Context(), *u.OriginalPlanID); err == nil && orig != nil {
+				u.PlanID = &orig.ID
+				u.TrafficLimitBytes = orig.TrafficLimitBytes
+				changed = append(changed, "plan_id")
+			}
+			u.OriginalPlanID = nil
+			u.DowngradedAt = nil
+			u.GraceExpiresAt = nil
+		}
+	}
+	// Extending an expired user's expiry into the future re-activates
+	// it now (unless the PATCH explicitly set the status itself).
+	if !explicitStatus && u.Status == core.StatusExpired && u.ExpiresAt != nil && u.ExpiresAt.After(time.Now()) {
+		u.Status = core.StatusActive
+		changed = append(changed, "status")
+	}
 	if u.Status == core.StatusDisabled && !wasDisabled {
 		if err := s.disableUser(r.Context(), u); err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
@@ -1612,7 +1788,7 @@ func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request) {
 		// config serving the old membership.
 		affectsActive := false
 		for _, c := range changed {
-			if c == "status" || c == "expires_at" || c == "traffic_limit_bytes" {
+			if c == "status" || c == "expires_at" || c == "traffic_limit_bytes" || c == "plan_id" {
 				affectsActive = true
 				break
 			}
@@ -1639,6 +1815,39 @@ func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, "user.update", u.Username, "changed: "+strings.Join(changed, ","))
 	writeJSON(w, http.StatusOK, u)
+}
+
+// POST /admin/users/{id}/reset-traffic — clears one user's quota
+// usage (ADR-025): deletes every traffic_stats row of the user, so
+// the 30-day billed total drops to 0 and an over-limit cut ends.
+// It does NOT touch the expiry (renewal is a separate PATCH) and
+// does NOT touch inbound totals or unattributed rows. Admin only,
+// audit-logged as user.traffic_reset with the deleted row count.
+// The scanner's in-memory over-limit cut for the user is cleared
+// and the user's inbounds are marked pending, so service resumes
+// on the next apply instead of waiting for the next scan tick.
+func (s *Server) handleResetUserTraffic(w http.ResponseWriter, r *http.Request) {
+	userID, err := parsePathID(r, "id")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	u, err := s.Store.GetUserByID(r.Context(), userID)
+	if err != nil {
+		http.Error(w, "user not found", http.StatusNotFound)
+		return
+	}
+	n, err := s.Store.ResetUserTraffic(r.Context(), userID)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.scannerMu.Lock()
+	delete(s.overLimitCut, userID)
+	s.scannerMu.Unlock()
+	s.markUserInboundsPending(r.Context(), userID)
+	s.audit(r, "user.traffic_reset", u.Username, fmt.Sprintf("deleted %d traffic rows", n))
+	writeJSON(w, http.StatusOK, map[string]any{"user_id": userID, "deleted_rows": n})
 }
 
 // DELETE /admin/users/{id} — soft-disable only, never a physical delete
@@ -1756,6 +1965,19 @@ func (s *Server) handlePatchInbound(w http.ResponseWriter, r *http.Request) {
 			}
 			in.Group = g
 			changed = append(changed, "group")
+		case "billing_multiplier":
+			// Node rate (ADR-025): billing metadata only, like
+			// group — it never bumps config_version and never
+			// triggers an apply, and it never rewrites history:
+			// only traffic recorded after the change folds at the
+			// new rate.
+			var v float64
+			if err := json.Unmarshal(raw, &v); err != nil || !core.ValidateBillingMultiplier(v) {
+				http.Error(w, "billing_multiplier must be 0.1-100", http.StatusBadRequest)
+				return
+			}
+			in.BillingMultiplier = v
+			changed = append(changed, "billing_multiplier")
 		default:
 			http.Error(w, "unknown field "+k, http.StatusBadRequest)
 			return

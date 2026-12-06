@@ -189,7 +189,7 @@ func (s *Server) cloneInboundToServer(r *http.Request, src *core.Inbound, target
 		}
 	}
 	in, node, code, err := s.createInboundPersist(r, targetServerID, src.Protocol, port,
-		settings, stream, name, groupID, 0, mode, src.ID, src.Group)
+		settings, stream, name, groupID, 0, mode, src.ID, src.Group, src.BillingMultiplier)
 	if err != nil {
 		return nil, nil, code, err
 	}
@@ -263,7 +263,7 @@ func (s *Server) handleCloneInbound(w http.ResponseWriter, r *http.Request) {
 		groupID = node.GroupID
 	}
 	in, node, code, err := s.createInboundPersist(r, src.ServerID, src.Protocol, port,
-		json.RawMessage(src.Settings), json.RawMessage(src.StreamSettings), name, groupID, 0, "clone", src.ID, src.Group)
+		json.RawMessage(src.Settings), json.RawMessage(src.StreamSettings), name, groupID, 0, "clone", src.ID, src.Group, src.BillingMultiplier)
 	if err != nil {
 		http.Error(w, err.Error(), code)
 		return

@@ -227,12 +227,12 @@ func TestTrafficEndpoints(t *testing.T) {
 	today := time.Now().Format("2006-01-02")
 	old := time.Now().AddDate(0, 0, -40).Format("2006-01-02")
 	if err := st.RecordTraffic(ctx, &core.TrafficStat{
-		UserID: alice.ID, NodeID: nodes[0].ID, Date: today, UpBytes: 3000, DownBytes: 4000,
+		UserID: alice.ID, NodeID: nodes[0].ID, Date: today, UpBytes: 3000, DownBytes: 4000, BilledBytes: 7000,
 	}); err != nil {
 		t.Fatalf("RecordTraffic today: %v", err)
 	}
 	if err := st.RecordTraffic(ctx, &core.TrafficStat{
-		UserID: alice.ID, NodeID: nodes[0].ID, Date: old, UpBytes: 100000, DownBytes: 100000,
+		UserID: alice.ID, NodeID: nodes[0].ID, Date: old, UpBytes: 100000, DownBytes: 100000, BilledBytes: 200000,
 	}); err != nil {
 		t.Fatalf("RecordTraffic old: %v", err)
 	}

@@ -443,6 +443,7 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("POST /users/{id}/clients", s.handleCreateClient)
 	admin.HandleFunc("POST /users/{id}/subscriptions", s.handleIssueSubscription)
 	admin.HandleFunc("POST /users/{id}/password", s.handleChangePassword)
+	admin.HandleFunc("POST /users/{id}/reset-traffic", s.handleResetUserTraffic)
 	admin.HandleFunc("POST /subscriptions/{id}/revoke", s.handleRevokeSubscription)
 	admin.HandleFunc("POST /nodes/{id}/toggle", s.handleToggleNode)
 	admin.HandleFunc("PATCH /users/{id}", s.handlePatchUser)
@@ -642,8 +643,10 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// One aggregate query for the 30-day usage column (ADR-012):
-	// the same window the scanner's quota check uses.
-	used30d, _ := s.Store.SumTrafficAllUsers(r.Context(), time.Now().AddDate(0, 0, -30))
+	// the same window the scanner's quota check uses. The column
+	// is folded (billable) traffic (ADR-025): the quota number,
+	// not the raw byte count.
+	used30d, _ := s.Store.SumBilledTrafficAllUsers(r.Context(), time.Now().AddDate(0, 0, -30))
 	items := make([]userListItem, 0, len(users))
 	for i := range users {
 		items = append(items, userListItem{User: &users[i], Traffic30dBytes: used30d[users[i].ID]})
@@ -805,13 +808,14 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	}
 	// Traffic quota: over-limit users get an empty subscription, not an
 	// error (clients then show no nodes instead of a confusing 403).
-	up, down, _ := s.Store.SumTrafficByUser(r.Context(), u.ID, time.Now().AddDate(0, 0, -30))
+	// Quota on folded bytes (ADR-025).
+	billed, _ := s.Store.SumBilledTrafficByUser(r.Context(), u.ID, time.Now().AddDate(0, 0, -30))
 	nodes, err := s.buildSubNodes(r.Context(), u)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	if core.IsOverLimit(*u, up, down) {
+	if core.IsOverLimitBilled(*u, billed) {
 		nodes = nil
 	}
 	client := sub.ResolveClient(r.URL.Query().Get("client"), r.UserAgent())

@@ -20,7 +20,12 @@ export default function UsersPage({
   const [showPlanForm, setShowPlanForm] = useState(false)
   const [userForm, setUserForm] = useState({ username: '', password: '', role: 'user', planId: '', expires: '', trafficGB: '100' })
   const [userFormErr, setUserFormErr] = useState('')
-  const [planForm, setPlanForm] = useState({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '' })
+  const [planForm, setPlanForm] = useState({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '', directionMultiplier: '1', fallbackPlanId: '', graceDays: '0' })
+  // Renewal view (ADR-025): per-row +30/+60/+90/+365d renewal and a
+  // traffic-reset button. Renewal only moves expires_at (usage is
+  // NOT cleared); reset is a separate explicit action.
+  const [renewView, setRenewView] = useState(false)
+  const [renewBusy, setRenewBusy] = useState<number | null>(null)
   const [planFormErr, setPlanFormErr] = useState('')
   const [editingPlan, setEditingPlan] = useState<Plan | null>(null)
   const [editing, setEditing] = useState<User | null>(null)
@@ -54,6 +59,44 @@ export default function UsersPage({
 
   const planName = (id?: number | null) => plans.find((p) => p.id === id)?.name ?? '—'
 
+  // renewUser: extend expires_at by `days` from the current expiry
+  // (or from now when expired / unset). Usage is NOT cleared — the
+  // renewal view's reset button is the separate action for that.
+  // A downgraded user renewed inside the grace period is restored
+  // to its original plan by the backend (ADR-025).
+  async function renewUser(u: User, days: number) {
+    setRenewBusy(u.id)
+    setErr('')
+    try {
+      const base = u.expires_at && new Date(u.expires_at).getTime() > Date.now() ? new Date(u.expires_at) : new Date()
+      const next = new Date(base.getTime() + days * 24 * 60 * 60 * 1000)
+      await api.patch<User>(`/api/v1/admin/users/${u.id}`, { expires_at: next.toISOString() })
+      setNotice(`用户 ${u.username} 已续费 ${days} 天（到期 ${next.toLocaleDateString()}，用量未清零）。`)
+      await load()
+    } catch (err) {
+      if (err instanceof AuthError) return onAuthError()
+      setErr(errText(err))
+    } finally {
+      setRenewBusy(null)
+    }
+  }
+
+  async function resetUserTraffic(u: User) {
+    if (!window.confirm(`重置用户 ${u.username} 的流量用量？30 天计费流量清零（入站总流量与未归属流量不受影响），超限停服会立即恢复。到期时间不变。`)) return
+    setRenewBusy(u.id)
+    setErr('')
+    try {
+      const res = await api.post<{ deleted_rows: number }>(`/api/v1/admin/users/${u.id}/reset-traffic`, {})
+      setNotice(`用户 ${u.username} 的流量已重置（清掉 ${res.deleted_rows} 行用量记录）。`)
+      await load()
+    } catch (err) {
+      if (err instanceof AuthError) return onAuthError()
+      setErr(errText(err))
+    } finally {
+      setRenewBusy(null)
+    }
+  }
+
   async function submitUser(e: React.FormEvent) {
     e.preventDefault()
     if (userForm.password.length < 8) return setUserFormErr('密码至少 8 位')
@@ -85,6 +128,9 @@ export default function UsersPage({
       traffic_limit_bytes: Math.round(Number(planForm.trafficGB || 0) * GB),
       duration_days: Number(planForm.durationDays || 30),
       node_group_id: planForm.nodeGroupId ? Number(planForm.nodeGroupId) : null,
+      direction_multiplier: Number(planForm.directionMultiplier || 1),
+      fallback_plan_id: planForm.fallbackPlanId ? Number(planForm.fallbackPlanId) : null,
+      grace_days: Number(planForm.graceDays || 0),
     }
     try {
       if (editingPlan) {
@@ -96,7 +142,7 @@ export default function UsersPage({
       }
       setShowPlanForm(false)
       setEditingPlan(null)
-      setPlanForm({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '' })
+      setPlanForm({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '', directionMultiplier: '1', fallbackPlanId: '', graceDays: '0' })
       await load()
     } catch (err) {
       if (err instanceof AuthError) return onAuthError()
@@ -111,6 +157,9 @@ export default function UsersPage({
       trafficGB: String(Math.round((p.traffic_limit_bytes / GB) * 10) / 10),
       durationDays: String(p.duration_days),
       nodeGroupId: p.node_group_id ? String(p.node_group_id) : '',
+      directionMultiplier: String(p.direction_multiplier ?? 1),
+      fallbackPlanId: p.fallback_plan_id ? String(p.fallback_plan_id) : '',
+      graceDays: String(p.grace_days ?? 0),
     })
     setPlanFormErr('')
     setShowPlanForm(true)
@@ -210,11 +259,14 @@ export default function UsersPage({
           <button className="btn" onClick={() => setShowUserForm((v) => !v)}>
             {showUserForm ? '收起' : '新建用户'}
           </button>
+          <button className="btn" onClick={() => setRenewView((v) => !v)}>
+            {renewView ? '退出续费视图' : '续费视图'}
+          </button>
           <button
             className="btn"
             onClick={() => {
               setEditingPlan(null)
-              setPlanForm({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '' })
+              setPlanForm({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '', directionMultiplier: '1', fallbackPlanId: '', graceDays: '0' })
               setShowPlanForm((v) => !v)
             }}
           >
@@ -324,6 +376,44 @@ export default function UsersPage({
                 onChange={(e) => setPlanForm({ ...planForm, nodeGroupId: e.target.value })}
               />
             </label>
+            <label className="field">
+              <span>方向倍率</span>
+              <select
+                value={planForm.directionMultiplier}
+                onChange={(e) => setPlanForm({ ...planForm, directionMultiplier: e.target.value })}
+              >
+                <option value="1">1 — 单向（上行 + 下行）×1</option>
+                <option value="2">2 — 双向（上行 + 下行）×2</option>
+              </select>
+              <small>计费流量 =（上行 + 下行）× 方向倍率 × 节点倍率。</small>
+            </label>
+            <label className="field">
+              <span>到期降级套餐（可选）</span>
+              <select
+                value={planForm.fallbackPlanId}
+                onChange={(e) => setPlanForm({ ...planForm, fallbackPlanId: e.target.value })}
+              >
+                <option value="">不降级（到期停用）</option>
+                {plans
+                  .filter((p) => !editingPlan || p.id !== editingPlan.id)
+                  .map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+              </select>
+              <small>到期时自动切到该套餐（宽限期内续费恢复原套餐）。</small>
+            </label>
+            <label className="field">
+              <span>宽限期（天）</span>
+              <input
+                type="number"
+                min={0}
+                value={planForm.graceDays}
+                onChange={(e) => setPlanForm({ ...planForm, graceDays: e.target.value })}
+              />
+              <small>0 = 无宽限期，到期直接停用，不触发降级。</small>
+            </label>
           </div>
           <ErrorBox msg={planFormErr} />
           <div className="row">
@@ -356,6 +446,9 @@ export default function UsersPage({
               <th>名称</th>
               <th>流量上限</th>
               <th>时长</th>
+              <th>方向倍率</th>
+              <th>降级套餐</th>
+              <th>宽限期</th>
               <th>节点组</th>
               <th>操作</th>
             </tr>
@@ -366,6 +459,9 @@ export default function UsersPage({
                 <td>{p.name}</td>
                 <td>{fmtGB(p.traffic_limit_bytes)}</td>
                 <td>{p.duration_days} 天</td>
+                <td>×{p.direction_multiplier ?? 1}{p.direction_multiplier === 2 ? '（双向）' : '（单向）'}</td>
+                <td>{p.fallback_plan_id ? planName(p.fallback_plan_id) : '—'}</td>
+                <td>{p.grace_days ? `${p.grace_days} 天` : '—'}</td>
                 <td>{p.node_group_id ?? '—'}</td>
                 <td className="row">
                   <button className="btn btn-ghost btn-sm" onClick={() => startEditPlan(p)}>
@@ -394,7 +490,8 @@ export default function UsersPage({
               <th>套餐</th>
               <th>到期</th>
               <th>流量上限</th>
-              <th>30 天用量</th>
+              <th>30 天计费流量</th>
+              {renewView && <th>续费</th>}
               <th>操作</th>
             </tr>
           </thead>
@@ -414,12 +511,41 @@ export default function UsersPage({
                     <span className="badge badge-bad">{u.status}</span>
                   )}
                 </td>
-                <td>{planName(u.plan_id)}</td>
+                <td>
+                  {planName(u.plan_id)}
+                  {u.original_plan_id && (
+                    <span className="badge badge-warn" title={`原套餐 ${planName(u.original_plan_id)}，宽限期至 ${fmtDate(u.grace_expires_at)}`}>
+                      已降级
+                    </span>
+                  )}
+                </td>
                 <td>{fmtDate(u.expires_at)}</td>
                 <td>{fmtGB(u.traffic_limit_bytes)}</td>
-                {/* 30-day usage (ADR-012): the same window the
-                    scanner's quota check uses. */}
+                {/* 30-day usage (ADR-012/025): folded (billable)
+                    bytes in the same window the scanner's quota
+                    check uses — not the raw byte count. */}
                 <td>{fmtBytes(u.traffic_30d_bytes ?? 0)}</td>
+                {renewView && (
+                  <td className="row">
+                    {[30, 60, 90, 365].map((d) => (
+                      <button
+                        key={d}
+                        className="btn btn-ghost btn-sm"
+                        disabled={renewBusy === u.id}
+                        onClick={() => void renewUser(u, d)}
+                      >
+                        +{d} 天
+                      </button>
+                    ))}
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      disabled={renewBusy === u.id}
+                      onClick={() => void resetUserTraffic(u)}
+                    >
+                      重置流量
+                    </button>
+                  </td>
+                )}
                 <td className="row">
                   <button className="btn btn-ghost btn-sm" onClick={() => onSelectUser(u.id)}>
                     详情 / 订阅

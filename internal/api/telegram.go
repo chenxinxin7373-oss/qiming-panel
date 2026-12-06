@@ -232,6 +232,9 @@ func (s *Server) telegramNotifyScan(ctx context.Context, res scanResult) {
 	if res.Restored > 0 {
 		parts = append(parts, fmt.Sprintf("到期恢复 %d 人", res.Restored))
 	}
+	if res.Downgraded > 0 {
+		parts = append(parts, fmt.Sprintf("到期降级 %d 人", res.Downgraded))
+	}
 	if res.OverLimit > 0 {
 		parts = append(parts, fmt.Sprintf("超量停用 %d 人", res.OverLimit))
 	}

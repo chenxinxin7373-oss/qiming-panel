@@ -10,8 +10,16 @@ export interface User {
   expires_at?: string | null
   traffic_limit_bytes: number
   traffic_reset_day: number
-  // 30-day traffic total (up+down), filled by the list endpoint
-  // (ADR-012): the same window the scanner's quota check uses.
+  // Downgrade state (ADR-025): original_plan_id is the plan before
+  // the expiry downgrade (a renewal inside the grace period restores
+  // it); grace_expires_at is the grace deadline. All absent when the
+  // user never downgraded.
+  original_plan_id?: number | null
+  downgraded_at?: string | null
+  grace_expires_at?: string | null
+  // 30-day traffic total (folded / billable bytes, ADR-025), filled
+  // by the list endpoint: the same window the scanner's quota check
+  // uses. Raw up+down is NOT this number.
   traffic_30d_bytes?: number
   created_at: string
   updated_at: string
@@ -24,6 +32,12 @@ export interface Plan {
   duration_days: number
   node_group_id?: number | null
   price_note?: string
+  // Billing (ADR-025): direction_multiplier 1 = 单向, 2 = 双向;
+  // fallback_plan_id = expiry downgrade target (null = none);
+  // grace_days = grace period in days (0 = no grace).
+  direction_multiplier: number
+  fallback_plan_id?: number | null
+  grace_days: number
   created_at: string
   updated_at: string
 }
@@ -45,6 +59,9 @@ export interface Inbound {
   sync_status: 'pending' | 'syncing' | 'synced' | 'failed'
   sync_detail?: string
   enabled: boolean
+  // Node rate (ADR-025): billed traffic on this inbound is
+  // (up+down) x plan direction rate x this rate. 1.0 = no markup.
+  billing_multiplier: number
   // Free-text group label (migration 012, ADR-015): "" = ungrouped.
   // Display metadata only — changing it never bumps config_version.
   group: string
@@ -234,6 +251,8 @@ export interface TrafficDailyPoint {
   date: string
   up_bytes: number
   down_bytes: number
+  // Folded (billable) traffic of the day (ADR-025).
+  billed_bytes: number
 }
 
 // UserTraffic mirrors GET /api/v1/admin/users/{id}/traffic (ADR-012):
@@ -243,8 +262,10 @@ export interface UserTraffic {
   user_id: number
   today_up_bytes: number
   today_down_bytes: number
+  today_billed_bytes: number
   window_up_bytes: number
   window_down_bytes: number
+  window_billed_bytes: number
   window_days: number
   limit_bytes: number
   over_limit: boolean

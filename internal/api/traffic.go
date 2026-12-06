@@ -96,10 +96,38 @@ func (s *Server) recordTrafficSamples(ctx context.Context, serverID int64, sampl
 		if err := s.Store.RecordTraffic(ctx, &core.TrafficStat{
 			UserID: c.UserID, NodeID: nodes[0].ID, Date: date,
 			UpBytes: sm.UpBytes, DownBytes: sm.DownBytes,
+			// Billed (ADR-025): fold this increment once, at record
+			// time, with the rates in force NOW — the user's plan
+			// direction rate × this inbound's node rate. The raw
+			// up/down stay as recorded; only BilledBytes is folded,
+			// so a later rate change never rewrites this row.
+			BilledBytes: s.billedBytesFor(ctx, c.UserID, in, sm.UpBytes, sm.DownBytes),
 		}); err != nil {
 			log.Printf("traffic: record user %d: %v", c.UserID, err)
 		}
 	}
+}
+
+// billedBytesFor folds one traffic increment for one user on one
+// inbound (ADR-025): (up+down) × plan direction rate × inbound node
+// rate. The plan is the user's CURRENT plan at record time — a plan
+// change only affects increments recorded after it, exactly like a
+// node-rate change. A user with no plan, or a plan that cannot be
+// read, folds at direction 1; a node rate of 0 (pre-migration rows
+// in memory) folds at 1. It never errors: billing must never drop a
+// sample.
+func (s *Server) billedBytesFor(ctx context.Context, userID int64, in *core.Inbound, up, down int64) int64 {
+	direction := 1.0
+	if u, err := s.Store.GetUserByID(ctx, userID); err == nil && u != nil && u.PlanID != nil {
+		if p, err := s.Store.GetPlanByID(ctx, *u.PlanID); err == nil && p != nil {
+			direction = p.DirectionMultiplier
+		}
+	}
+	node := 1.0
+	if in != nil {
+		node = in.BillingMultiplier
+	}
+	return core.BilledBytes(up, down, direction, node)
 }
 
 // recordInboundSamples records one batch of per-inbound deltas from

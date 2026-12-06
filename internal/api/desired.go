@@ -44,11 +44,13 @@ func (s *Server) activeClientsForInbound(ctx context.Context, inboundID int64) (
 		if core.IsExpired(*u, now) {
 			continue
 		}
-		up, down, err := s.Store.SumTrafficByUser(ctx, u.ID, now.AddDate(0, 0, -30))
+		// Quota on folded bytes (ADR-025): the same number the
+		// scanner reads, so the config filter and the timer agree.
+		billed, err := s.Store.SumBilledTrafficByUser(ctx, u.ID, now.AddDate(0, 0, -30))
 		if err != nil {
 			return nil, err
 		}
-		if core.IsOverLimit(*u, up, down) {
+		if core.IsOverLimitBilled(*u, billed) {
 			continue
 		}
 		out = append(out, c)
@@ -100,6 +102,7 @@ func (s *Server) ensureSS2022ClientKey(ctx context.Context, c *core.Client, meth
 	c.Password = key
 	return key, nil
 }
+
 // tlsSpecForInbound resolves the TLS parameters for a TLS inbound
 // (Trojan + TLS, Hysteria2, ADR-014 §4): the panel domain — an empty
 // stored serverName means the panel domain, anything else must equal

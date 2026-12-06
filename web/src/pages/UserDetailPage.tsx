@@ -240,8 +240,10 @@ export default function UserDetailPage({
         <>
           <p className="muted">
             今日 {fmtBytes(traffic.today_up_bytes + traffic.today_down_bytes)}（上行{' '}
-            {fmtBytes(traffic.today_up_bytes)} / 下行 {fmtBytes(traffic.today_down_bytes)}）· 30 天内{' '}
-            {fmtBytes(traffic.window_up_bytes + traffic.window_down_bytes)} / 上限{' '}
+            {fmtBytes(traffic.today_up_bytes)} / 下行 {fmtBytes(traffic.today_down_bytes)}，计费{' '}
+            {fmtBytes(traffic.today_billed_bytes ?? 0)}）· 30 天内计费{' '}
+            {fmtBytes(traffic.window_billed_bytes ?? 0)}（原始{' '}
+            {fmtBytes(traffic.window_up_bytes + traffic.window_down_bytes)}）/ 上限{' '}
             {traffic.limit_bytes > 0 ? fmtGB(traffic.limit_bytes) : '不限量'}
             {traffic.over_limit && (
               <>
@@ -258,7 +260,7 @@ export default function UserDetailPage({
               <div
                 style={{
                   height: '100%',
-                  width: `${Math.min(100, ((traffic.window_up_bytes + traffic.window_down_bytes) / traffic.limit_bytes) * 100).toFixed(1)}%`,
+                  width: `${Math.min(100, ((traffic.window_billed_bytes ?? 0) / traffic.limit_bytes) * 100).toFixed(1)}%`,
                   background: traffic.over_limit ? '#dc2626' : '#16a34a',
                 }}
               />

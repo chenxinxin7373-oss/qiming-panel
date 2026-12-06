@@ -26,6 +26,15 @@ const (
 // User — users table. traffic_limit_bytes is the plan-derived quota in
 // effect for this user; expires_at is the package expiry.
 //
+// Billing downgrade (v0.2, ADR-025): OriginalPlanID / DowngradedAt /
+// GraceExpiresAt record a downgrade in progress. OriginalPlanID is
+// the plan the user had before expiry (the plan a renewal inside the
+// grace period restores); DowngradedAt is when the scanner switched
+// the user to the fallback plan; GraceExpiresAt is the grace deadline
+// fixed at downgrade time. All three are nil for a user that never
+// downgraded; DowngradedAt/GraceExpiresAt are cleared when the grace
+// period ends and the user finally expires.
+//
 // TOTP (v0.2, ADR-021): TOTPEnabled marks an enrolled authenticator.
 // TOTPSecretEnc is the AES-256-GCM ciphertext of the base32 secret
 // (never plaintext, never a hash — verification needs the secret
@@ -41,6 +50,9 @@ type User struct {
 	ExpiresAt            *time.Time `json:"expires_at,omitempty"`
 	TrafficLimitBytes    int64      `json:"traffic_limit_bytes"`
 	TrafficResetDay      int        `json:"traffic_reset_day"`
+	OriginalPlanID       *int64     `json:"original_plan_id,omitempty"`
+	DowngradedAt         *time.Time `json:"downgraded_at,omitempty"`
+	GraceExpiresAt       *time.Time `json:"grace_expires_at,omitempty"`
 	TOTPEnabled          bool       `json:"totp_enabled"`
 	TOTPSecretEnc        string     `json:"-"`
 	TOTPPendingSecretEnc string     `json:"-"`
@@ -67,15 +79,27 @@ type Session struct {
 
 // Plan — plans table. price_note is a note only; the open-source edition
 // does no payment (architecture doc §6).
+//
+// Billing (v0.2, ADR-025): DirectionMultiplier is the plan's direction
+// rate — 1 = 单向 (up+down ×1), 2 = 双向 (up+down ×2); billed traffic
+// is (up+down) × direction × the inbound's node rate. FallbackPlanID
+// is the plan an expired user downgrades to (nil = no downgrade:
+// expiry stops service as before); GraceDays is the grace period in
+// days during which the downgrade holds and a renewal restores the
+// original plan (0 = no grace: expiry stops service directly, the
+// fallback is never entered).
 type Plan struct {
-	ID                int64     `json:"id"`
-	Name              string    `json:"name"`
-	TrafficLimitBytes int64     `json:"traffic_limit_bytes"`
-	DurationDays      int       `json:"duration_days"`
-	NodeGroupID       *int64    `json:"node_group_id,omitempty"`
-	PriceNote         string    `json:"price_note,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	ID                  int64     `json:"id"`
+	Name                string    `json:"name"`
+	TrafficLimitBytes   int64     `json:"traffic_limit_bytes"`
+	DurationDays        int       `json:"duration_days"`
+	NodeGroupID         *int64    `json:"node_group_id,omitempty"`
+	PriceNote           string    `json:"price_note,omitempty"`
+	DirectionMultiplier float64   `json:"direction_multiplier"`
+	FallbackPlanID      *int64    `json:"fallback_plan_id,omitempty"`
+	GraceDays           int       `json:"grace_days"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
 }
 
 // Server — servers table. AgentTokenHash stores only the hash of the
@@ -126,18 +150,26 @@ type Server struct {
 // Group (migration 012, ADR-015) is a free-text group label, "" =
 // ungrouped. It is display metadata only: changing it never bumps
 // config_version and never triggers an apply.
+//
+// BillingMultiplier (migration 021, ADR-025) is the inbound's node
+// rate: billed traffic on this inbound is (up+down) × the user's
+// plan direction rate × this rate. 1.0 = no markup; 0.1–100. It is
+// billing metadata only: changing it never bumps config_version and
+// never triggers an apply, and it never rewrites history — only
+// traffic recorded after the change is folded at the new rate.
 type Inbound struct {
-	ID             int64  `json:"id"`
-	ServerID       int64  `json:"server_id"`
-	Protocol       string `json:"protocol"` // v0.1: only "vless"
-	Port           int    `json:"port"`
-	Settings       string `json:"settings"`        // JSON
-	StreamSettings string `json:"stream_settings"` // JSON
-	ConfigVersion  int64  `json:"config_version"`
-	SyncStatus     string `json:"sync_status"`           // pending | syncing | synced | failed
-	SyncDetail     string `json:"sync_detail,omitempty"` // last apply failure, '' on success
-	Enabled        bool   `json:"enabled"`
-	Group          string `json:"group"`
+	ID                int64   `json:"id"`
+	ServerID          int64   `json:"server_id"`
+	Protocol          string  `json:"protocol"` // v0.1: only "vless"
+	Port              int     `json:"port"`
+	Settings          string  `json:"settings"`        // JSON
+	StreamSettings    string  `json:"stream_settings"` // JSON
+	BillingMultiplier float64 `json:"billing_multiplier"`
+	ConfigVersion     int64   `json:"config_version"`
+	SyncStatus        string  `json:"sync_status"`           // pending | syncing | synced | failed
+	SyncDetail        string  `json:"sync_detail,omitempty"` // last apply failure, '' on success
+	Enabled           bool    `json:"enabled"`
+	Group             string  `json:"group"`
 	// Sort is the display order on a server (migration 018, ADR-023):
 	// the inbound list, the subscription order and the desired-config
 	// merge all follow (sort, id). New inbounds append at max(sort)+1;
@@ -180,15 +212,22 @@ type Client struct {
 
 // TrafficStat — traffic_stats table: daily per-user, per-node aggregates.
 // Agent reports land as raw rows first, then aggregate by day (doc §6).
+// BilledBytes is the folded (billable) traffic of the same bytes:
+// (up+down) × plan direction rate × inbound node rate, computed once
+// per recorded increment at record time (ADR-025). Up/DownBytes stay
+// the raw counters; BilledBytes is what the quota / over-limit check
+// reads. A multiplier change never rewrites BilledBytes on old rows —
+// only increments recorded after the change fold at the new rate.
 type TrafficStat struct {
-	ID        int64     `json:"id"`
-	UserID    int64     `json:"user_id"`
-	NodeID    int64     `json:"node_id"`
-	Date      string    `json:"date"` // YYYY-MM-DD
-	UpBytes   int64     `json:"up_bytes"`
-	DownBytes int64     `json:"down_bytes"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID          int64     `json:"id"`
+	UserID      int64     `json:"user_id"`
+	NodeID      int64     `json:"node_id"`
+	Date        string    `json:"date"` // YYYY-MM-DD
+	UpBytes     int64     `json:"up_bytes"`
+	DownBytes   int64     `json:"down_bytes"`
+	BilledBytes int64     `json:"billed_bytes"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 // InboundTrafficStat — inbound_traffic_stats table (v0.2 P1, ADR-012):

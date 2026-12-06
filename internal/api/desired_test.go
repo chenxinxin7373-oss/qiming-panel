@@ -166,7 +166,7 @@ func TestDesiredConfigExcludesOverLimitUser(t *testing.T) {
 	}
 	if err := st.RecordTraffic(ctx, &core.TrafficStat{
 		UserID: 2, NodeID: node.ID, Date: time.Now().Format("2006-01-02"),
-		UpBytes: 10, DownBytes: 0,
+		UpBytes: 10, DownBytes: 0, BilledBytes: 10, // default rates: billed = up+down
 	}); err != nil {
 		t.Fatal(err)
 	}
