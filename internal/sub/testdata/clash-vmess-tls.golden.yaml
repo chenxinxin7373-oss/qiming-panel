@@ -1,0 +1,12 @@
+proxies:
+  - name: 启明-香港-15
+    type: vmess
+    server: example.com
+    port: 24465
+    uuid: 22222222-3333-4444-5555-666666666666
+    udp: true
+    cipher: aes-128-gcm
+    alterId: 0
+    network: tcp
+    tls: true
+    servername: panel.example.com

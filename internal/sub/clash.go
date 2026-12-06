@@ -10,7 +10,9 @@ import (
 // RenderClash renders nodes as Clash / Clash.Meta YAML.
 // v0.2: VLESS + REALITY + Vision over TCP, Trojan + REALITY over TCP,
 // Trojan + TLS over TCP, VMess over TCP/WS, Hysteria2 and TUIC over
-// UDP, and Shadowsocks over TCP (ADR-009, ADR-014).
+// UDP, and Shadowsocks over TCP (ADR-009, ADR-014). ADR-019 adds
+// VLESS + WS + TLS, VLESS + gRPC + REALITY, VLESS + XHTTP + REALITY /
+// TLS, VMess + TCP + TLS, Trojan + gRPC + REALITY, and SOCKS5.
 func RenderClash(nodes []Node) (string, error) {
 	var b strings.Builder
 	b.WriteString("proxies:\n")
@@ -26,19 +28,50 @@ func RenderClash(nodes []Node) (string, error) {
 			fmt.Fprintf(&b, "    port: %d\n", n.Port)
 			fmt.Fprintf(&b, "    uuid: %s\n", yamlQuote(n.UUID))
 			b.WriteString("    udp: true\n")
+			// Both REALITY and TLS terminate with a TLS handshake
+			// (ADR-019): Mihomo wants tls: true for both.
 			b.WriteString("    tls: true\n")
 			fmt.Fprintf(&b, "    servername: %s\n", yamlQuote(n.SNI))
-			b.WriteString("    reality-opts:\n")
-			fmt.Fprintf(&b, "      public-key: %s\n", yamlQuote(n.PublicKey))
-			fmt.Fprintf(&b, "      short-id: %s\n", yamlQuote(n.ShortID))
-			// Xray-core >= 26.9.8 rejects a REALITY ClientHello without an
-			// X25519MLKEM768 key share, silently falling back to the decoy
-			// site; Mihomo honours this flag and sends the hybrid share.
-			// Qiming bundles Xray 26.11.9, so this is always true.
-			b.WriteString("      support-x25519mlkem768: true\n")
-			fmt.Fprintf(&b, "    client-fingerprint: %s\n", yamlQuote(n.Fingerprint))
-			fmt.Fprintf(&b, "    flow: %s\n", yamlQuote(n.Flow))
+			if n.Security == "reality" {
+				b.WriteString("    reality-opts:\n")
+				fmt.Fprintf(&b, "      public-key: %s\n", yamlQuote(n.PublicKey))
+				fmt.Fprintf(&b, "      short-id: %s\n", yamlQuote(n.ShortID))
+				// Xray-core >= 26.9.8 rejects a REALITY ClientHello without an
+				// X25519MLKEM768 key share, silently falling back to the decoy
+				// site; Mihomo honours this flag and sends the hybrid share.
+				// Qiming bundles Xray 26.11.9, so this is always true.
+				b.WriteString("      support-x25519mlkem768: true\n")
+				fmt.Fprintf(&b, "    client-fingerprint: %s\n", yamlQuote(n.Fingerprint))
+			}
+			// The Vision flow only runs over TCP+REALITY (ADR-019):
+			// emit it only when the node carries one, so a WS /
+			// gRPC / XHTTP node never gets a flow Mihomo would
+			// reject.
+			if n.Flow != "" {
+				fmt.Fprintf(&b, "    flow: %s\n", yamlQuote(n.Flow))
+			}
 			fmt.Fprintf(&b, "    network: %s\n", yamlQuote(n.Network))
+			switch n.Network {
+			case "ws":
+				b.WriteString("    ws-opts:\n")
+				fmt.Fprintf(&b, "      path: %s\n", yamlQuote(vlessWSPath(n)))
+				if n.WSHost != "" {
+					b.WriteString("      headers:\n")
+					fmt.Fprintf(&b, "        Host: %s\n", yamlQuote(n.WSHost))
+				}
+			case "grpc":
+				b.WriteString("    grpc-opts:\n")
+				fmt.Fprintf(&b, "      grpc-service-name: %s\n", yamlQuote(n.GRPCServiceName))
+			case "xhttp":
+				b.WriteString("    xhttp-opts:\n")
+				fmt.Fprintf(&b, "      path: %s\n", yamlQuote(xhttpPath(n)))
+				if n.XHTTPHost != "" {
+					fmt.Fprintf(&b, "      host: %s\n", yamlQuote(n.XHTTPHost))
+				}
+				if n.XHTTPMode != "" && n.XHTTPMode != "auto" {
+					fmt.Fprintf(&b, "      mode: %s\n", yamlQuote(n.XHTTPMode))
+				}
+			}
 		case "vmess":
 			b.WriteString("    type: vmess\n")
 			fmt.Fprintf(&b, "    server: %s\n", yamlQuote(n.Address))
@@ -55,6 +88,12 @@ func RenderClash(nodes []Node) (string, error) {
 					b.WriteString("      headers:\n")
 					fmt.Fprintf(&b, "        Host: %s\n", yamlQuote(n.WSHost))
 				}
+			}
+			// VMess + TCP + TLS (ADR-019): plain TLS on the panel
+			// domain's certificate, trusted by the system roots.
+			if n.Security == "tls" {
+				b.WriteString("    tls: true\n")
+				fmt.Fprintf(&b, "    servername: %s\n", yamlQuote(n.SNI))
 			}
 		case "hysteria2":
 			b.WriteString("    type: hysteria2\n")
@@ -100,6 +139,17 @@ func RenderClash(nodes []Node) (string, error) {
 			// certificate is the panel domain's, trusted by the
 			// system roots — no public key, no fingerprint.
 			fmt.Fprintf(&b, "    network: %s\n", yamlQuote(n.Network))
+			if n.Network == "grpc" {
+				b.WriteString("    grpc-opts:\n")
+				fmt.Fprintf(&b, "      grpc-service-name: %s\n", yamlQuote(n.GRPCServiceName))
+			}
+		case "socks5":
+			b.WriteString("    type: socks5\n")
+			fmt.Fprintf(&b, "    server: %s\n", yamlQuote(n.Address))
+			fmt.Fprintf(&b, "    port: %d\n", n.Port)
+			fmt.Fprintf(&b, "    username: %s\n", yamlQuote(n.Username))
+			fmt.Fprintf(&b, "    password: %s\n", yamlQuote(n.Password))
+			b.WriteString("    udp: true\n")
 		case "shadowsocks":
 			b.WriteString("    type: ss\n")
 			fmt.Fprintf(&b, "    server: %s\n", yamlQuote(n.Address))
@@ -137,4 +187,22 @@ func vmessWSPath(n Node) string {
 		return "/"
 	}
 	return n.WSPath
+}
+
+// vlessWSPath is the WebSocket path a VLESS node renders ("/vless"
+// when the stored stream had no path — the generator's default).
+func vlessWSPath(n Node) string {
+	if n.WSPath == "" {
+		return "/vless"
+	}
+	return n.WSPath
+}
+
+// xhttpPath is the XHTTP path a node renders ("/xhttp" when the
+// stored stream had no path — the generator's default).
+func xhttpPath(n Node) string {
+	if n.XHTTPPath == "" {
+		return "/xhttp"
+	}
+	return n.XHTTPPath
 }

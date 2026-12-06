@@ -51,7 +51,7 @@ const SS_METHODS = [
   'xchacha20-poly1305',
 ]
 
-type SimpleProtocol = 'vless' | 'trojan' | 'shadowsocks' | 'vmess' | 'hysteria2'
+type SimpleProtocol = 'vless' | 'trojan' | 'shadowsocks' | 'vmess' | 'hysteria2' | 'socks5'
 
 interface SimpleForm {
   protocol: SimpleProtocol
@@ -68,8 +68,18 @@ interface SimpleForm {
   ssPassword: string // SS2022 server key, preserved across edits (not shown)
   trojanSecurity: 'reality' | 'tls' // trojan only: REALITY (default) or TLS (panel-domain cert)
   vmessNetwork: 'tcp' | 'ws' // vmess only
-  wsPath: string // vmess ws path (empty = /vmess)
-  wsHost: string // vmess ws Host header (empty = none)
+  vmessSecurity: '' | 'tls' // vmess only, tcp only: '' = plain, 'tls' = TLS (panel-domain cert)
+  wsPath: string // vmess / vless ws path (empty = /vmess / /vless)
+  wsHost: string // vmess / vless ws Host header (empty = none)
+  // Transport-extension fields (ADR-019): the transport selects
+  // the combination, and the simple form only offers the legal
+  // ones — illegal combinations cannot be selected at all.
+  transport: 'tcp' | 'ws' | 'grpc' | 'xhttp' // vless / trojan only
+  vlessSecurity: 'reality' | 'tls' // vless only, xhttp only: REALITY (default) or TLS
+  grpcServiceName: string // grpc only (empty = grpc)
+  xhttpPath: string // xhttp only (empty = /xhttp)
+  xhttpMode: 'auto' | 'packet-up' | 'stream-up' | 'stream-one' // xhttp only
+  xhttpHost: string // xhttp only (empty = none)
 }
 
 const emptySimpleForm: SimpleForm = {
@@ -87,21 +97,40 @@ const emptySimpleForm: SimpleForm = {
   ssPassword: '',
   trojanSecurity: 'reality',
   vmessNetwork: 'tcp',
+  vmessSecurity: '',
   wsPath: '/vmess',
   wsHost: '',
+  transport: 'tcp',
+  vlessSecurity: 'reality',
+  grpcServiceName: 'grpc',
+  xhttpPath: '/xhttp',
+  xhttpMode: 'auto',
+  xhttpHost: '',
 }
 
-/** True when the simple form builds a TLS inbound (ADR-014 §4):
- * Hysteria2, or Trojan with security=tls. Those need the panel
- * domain's ACME certificate — no dest, no REALITY keypair. */
+/** True when the simple form builds a TLS inbound (ADR-014 §4,
+ * ADR-019): Hysteria2, Trojan + TLS, VLESS + WS + TLS, VLESS +
+ * XHTTP + TLS, or VMess + TCP + TLS. Those need the panel domain's
+ * ACME certificate — no dest, no REALITY keypair. */
 function simpleIsTLS(f: SimpleForm): boolean {
-  return f.protocol === 'hysteria2' || (f.protocol === 'trojan' && f.trojanSecurity === 'tls')
+  if (f.protocol === 'hysteria2') return true
+  if (f.protocol === 'trojan') return f.transport === 'tcp' && f.trojanSecurity === 'tls'
+  if (f.protocol === 'vless') {
+    return f.transport === 'ws' || (f.transport === 'xhttp' && f.vlessSecurity === 'tls')
+  }
+  if (f.protocol === 'vmess') return f.vmessNetwork === 'tcp' && f.vmessSecurity === 'tls'
+  return false
 }
 
-/** True when the simple form builds a REALITY inbound: VLESS, or
- * Trojan with security=reality. Those need the dest + keypair. */
+/** True when the simple form builds a REALITY inbound: VLESS over
+ * TCP / gRPC / XHTTP+REALITY, or Trojan over TCP / gRPC. Those need
+ * the dest + keypair. */
 function simpleIsReality(f: SimpleForm): boolean {
-  return f.protocol === 'vless' || (f.protocol === 'trojan' && f.trojanSecurity === 'reality')
+  if (f.protocol === 'vless') {
+    return f.transport === 'tcp' || f.transport === 'grpc' || (f.transport === 'xhttp' && f.vlessSecurity === 'reality')
+  }
+  if (f.protocol === 'trojan') return f.trojanSecurity === 'reality'
+  return false
 }
 
 /** The REALITY target host the simple form currently points at. */
@@ -116,11 +145,32 @@ function simpleDestHost(f: SimpleForm): string {
  * REALITY stream; VMess is TCP or WS; Hysteria2 and Trojan+TLS are
  * plain TLS on the panel domain's certificate (serverName empty =
  * panel domain, filled in by the server — ADR-014 §4). */
+/** Build the stream_settings JSON for a simple form (used by simple
+ * edit, which PATCHes through the expert endpoint — the server
+ * re-validates it exactly like an expert submission). Shadowsocks
+ * and SOCKS5 are plain TCP with no security; VLESS / Trojan+REALITY
+ * share the REALITY stream (TCP / gRPC / XHTTP); VLESS + WS + TLS,
+ * VLESS + XHTTP + TLS, Trojan + TLS and VMess + TCP + TLS are plain
+ * TLS on the panel domain's certificate (serverName empty = panel
+ * domain, filled in by the server — ADR-014 §4); VMess is TCP or
+ * WS. The transport selects the combination — only the legal ones
+ * are reachable from the simple form (ADR-019). */
 function buildSimpleStream(f: SimpleForm): string {
-  if (f.protocol === 'shadowsocks') {
+  if (f.protocol === 'shadowsocks' || f.protocol === 'socks5') {
     return JSON.stringify({ network: 'tcp' }, null, 2)
   }
   if (f.protocol === 'vmess') {
+    if (f.vmessSecurity === 'tls') {
+      return JSON.stringify(
+        {
+          network: 'tcp',
+          security: 'tls',
+          tlsSettings: { serverName: '' },
+        },
+        null,
+        2,
+      )
+    }
     if (f.vmessNetwork === 'ws') {
       const ws: { path: string; headers?: { Host: string } } = { path: f.wsPath.trim() || '/vmess' }
       if (f.wsHost.trim()) ws.headers = { Host: f.wsHost.trim() }
@@ -139,7 +189,7 @@ function buildSimpleStream(f: SimpleForm): string {
       2,
     )
   }
-  if (f.protocol === 'trojan' && f.trojanSecurity === 'tls') {
+  if (f.protocol === 'trojan' && f.transport === 'tcp' && f.trojanSecurity === 'tls') {
     return JSON.stringify(
       {
         network: 'tcp',
@@ -150,23 +200,81 @@ function buildSimpleStream(f: SimpleForm): string {
       2,
     )
   }
-  const host = simpleDestHost(f)
-  return JSON.stringify(
-    {
-      network: 'tcp',
-      security: 'reality',
-      realitySettings: {
-        dest: `${host}:443`,
-        serverNames: [host],
-        privateKey: f.privateKey,
-        publicKey: f.publicKey,
-        shortId: f.shortId,
-        fingerprint: f.fingerprint,
+  if (f.protocol === 'vless' && f.transport === 'ws') {
+    // VLESS + WS + TLS (ADR-019): TLS on the panel domain's
+    // certificate; the ws host rides top-level (Xray 26.11.9
+    // deprecated headers.Host).
+    const ws: { path: string; host?: string } = { path: f.wsPath.trim() || '/vless' }
+    if (f.wsHost.trim()) ws.host = f.wsHost.trim()
+    return JSON.stringify(
+      {
+        network: 'ws',
+        security: 'tls',
+        tlsSettings: { serverName: '' },
+        wsSettings: ws,
       },
+      null,
+      2,
+    )
+  }
+  if (f.protocol === 'vless' && f.transport === 'xhttp' && f.vlessSecurity === 'tls') {
+    const xhttp: { path: string; mode: string; host?: string } = {
+      path: f.xhttpPath.trim() || '/xhttp',
+      mode: f.xhttpMode,
+    }
+    if (f.xhttpHost.trim()) xhttp.host = f.xhttpHost.trim()
+    return JSON.stringify(
+      {
+        network: 'xhttp',
+        security: 'tls',
+        tlsSettings: { serverName: '' },
+        xhttpSettings: xhttp,
+      },
+      null,
+      2,
+    )
+  }
+  // The REALITY combinations: VLESS / Trojan over TCP, gRPC or
+  // XHTTP. The stream differs only in the network + the
+  // transport settings; the realitySettings are shared.
+  const host = simpleDestHost(f)
+  const stream: {
+    network: string
+    security: string
+    realitySettings: {
+      dest: string
+      serverNames: string[]
+      privateKey: string
+      publicKey: string
+      shortId: string
+      fingerprint: string
+    }
+    grpcSettings?: { serviceName: string }
+    xhttpSettings?: { path: string; mode: string; host?: string }
+  } = {
+    network: f.transport,
+    security: 'reality',
+    realitySettings: {
+      dest: `${host}:443`,
+      serverNames: [host],
+      privateKey: f.privateKey,
+      publicKey: f.publicKey,
+      shortId: f.shortId,
+      fingerprint: f.fingerprint,
     },
-    null,
-    2,
-  )
+  }
+  if (f.transport === 'grpc') {
+    stream.grpcSettings = { serviceName: f.grpcServiceName.trim() || 'grpc' }
+  }
+  if (f.transport === 'xhttp') {
+    const xhttp: { path: string; mode: string; host?: string } = {
+      path: f.xhttpPath.trim() || '/xhttp',
+      mode: f.xhttpMode,
+    }
+    if (f.xhttpHost.trim()) xhttp.host = f.xhttpHost.trim()
+    stream.xhttpSettings = xhttp
+  }
+  return JSON.stringify(stream, null, 2)
 }
 
 /** Build the settings JSON for a simple form. Shadowsocks carries the
@@ -174,6 +282,9 @@ function buildSimpleStream(f: SimpleForm): string {
  * Hysteria2 carry only the empty clients template — membership is
  * merged from the clients table at apply time. */
 function buildSimpleSettings(f: SimpleForm): string {
+  if (f.protocol === 'socks5') {
+    return JSON.stringify({ auth: 'password', accounts: [] }, null, 2)
+  }
   if (f.protocol === 'shadowsocks') {
     const obj: { method: string; password?: string; clients: unknown[] } = {
       method: f.ssMethod,
@@ -215,6 +326,16 @@ function parseSimpleInbound(ib: Inbound, nodeName: string): SimpleForm | null {
       }
       wsSettings?: {
         path?: string
+        host?: string
+        headers?: { Host?: string }
+      }
+      grpcSettings?: {
+        serviceName?: string
+      }
+      xhttpSettings?: {
+        path?: string
+        mode?: string
+        host?: string
         headers?: { Host?: string }
       }
       tlsSettings?: {
@@ -241,12 +362,28 @@ function parseSimpleInbound(ib: Inbound, nodeName: string): SimpleForm | null {
       if (stream?.network !== 'hysteria' || stream?.security !== 'tls') return null
       return { ...base, protocol: 'hysteria2' }
     }
+    if (ib.protocol === 'socks5') {
+      // SOCKS5 (ADR-019): plain TCP, no security, accounts merged
+      // from the clients table at apply time — the stored template
+      // is just auth + an empty accounts list.
+      if (stream?.network !== 'tcp') return null
+      if (stream?.security && stream.security !== 'none') return null
+      return { ...base, protocol: 'socks5' }
+    }
     if (ib.protocol === 'vmess') {
       // TCP or WS; the cipher stays the server default (aes-128-gcm)
       // unless an expert changed it — a non-default cipher makes
       // this an expert inbound (the simple form has no cipher field).
       if (stream?.network !== 'tcp' && stream?.network !== 'ws') return null
       if (settings?.security && settings.security !== 'aes-128-gcm') return null
+      if (stream?.network === 'tcp' && stream?.security === 'tls') {
+        // VMess + TCP + TLS (ADR-019): plain TLS on the panel
+        // domain's certificate (stored serverName empty = panel
+        // domain); a non-empty serverName is an expert inbound.
+        if (stream.tlsSettings?.serverName) return null
+        return { ...base, protocol: 'vmess', vmessNetwork: 'tcp', vmessSecurity: 'tls' }
+      }
+      if (stream?.security === 'tls') return null
       if (stream?.network === 'ws') {
         return {
           ...base,
@@ -258,11 +395,86 @@ function parseSimpleInbound(ib: Inbound, nodeName: string): SimpleForm | null {
       }
       return { ...base, protocol: 'vmess', vmessNetwork: 'tcp' }
     }
+    if (ib.protocol === 'vless' && stream?.network === 'ws' && stream?.security === 'tls') {
+      // VLESS + WS + TLS (ADR-019): plain TLS on the panel
+      // domain's certificate; the ws host rides top-level.
+      if (stream.tlsSettings?.serverName) return null
+      return {
+        ...base,
+        protocol: 'vless',
+        transport: 'ws',
+        wsPath: stream.wsSettings?.path ?? '/vless',
+        wsHost: stream.wsSettings?.host ?? stream.wsSettings?.headers?.Host ?? '',
+      }
+    }
     if (ib.protocol === 'trojan' && stream?.security === 'tls') {
       // Trojan + TLS (ADR-014 §4): plain TLS on the panel domain's
       // certificate, no dest, no keypair.
       if (stream?.network !== 'tcp') return null
       return { ...base, protocol: 'trojan', trojanSecurity: 'tls' }
+    }
+    if (stream?.network === 'grpc' && stream?.security === 'reality') {
+      // VLESS / Trojan + gRPC + REALITY (ADR-019): the reality
+      // settings are the same as the TCP case, plus the service
+      // name.
+      if (ib.protocol !== 'vless' && ib.protocol !== 'trojan') return null
+      const r = stream.realitySettings
+      if (!r || typeof r.dest !== 'string' || !Array.isArray(r.serverNames) || !r.privateKey || !r.publicKey || !r.shortId) return null
+      if (ib.protocol === 'vless' && settings?.decryption !== 'none') return null
+      if (ib.protocol === 'trojan' && settings?.decryption) return null
+      const host = String(r.serverNames[0] ?? r.dest).split(':')[0]
+      const preset = DEST_PRESETS.includes(host) ? host : 'custom'
+      return {
+        ...base,
+        protocol: ib.protocol,
+        transport: 'grpc',
+        grpcServiceName: stream.grpcSettings?.serviceName ?? 'grpc',
+        destPreset: preset,
+        destCustom: preset === 'custom' ? host : '',
+        fingerprint: r.fingerprint || 'chrome',
+        privateKey: r.privateKey,
+        publicKey: r.publicKey,
+        shortId: r.shortId,
+      }
+    }
+    if (stream?.network === 'xhttp' && ib.protocol === 'vless') {
+      // VLESS + XHTTP + REALITY / TLS (ADR-019).
+      const xh = stream.xhttpSettings
+      if (!xh || typeof xh.path !== 'string' || !xh.path.startsWith('/')) return null
+      if (xh.mode && !['auto', 'packet-up', 'stream-up', 'stream-one'].includes(xh.mode)) return null
+      if (stream.security === 'tls') {
+        if (stream.tlsSettings?.serverName) return null
+        return {
+          ...base,
+          protocol: 'vless',
+          transport: 'xhttp',
+          vlessSecurity: 'tls',
+          xhttpPath: xh.path,
+          xhttpMode: (xh.mode ?? 'auto') as SimpleForm['xhttpMode'],
+          xhttpHost: xh.host ?? xh.headers?.Host ?? '',
+        }
+      }
+      if (stream.security !== 'reality') return null
+      const r = stream.realitySettings
+      if (!r || typeof r.dest !== 'string' || !Array.isArray(r.serverNames) || !r.privateKey || !r.publicKey || !r.shortId) return null
+      if (settings?.decryption !== 'none') return null
+      const host = String(r.serverNames[0] ?? r.dest).split(':')[0]
+      const preset = DEST_PRESETS.includes(host) ? host : 'custom'
+      return {
+        ...base,
+        protocol: 'vless',
+        transport: 'xhttp',
+        vlessSecurity: 'reality',
+        xhttpPath: xh.path,
+        xhttpMode: (xh.mode ?? 'auto') as SimpleForm['xhttpMode'],
+        xhttpHost: xh.host ?? xh.headers?.Host ?? '',
+        destPreset: preset,
+        destCustom: preset === 'custom' ? host : '',
+        fingerprint: r.fingerprint || 'chrome',
+        privateKey: r.privateKey,
+        publicKey: r.publicKey,
+        shortId: r.shortId,
+      }
     }
     if (stream?.network !== 'tcp') return null
     if (ib.protocol !== 'vless' && ib.protocol !== 'trojan') return null
@@ -349,13 +561,14 @@ function isEmptyStopped(ib: Inbound) {
 function validateForm(f: InboundForm): string | null {
   const port = Number(f.port)
   if (!Number.isInteger(port) || port < 1 || port > 65535) return '端口必须是 1–65535 的整数'
-  if (f.protocol !== 'vless' && f.protocol !== 'trojan' && f.protocol !== 'shadowsocks' && f.protocol !== 'vmess' && f.protocol !== 'hysteria2') {
-    return '协议只支持 vless / trojan / shadowsocks / vmess / hysteria2'
+  if (f.protocol !== 'vless' && f.protocol !== 'trojan' && f.protocol !== 'shadowsocks' && f.protocol !== 'vmess' && f.protocol !== 'hysteria2' && f.protocol !== 'socks5') {
+    return '协议只支持 vless / trojan / shadowsocks / vmess / hysteria2 / socks5'
   }
   let settings: {
     method?: string
     password?: string
     security?: string
+    auth?: string
     clients?: { password?: string; method?: string }[]
   }
   try {
@@ -374,6 +587,13 @@ function validateForm(f: InboundForm): string | null {
     }
     return null
   }
+  if (f.protocol === 'socks5' && settings.auth && settings.auth !== 'password') {
+    // SOCKS5 (ADR-019): plain TCP, no security; settings carry
+    // auth + the accounts template (merged from clients at
+    // apply time, so the template is empty). The stream check
+    // below (network tcp, no security) still runs.
+    return 'SOCKS5 的 settings.auth 必须是 "password"'
+  }
   let stream: {
     network?: string
     security?: string
@@ -386,6 +606,17 @@ function validateForm(f: InboundForm): string | null {
     }
     wsSettings?: {
       path?: string
+      host?: string
+      headers?: { Host?: string }
+    }
+    grpcSettings?: {
+      serviceName?: string
+    }
+    xhttpSettings?: {
+      path?: string
+      mode?: string
+      host?: string
+      headers?: { Host?: string }
     }
     tlsSettings?: {
       serverName?: string
@@ -405,6 +636,17 @@ function validateForm(f: InboundForm): string | null {
     if (settings.security && !['auto', 'none', 'zero', 'aes-128-gcm', 'chacha20-poly1305'].includes(settings.security)) {
       return `不支持的 VMess 加密方式：${settings.security}`
     }
+    if (stream.security && stream.security !== 'none' && stream.security !== 'tls') {
+      return 'VMess 只支持明文或 TLS（stream_settings.security 必须是 "tls" 或留空）'
+    }
+    if (stream.security === 'tls') {
+      // VMess + TCP + TLS (ADR-019): plain TLS on the panel
+      // domain's certificate. serverName 留空即面板域名；自定义
+      // 域名不支持。
+      if (stream.network !== 'tcp') return 'VMess + TLS 只支持 TCP（WS + TLS 不提供）'
+      if (!stream.tlsSettings) return 'VMess + TLS 的 stream_settings.tlsSettings 必填'
+      if (stream.tlsSettings.serverName) return 'TLS 只支持面板域名（tlsSettings.serverName 留空即面板域名，自定义域名不支持）'
+    }
     return null
   }
   if (f.protocol === 'hysteria2') {
@@ -413,14 +655,56 @@ function validateForm(f: InboundForm): string | null {
     if (!stream.tlsSettings) return 'Hysteria2 的 stream_settings.tlsSettings 必填（serverName 留空即面板域名）'
     return null
   }
-  if (stream.security === 'tls') {
-    // Trojan + TLS (ADR-014 §4): plain TLS on the panel domain's
-    // certificate. serverName 留空即面板域名；自定义域名不支持。
-    if (f.protocol !== 'trojan') return '只有 Trojan 支持 TLS（VLESS 只支持 REALITY）'
-    if (!stream.tlsSettings) return 'Trojan + TLS 的 stream_settings.tlsSettings 必填'
+  if (f.protocol === 'socks5') {
+    if (stream.network !== 'tcp') return 'SOCKS5 只支持 TCP（stream_settings.network 必须是 "tcp"）'
+    if (stream.security && stream.security !== 'none') return 'SOCKS5 不支持加密（stream_settings.security 必须留空）'
     return null
   }
-  if (stream.security !== 'reality') return 'VLESS / Trojan 只支持 reality 或 tls（Trojan + TLS 需要面板域名证书，须开启 ACME）'
+  if (stream.security === 'tls') {
+    // TLS combinations (ADR-014 §4, ADR-019): plain TLS on the
+    // panel domain's certificate. serverName 留空即面板域名；
+    // 自定义域名不支持。
+    if (!stream.tlsSettings) return 'TLS 的 stream_settings.tlsSettings 必填'
+    if (stream.tlsSettings.serverName) return 'TLS 只支持面板域名（tlsSettings.serverName 留空即面板域名，自定义域名不支持）'
+    if (f.protocol === 'trojan') {
+      if (stream.network !== 'tcp') return 'Trojan + TLS 只支持 TCP'
+      return null
+    }
+    if (f.protocol === 'vless') {
+      if (stream.network === 'ws') {
+        if (!stream.wsSettings?.path?.startsWith('/')) return 'VLESS + WS + TLS 的 wsSettings.path 必填（以 / 开头）'
+        return null
+      }
+      if (stream.network === 'xhttp') {
+        const xhErr = checkXHTTP(stream)
+        if (xhErr) return xhErr
+        return null
+      }
+      return 'VLESS + TLS 只支持 WS 或 XHTTP（TCP + TLS 不提供）'
+    }
+    return '只有 Trojan / VLESS 支持 TLS'
+  }
+  if (stream.security !== 'reality') return 'VLESS / Trojan 只支持 reality 或 tls（TLS 需要面板域名证书，须开启 ACME）'
+  // REALITY combinations (ADR-019): VLESS over TCP / gRPC /
+  // XHTTP, Trojan over TCP / gRPC.
+  if (f.protocol === 'vless') {
+    if (stream.network !== 'tcp' && stream.network !== 'grpc' && stream.network !== 'xhttp') {
+      return 'VLESS + REALITY 只支持 tcp / grpc / xhttp（stream_settings.network）'
+    }
+  } else if (f.protocol === 'trojan') {
+    if (stream.network !== 'tcp' && stream.network !== 'grpc') {
+      return 'Trojan + REALITY 只支持 tcp / grpc（stream_settings.network）'
+    }
+  } else {
+    return '只有 VLESS / Trojan 支持 REALITY'
+  }
+  if (stream.network === 'grpc' && !stream.grpcSettings?.serviceName) {
+    return 'gRPC 的 stream_settings.grpcSettings.serviceName 必填'
+  }
+  if (stream.network === 'xhttp') {
+    const xhErr = checkXHTTP(stream)
+    if (xhErr) return xhErr
+  }
   const r = stream.realitySettings
   if (!r) return 'stream_settings.realitySettings 必填'
   if (!r.dest) return 'realitySettings.dest 必填（回落目标，如 www.example.com:443）'
@@ -428,6 +712,20 @@ function validateForm(f: InboundForm): string | null {
   if (!r.privateKey || r.privateKey.includes('请填入')) return 'realitySettings.privateKey 必填，请用 `xray x25519` 生成密钥对'
   if (!r.publicKey || r.publicKey.includes('请填入')) return 'realitySettings.publicKey 必填，请用 `xray x25519` 生成密钥对'
   if (!r.shortId) return 'realitySettings.shortId 必填（Xray 要求非空 shortIds，如 "a1b2c3d4"，8 位十六进制）'
+  return null
+}
+
+/** XHTTP transport field check shared by the TLS and REALITY
+ * branches above: path must start with /, mode must be one of the
+ * four Xray modes. */
+function checkXHTTP(stream: {
+  xhttpSettings?: { path?: string; mode?: string }
+}): string | null {
+  const xh = stream.xhttpSettings
+  if (!xh?.path?.startsWith('/')) return 'XHTTP 的 stream_settings.xhttpSettings.path 必填（以 / 开头，如 /xhttp）'
+  if (xh.mode && !['auto', 'packet-up', 'stream-up', 'stream-one'].includes(xh.mode)) {
+    return `不支持的 XHTTP 模式：${xh.mode}（只支持 auto / packet-up / stream-up / stream-one）`
+  }
   return null
 }
 
@@ -453,36 +751,59 @@ function SimpleInboundFields(props: {
   const host = simpleDestHost(f)
   const probe = host ? props.probeResults[`${host}:443`] : undefined
   const isSS = f.protocol === 'shadowsocks'
+  const isSocks5 = f.protocol === 'socks5'
   const isTrojan = f.protocol === 'trojan'
   const isVmess = f.protocol === 'vmess'
   const isHy2 = f.protocol === 'hysteria2'
   const isTLS = simpleIsTLS(f)
+  const isReality = simpleIsReality(f)
   return (
     <>
       <label className="field">
         <span>协议 *</span>
-        <select value={f.protocol} onChange={(e) => setF({ ...f, protocol: e.target.value as SimpleForm['protocol'] })}>
-          <option value="vless">VLESS + REALITY（TCP + Vision）</option>
-          <option value="trojan">Trojan（REALITY 或 TLS）</option>
-          <option value="vmess">VMess（TCP 或 WebSocket）</option>
+        <select
+          value={f.protocol}
+          onChange={(e) => {
+            // Switching protocol resets the transport to a legal
+            // default for the new protocol (ADR-019): the simple
+            // form only ever offers legal combinations, so a stale
+            // transport from the old protocol can never survive.
+            const protocol = e.target.value as SimpleForm['protocol']
+            setF({ ...f, protocol, transport: 'tcp', vlessSecurity: 'reality', trojanSecurity: 'reality', vmessSecurity: '', vmessNetwork: 'tcp' })
+          }}
+        >
+          <option value="vless">VLESS（TCP / WS / gRPC / XHTTP）</option>
+          <option value="trojan">Trojan（TCP / gRPC）</option>
+          <option value="vmess">VMess（TCP / WebSocket / TLS）</option>
           <option value="hysteria2">Hysteria2（UDP + TLS）</option>
           <option value="shadowsocks">Shadowsocks（TCP）</option>
+          <option value="socks5">SOCKS5（TCP，无加密）</option>
         </select>
         <small>
           {isSS
             ? 'Shadowsocks 不用域名和密钥：只选加密方法，服务器自动生成密钥。'
-            : isVmess
-              ? 'VMess：客户端凭据是 UUID，默认 aes-128-gcm；WebSocket 传输可填路径和 Host（走 CDN / 反代时用）。'
-              : isHy2
-                ? 'Hysteria2：UDP + TLS，凭据是密码；用面板域名的 ACME 证书，须已开启 ACME。无混淆、无端口跳跃。'
-                : isTrojan && f.trojanSecurity === 'tls'
-                  ? 'Trojan + TLS：用面板域名的 ACME 证书（须已开启 ACME），不用 REALITY 域名和密钥对。'
-                  : isTrojan
-                    ? 'Trojan + REALITY：和 VLESS 一样的 REALITY 配置，只是客户端凭据是密码而不是 UUID。'
-                    : 'VLESS + REALITY：客户端凭据是 UUID，订阅里最常用。'}
+            : isSocks5
+              ? 'SOCKS5：无加密、无 TLS，客户端凭据是面板用户名 + 每用户密码；只填端口即可。'
+              : isVmess
+                ? 'VMess：客户端凭据是 UUID，默认 aes-128-gcm；WebSocket 传输可填路径和 Host（走 CDN / 反代时用），TCP 可开 TLS（面板域名证书）。'
+                : isHy2
+                  ? 'Hysteria2：UDP + TLS，凭据是密码；用面板域名的 ACME 证书，须已开启 ACME。无混淆、无端口跳跃。'
+                  : isTrojan && f.trojanSecurity === 'tls'
+                    ? 'Trojan + TLS：用面板域名的 ACME 证书（须已开启 ACME），不用 REALITY 域名和密钥对。'
+                    : isTrojan && f.transport === 'grpc'
+                      ? 'Trojan + gRPC + REALITY：和 VLESS 一样的 REALITY 配置，只是客户端凭据是密码而不是 UUID；gRPC 服务名默认 grpc。'
+                      : isTrojan
+                        ? 'Trojan + REALITY：和 VLESS 一样的 REALITY 配置，只是客户端凭据是密码而不是 UUID。'
+                        : f.transport === 'ws'
+                          ? 'VLESS + WS + TLS：WebSocket 走 443 常见端口，用面板域名的 ACME 证书（须已开启 ACME）；路径和 Host 可走 CDN / 反代。'
+                          : f.transport === 'grpc'
+                            ? 'VLESS + gRPC + REALITY：客户端凭据是 UUID，gRPC 服务名默认 grpc。'
+                            : f.transport === 'xhttp'
+                              ? 'VLESS + XHTTP：新一代 HTTP 传输，可走 CDN / 反代；REALITY 用域名 + 密钥对，TLS 用面板域名证书（须开启 ACME）。'
+                              : 'VLESS + REALITY：客户端凭据是 UUID，订阅里最常用。'}
         </small>
       </label>
-      {isTrojan && (
+      {isTrojan && f.transport === 'tcp' && (
         <label className="field">
           <span>Trojan 安全层 *</span>
           <select value={f.trojanSecurity} onChange={(e) => setF({ ...f, trojanSecurity: e.target.value as 'reality' | 'tls' })}>
@@ -490,6 +811,58 @@ function SimpleInboundFields(props: {
             <option value="tls">TLS（面板域名证书，须开启 ACME）</option>
           </select>
         </label>
+      )}
+      {f.protocol === 'vless' && (
+        <label className="field">
+          <span>传输 *</span>
+          <select value={f.transport} onChange={(e) => setF({ ...f, transport: e.target.value as SimpleForm['transport'] })}>
+            <option value="tcp">TCP + REALITY（Vision，最常用）</option>
+            <option value="ws">WebSocket + TLS（可走 CDN / 反代）</option>
+            <option value="grpc">gRPC + REALITY</option>
+            <option value="xhttp">XHTTP + REALITY / TLS（新一代 HTTP 传输）</option>
+          </select>
+          <small>只列出 VLESS 的合法组合：非法组合（如 WS + REALITY）根本选不出来。</small>
+        </label>
+      )}
+      {isTrojan && (
+        <label className="field">
+          <span>传输 *</span>
+          <select value={f.transport} onChange={(e) => setF({ ...f, transport: e.target.value as SimpleForm['transport'] })}>
+            <option value="tcp">TCP（REALITY 或 TLS）</option>
+            <option value="grpc">gRPC + REALITY</option>
+          </select>
+          <small>只列出 Trojan 的合法组合：gRPC 只配 REALITY，WS / XHTTP 不提供。</small>
+        </label>
+      )}
+      {f.protocol === 'vless' && f.transport === 'xhttp' && (
+        <label className="field">
+          <span>XHTTP 安全层 *</span>
+          <select value={f.vlessSecurity} onChange={(e) => setF({ ...f, vlessSecurity: e.target.value as 'reality' | 'tls' })}>
+            <option value="reality">REALITY（域名 + 密钥对）</option>
+            <option value="tls">TLS（面板域名证书，须开启 ACME）</option>
+          </select>
+        </label>
+      )}
+      {isVmess && (
+        <>
+          <label className="field">
+            <span>传输 *</span>
+            <select value={f.vmessNetwork} onChange={(e) => setF({ ...f, vmessNetwork: e.target.value as 'tcp' | 'ws' })}>
+              <option value="tcp">TCP（直连）</option>
+              <option value="ws">WebSocket（可走 CDN / 反代）</option>
+            </select>
+          </label>
+          {f.vmessNetwork === 'tcp' && (
+            <label className="field">
+              <span>安全层 *</span>
+              <select value={f.vmessSecurity} onChange={(e) => setF({ ...f, vmessSecurity: e.target.value as '' | 'tls' })}>
+                <option value="">明文（默认）</option>
+                <option value="tls">TLS（面板域名证书，须开启 ACME）</option>
+              </select>
+              <small>VMess + TLS 只提供 TCP；WS + TLS 不提供。</small>
+            </label>
+          )}
+        </>
       )}
       <label className="field">
         <span>端口 *</span>
@@ -533,7 +906,7 @@ function SimpleInboundFields(props: {
         />
         <small>自由填写的分组标签；入站列表和探针页可以按分组筛选。改分组不触发下发。</small>
       </label>
-      {isSS ? (
+      {isSS && (
         <label className="field">
           <span>加密方法 *</span>
           <select value={f.ssMethod} onChange={(e) => setF({ ...f, ssMethod: e.target.value })}>
@@ -548,36 +921,68 @@ function SimpleInboundFields(props: {
             密钥由服务器自动生成：SS2022 是定长密钥，每用户一把；传统方法是每用户一个随机密码。
           </small>
         </label>
-      ) : isVmess ? (
+      )}
+      {isSocks5 && (
+        <div className="field">
+          <span>账号</span>
+          <small>
+            SOCKS5 不用域名、密钥和证书：只填端口。客户端用面板用户名登录，密码是每用户自动生成的密码（和 Trojan / Shadowsocks 传统方法一样）。
+            注意：SOCKS5 没有 per-user 流量标识，流量统计只能按入站汇总，超量 / 到期扫描按用户不生效。
+          </small>
+        </div>
+      )}
+      {((f.protocol === 'vless' && f.transport === 'ws') || (isVmess && f.vmessNetwork === 'ws')) && (
         <>
           <label className="field">
-            <span>传输 *</span>
-            <select value={f.vmessNetwork} onChange={(e) => setF({ ...f, vmessNetwork: e.target.value as 'tcp' | 'ws' })}>
-              <option value="tcp">TCP（直连）</option>
-              <option value="ws">WebSocket（可走 CDN / 反代）</option>
-            </select>
+            <span>WebSocket 路径</span>
+            <input value={f.wsPath} onChange={(e) => setF({ ...f, wsPath: e.target.value })} placeholder={f.protocol === 'vless' ? '/vless' : '/vmess'} />
+            <small>留空默认 {f.protocol === 'vless' ? '/vless' : '/vmess'}；反代时填反代的路径。</small>
           </label>
-          {f.vmessNetwork === 'ws' && (
-            <>
-              <label className="field">
-                <span>WebSocket 路径</span>
-                <input value={f.wsPath} onChange={(e) => setF({ ...f, wsPath: e.target.value })} placeholder="/vmess" />
-                <small>留空默认 /vmess；反代时填反代的路径。</small>
-              </label>
-              <label className="field">
-                <span>WebSocket Host</span>
-                <input value={f.wsHost} onChange={(e) => setF({ ...f, wsHost: e.target.value })} placeholder="留空则不发 Host 头" />
-                <small>走 CDN 时填 CDN 域名；直连留空。</small>
-              </label>
-            </>
-          )}
+          <label className="field">
+            <span>WebSocket Host</span>
+            <input value={f.wsHost} onChange={(e) => setF({ ...f, wsHost: e.target.value })} placeholder="留空则不发 Host 头" />
+            <small>走 CDN 时填 CDN 域名；直连留空。</small>
+          </label>
         </>
-      ) : isTLS ? (
+      )}
+      {(f.protocol === 'vless' || isTrojan) && f.transport === 'grpc' && (
+        <label className="field">
+          <span>gRPC 服务名</span>
+          <input value={f.grpcServiceName} onChange={(e) => setF({ ...f, grpcServiceName: e.target.value })} placeholder="grpc" />
+          <small>留空默认 grpc；客户端按 /服务名/Tun 连接。</small>
+        </label>
+      )}
+      {f.protocol === 'vless' && f.transport === 'xhttp' && (
+        <>
+          <label className="field">
+            <span>XHTTP 路径</span>
+            <input value={f.xhttpPath} onChange={(e) => setF({ ...f, xhttpPath: e.target.value })} placeholder="/xhttp" />
+            <small>留空默认 /xhttp；反代时填反代的路径。</small>
+          </label>
+          <label className="field">
+            <span>XHTTP 模式</span>
+            <select value={f.xhttpMode} onChange={(e) => setF({ ...f, xhttpMode: e.target.value as SimpleForm['xhttpMode'] })}>
+              <option value="auto">auto（自动，兼容所有客户端）</option>
+              <option value="packet-up">packet-up</option>
+              <option value="stream-up">stream-up</option>
+              <option value="stream-one">stream-one</option>
+            </select>
+            <small>服务端 auto 接受所有模式；一般不用改。</small>
+          </label>
+          <label className="field">
+            <span>XHTTP Host</span>
+            <input value={f.xhttpHost} onChange={(e) => setF({ ...f, xhttpHost: e.target.value })} placeholder="留空则不发 Host 头" />
+            <small>走 CDN 时填 CDN 域名；直连留空。注意：SingBox 客户端没有 XHTTP 传输，XHTTP 节点不会出现在 SingBox 订阅里。</small>
+          </label>
+        </>
+      )}
+      {isTLS && (
         <div className="field">
           <span>证书</span>
           <small>使用面板域名的 ACME 证书（证书页可见），由服务器自动分发给 Xray，无需填域名和密钥。未开启 ACME 时创建会失败，请先在证书页开启。</small>
         </div>
-      ) : (
+      )}
+      {isReality && (
         <>
       <label className="field">
         <span>REALITY 域名 *</span>
@@ -927,16 +1332,56 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
       }
       if (simpleForm.protocol === 'shadowsocks') {
         body.method = simpleForm.ssMethod
+      } else if (simpleForm.protocol === 'socks5') {
+        // SOCKS5: only the port — no dest, no keypair, no cert.
       } else if (simpleForm.protocol === 'vmess') {
         body.network = simpleForm.vmessNetwork
-        if (simpleForm.vmessNetwork === 'ws') {
+        if (simpleForm.vmessSecurity === 'tls') {
+          body.security = 'tls'
+        } else if (simpleForm.vmessNetwork === 'ws') {
           body.ws_path = simpleForm.wsPath.trim() || '/vmess'
           if (simpleForm.wsHost.trim()) body.ws_host = simpleForm.wsHost.trim()
         }
       } else if (simpleForm.protocol === 'hysteria2') {
         // TLS on the panel-domain certificate: nothing to send.
-      } else if (simpleForm.protocol === 'trojan' && simpleForm.trojanSecurity === 'tls') {
-        body.security = 'tls'
+      } else if (simpleForm.protocol === 'vless' || simpleForm.protocol === 'trojan') {
+        // Transport-extension combinations (ADR-019): the transport
+        // selects the combination; the server rejects the illegal
+        // ones, but the form cannot produce them in the first place.
+        body.transport = simpleForm.transport
+        if (simpleForm.transport === 'ws') {
+          body.security = 'tls'
+          body.ws_path = simpleForm.wsPath.trim() || '/vless'
+          if (simpleForm.wsHost.trim()) body.ws_host = simpleForm.wsHost.trim()
+        } else if (simpleForm.transport === 'grpc') {
+          body.security = 'reality'
+          body.dest = simpleDestHost(simpleForm)
+          body.fingerprint = simpleForm.fingerprint
+          body.private_key = simpleForm.privateKey
+          body.public_key = simpleForm.publicKey
+          body.short_id = simpleForm.shortId
+          body.grpc_service_name = simpleForm.grpcServiceName.trim() || 'grpc'
+        } else if (simpleForm.transport === 'xhttp') {
+          body.security = simpleForm.vlessSecurity
+          body.xhttp_path = simpleForm.xhttpPath.trim() || '/xhttp'
+          body.xhttp_mode = simpleForm.xhttpMode
+          if (simpleForm.xhttpHost.trim()) body.xhttp_host = simpleForm.xhttpHost.trim()
+          if (simpleForm.vlessSecurity === 'reality') {
+            body.dest = simpleDestHost(simpleForm)
+            body.fingerprint = simpleForm.fingerprint
+            body.private_key = simpleForm.privateKey
+            body.public_key = simpleForm.publicKey
+            body.short_id = simpleForm.shortId
+          }
+        } else if (simpleForm.protocol === 'trojan' && simpleForm.trojanSecurity === 'tls') {
+          body.security = 'tls'
+        } else {
+          body.dest = simpleDestHost(simpleForm)
+          body.fingerprint = simpleForm.fingerprint
+          body.private_key = simpleForm.privateKey
+          body.public_key = simpleForm.publicKey
+          body.short_id = simpleForm.shortId
+        }
       } else {
         body.dest = simpleDestHost(simpleForm)
         body.fingerprint = simpleForm.fingerprint

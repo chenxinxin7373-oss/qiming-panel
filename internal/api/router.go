@@ -732,7 +732,7 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 			continue
 		}
 		switch in.Protocol {
-		case "vless", "trojan", "shadowsocks", "vmess", "hysteria2", "tuic":
+		case "vless", "trojan", "shadowsocks", "vmess", "hysteria2", "tuic", "socks5":
 		default:
 			continue
 		}
@@ -759,10 +759,22 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 			} `json:"realitySettings"`
 			WS struct {
 				Path    string `json:"path"`
+				Host    string `json:"host"`
 				Headers struct {
 					Host string `json:"Host"`
 				} `json:"headers"`
 			} `json:"wsSettings"`
+			GRPC struct {
+				ServiceName string `json:"serviceName"`
+			} `json:"grpcSettings"`
+			XHTTP struct {
+				Path    string `json:"path"`
+				Mode    string `json:"mode"`
+				Host    string `json:"host"`
+				Headers struct {
+					Host string `json:"Host"`
+				} `json:"headers"`
+			} `json:"xhttpSettings"`
 			TLS struct {
 				ServerName string `json:"serverName"`
 			} `json:"tlsSettings"`
@@ -792,6 +804,14 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 		if network == "" {
 			network = "tcp"
 		}
+		wsHost := stream.WS.Host
+		if wsHost == "" {
+			wsHost = stream.WS.Headers.Host
+		}
+		xhttpHost := stream.XHTTP.Host
+		if xhttpHost == "" {
+			xhttpHost = stream.XHTTP.Headers.Host
+		}
 		node := sub.Node{
 			Name:        name,
 			Address:     address,
@@ -804,7 +824,11 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 			ShortID:     stream.Reality.ShortID,
 			Fingerprint: stream.Reality.Fingerprint,
 			WSPath:      stream.WS.Path,
-			WSHost:      stream.WS.Headers.Host,
+			WSHost:      wsHost,
+			GRPCServiceName: stream.GRPC.ServiceName,
+			XHTTPPath:       stream.XHTTP.Path,
+			XHTTPMode:       stream.XHTTP.Mode,
+			XHTTPHost:       xhttpHost,
 		}
 		// The credential depends on the protocol (ADR-009, ADR-014):
 		// uuid for VLESS / VMess (VMess + the cipher from stored
@@ -816,17 +840,34 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 		switch in.Protocol {
 		case "vless":
 			node.UUID = c.UUID
-			node.Flow = "xtls-rprx-vision"
-			for _, cl := range settings.Clients {
-				if cl.ID == c.UUID && cl.Flow != "" {
-					node.Flow = cl.Flow
+			// The Vision flow only runs over TCP+REALITY (ADR-019).
+			if network == "tcp" && stream.Security == "reality" {
+				node.Flow = "xtls-rprx-vision"
+				for _, cl := range settings.Clients {
+					if cl.ID == c.UUID && cl.Flow != "" {
+						node.Flow = cl.Flow
+					}
 				}
+			}
+			if stream.Security == "tls" {
+				node.SNI = stream.TLS.ServerName
+				if node.SNI == "" {
+					node.SNI = s.panelTLSDomain()
+				}
+				node.PublicKey = ""
+				node.ShortID = ""
 			}
 		case "vmess":
 			node.UUID = c.UUID
 			node.Cipher = settings.Security
 			if node.Cipher == "" {
 				node.Cipher = xrayconf.DefaultVMessCipher
+			}
+			if stream.Security == "tls" {
+				node.SNI = stream.TLS.ServerName
+				if node.SNI == "" {
+					node.SNI = s.panelTLSDomain()
+				}
 			}
 		case "trojan":
 			password, err := s.ensureClientPassword(ctx, &c)
@@ -892,6 +933,15 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 					return nil, err
 				}
 				node.Password = password
+			}
+		case "socks5":
+			password, err := s.ensureClientPassword(ctx, &c)
+			if err != nil {
+				return nil, err
+			}
+			node.Password = password
+			if u, err := s.Store.GetUserByID(ctx, c.UserID); err == nil && u != nil {
+				node.Username = u.Username
 			}
 		}
 		out = append(out, node)

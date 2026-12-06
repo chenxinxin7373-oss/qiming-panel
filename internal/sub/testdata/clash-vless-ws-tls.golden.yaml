@@ -1,0 +1,14 @@
+proxies:
+  - name: 启明-香港-11
+    type: vless
+    server: example.com
+    port: 24461
+    uuid: 11111111-2222-3333-4444-555555555555
+    udp: true
+    tls: true
+    servername: panel.example.com
+    network: ws
+    ws-opts:
+      path: /vless
+      headers:
+        Host: cdn.example.com

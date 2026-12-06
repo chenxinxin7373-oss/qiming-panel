@@ -1,0 +1,17 @@
+proxies:
+  - name: 启明-香港-12
+    type: vless
+    server: example.com
+    port: 24462
+    uuid: 11111111-2222-3333-4444-555555555555
+    udp: true
+    tls: true
+    servername: www.example.com
+    reality-opts:
+      public-key: AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd
+      short-id: a1b2c3d4
+      support-x25519mlkem768: true
+    client-fingerprint: chrome
+    network: grpc
+    grpc-opts:
+      grpc-service-name: grpc

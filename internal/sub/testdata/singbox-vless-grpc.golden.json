@@ -1,0 +1,30 @@
+{
+  "version": 3,
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "启明-香港-12",
+      "server": "example.com",
+      "server_port": 24462,
+      "uuid": "11111111-2222-3333-4444-555555555555",
+      "network": "grpc",
+      "tls": {
+        "enabled": true,
+        "server_name": "www.example.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",
+          "short_id": "a1b2c3d4"
+        }
+      },
+      "transport": {
+        "type": "grpc",
+        "service_name": "grpc"
+      }
+    }
+  ]
+}

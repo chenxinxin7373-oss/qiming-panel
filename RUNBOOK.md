@@ -323,13 +323,15 @@ curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users \
   -H 'Content-Type: application/json' \
   -d '{"username":"alice","password":"AlicePass123","role":"user","plan_id":1,"expires_at":"2030-01-01T00:00:00Z","traffic_limit_bytes":107374182400}'
 
-# 入站：v0.2 接受 vless / trojan / shadowsocks / vmess / hysteria2（Trojan 有
-# + REALITY 与 + TLS 两种；+ TLS 与 Hysteria2 用面板域名 ACME 证书，须开启 ACME；
-# VMess 是 TCP 或 WS；SS 方法见 ADR-009；TUIC 暂不支持，见 ADR-014 §5）。
+# 入站：v0.2 接受 vless / trojan / shadowsocks / vmess / hysteria2 / socks5（VLESS 有
+# TCP+REALITY / WS+TLS / gRPC+REALITY / XHTTP+REALITY / XHTTP+TLS；Trojan 有 TCP+REALITY /
+# TCP+TLS / gRPC+REALITY；VMess 是 TCP/WS 明文或 TCP+TLS；SOCKS5 是 TCP 无加密；TLS 类
+# 组合与 Hysteria2 用面板域名 ACME 证书，须开启 ACME；SS 方法见 ADR-009；TUIC 暂不支持，
+# 见 ADR-014 §5；组合表与渲染规则见 ADR-019）。
 # 面板简易模式自动生成 REALITY 密钥对
 # （`POST /api/v1/admin/inbounds/simple`，VLESS/Trojan+REALITY 只给端口和域名，
-# VMess 只给端口和传输（WS 时给路径和 Host），TLS 入站只给端口，
-# SS 只给端口和方法）；专家模式的密钥对用 `xray x25519` 生成，下例的
+# VMess 只给端口和传输（WS 时给路径和 Host，TCP+TLS 只给端口），TLS 入站只给端口，
+# SOCKS5 只给端口，SS 只给端口和方法）；专家模式的密钥对用 `xray x25519` 生成，下例的
 # AAAA…/AbCd… 只是占位。shortId 必填（Xray 要求非空 shortIds）。
 # 创建后 sync_status=pending——只记录期望配置，下发见下节“下发到真实 Xray”。
 curl -s -b cookies.txt -X POST $BASE/api/v1/admin/inbounds \
@@ -349,8 +351,8 @@ TOKEN=$(curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users/2/subscriptions 
   -H 'Content-Type: application/json' -d '{}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
 curl -s "$BASE/sub/$TOKEN?client=clash"   # 应看到节点 启明-香港-01
 curl -s "$BASE/sub/$TOKEN?client=singbox" # SingBox JSON
-curl -s "$BASE/sub/$TOKEN?client=surge"   # Surge 配置（VLESS、VMess、Hysteria2、TUIC、Trojan+TLS、SS；Trojan+REALITY 省略）
-curl -s "$BASE/sub/$TOKEN?client=loon"    # Loon 配置（VLESS、VMess、Hysteria2、Trojan、SS；TUIC 省略）
+curl -s "$BASE/sub/$TOKEN?client=surge"   # Surge 配置（VLESS 各传输、VMess、Hysteria2、TUIC、Trojan+TLS、SOCKS5、SS；Trojan+REALITY 省略）
+curl -s "$BASE/sub/$TOKEN?client=loon"    # Loon 配置（VLESS 各传输、VMess、Hysteria2、Trojan、SOCKS5、SS；TUIC 省略）
 curl -s "$BASE/sub/$TOKEN?client=links"   # 通用链接（vless://、vmess://、trojan://、hysteria2://、tuic://、ss://）
 curl -s -A "Loon/3.5.2" "$BASE/sub/$TOKEN" # 不带 client：按 UA 自动识别
 # 临时订阅（示例：限 5 次）：用完 5 次后拉订阅返回 410，过期同样 410：
@@ -369,7 +371,7 @@ curl -s -o /dev/null -w '%{http_code}\n' "$BASE/sub/$TOKEN?client=clash"  # 404
   `QIMING_SERVER_ADDRESS=example.com`（或兼容的 `QIMING_SERVER_NAME`）设成
   可拨号的域名/IP；`name` 只是展示名，不再当地址用。已有库在启动时会自动
   从环境变量回填空的 address。
-- 入站创建/修改时先由 `xrayconf` 生成期望配置并结构校验，校验失败返回 400 且不落库；端口冲突 409；vless / trojan / shadowsocks / vmess / hysteria2 以外的协议 400；缺 shortId 400；SS2022 用了 2022-blake3-chacha20-poly1305（Xray 多用户不支持）400；TLS 入站（Trojan+TLS / Hysteria2）要求 ACME 已开启且 serverName 为空或等于面板域名，否则 400；VMess 的 network 只支持 tcp / ws，加密方式只支持 auto / none / zero / aes-128-gcm / chacha20-poly1305。
+- 入站创建/修改时先由 `xrayconf` 生成期望配置并结构校验，校验失败返回 400 且不落库；端口冲突 409；vless / trojan / shadowsocks / vmess / hysteria2 / socks5 以外的协议 400；缺 shortId 400；SS2022 用了 2022-blake3-chacha20-poly1305（Xray 多用户不支持）400；TLS 入站（VLESS WS/XHTTP+TLS、VMess+TLS、Trojan+TLS、Hysteria2）要求 ACME 已开启且 serverName 为空或等于面板域名，否则 400；非法传输组合 400（VLESS WS+REALITY、VLESS gRPC+TLS、VMess WS+TLS、Trojan WS 等，组合表见 ADR-019 §1）；Vision flow 只在 VLESS TCP+REALITY 上合法；VMess 的 network 只支持 tcp / ws，加密方式只支持 auto / none / zero / aes-128-gcm / chacha20-poly1305；SOCKS5 只支持 TCP、无加密，settings.auth 必须是 password。
 - 订阅 token 明文只在签发响应里出现一次，库里只存 SHA-256 哈希；用户停用时其订阅 token 会被吊销、clients 被禁用（`audit_logs` 可查）。
 - 节点没有创建接口：建入站时自动同步创建，改名/开关/排序走 `POST /admin/nodes/{id}/toggle` 与 `PATCH /admin/nodes/{id}`。
 - 路由 / 出站（v0.2 P2，ADR-016）：先建出站、再建规则或链引用它。示例——Trojan 远端出站 +

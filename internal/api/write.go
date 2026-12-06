@@ -107,6 +107,15 @@ func isValidUUID(s string) bool {
 type inboundSettingsJSON struct {
 	Method   string `json:"method"`
 	Password string `json:"password"`
+	// Auth is the SOCKS5 settings auth mode ("password").
+	Auth string `json:"auth"`
+	// Accounts is the SOCKS5 settings accounts template (ADR-019):
+	// membership is merged from the clients table, so stored
+	// entries are only a shape template.
+	Accounts []struct {
+		User     string `json:"user"`
+		Password string `json:"pass"`
+	} `json:"accounts"`
 	// Security is the VMess cipher for every client (top-level in the
 	// stored template — the per-client cipher in the generated config
 	// comes from here, default aes-128-gcm, ADR-014 §2).
@@ -136,13 +145,36 @@ type inboundStreamJSON struct {
 		ShortID     string   `json:"shortId"`
 		Fingerprint string   `json:"fingerprint"`
 	} `json:"realitySettings"`
-	// WS is the WebSocket transport block (VMess + WS, ADR-014 §2).
+	// WS is the WebSocket transport block (VMess + WS, ADR-014 §2;
+	// VLESS + WS + TLS, ADR-019). Host is the top-level wsSettings
+	// host Xray 26.11.9 wants (headers.Host is deprecated there);
+	// Headers.Host is still accepted on input, for expert JSON
+	// written the old way.
 	WS struct {
 		Path    string `json:"path"`
+		Host    string `json:"host"`
 		Headers struct {
 			Host string `json:"Host"`
 		} `json:"headers"`
 	} `json:"wsSettings"`
+	// GRPC is the gRPC transport block (VLESS / Trojan + gRPC +
+	// REALITY, ADR-019). MultiMode is accepted on input but never
+	// emitted by Qiming: the server always runs gun mode.
+	GRPC struct {
+		ServiceName string `json:"serviceName"`
+		MultiMode   bool   `json:"multiMode"`
+	} `json:"grpcSettings"`
+	// XHTTP is the XHTTP transport block (VLESS + XHTTP + REALITY /
+	// TLS, ADR-019). Host is the top-level xhttpSettings host;
+	// Headers.Host is still accepted on input.
+	XHTTP struct {
+		Path    string `json:"path"`
+		Mode    string `json:"mode"`
+		Host    string `json:"host"`
+		Headers struct {
+			Host string `json:"Host"`
+		} `json:"headers"`
+	} `json:"xhttpSettings"`
 	// TLS is the TLS block for the TLS-based inbounds (Trojan + TLS,
 	// Hysteria2, ADR-014 §4). The stored JSON carries only the
 	// serverName (empty means the panel domain) and the ALPN; the
@@ -169,17 +201,19 @@ type inboundStreamJSON struct {
 func validateInbound(protocol string, port int, settingsRaw, streamRaw json.RawMessage, tlsDomain string) error {
 	switch protocol {
 	case "vless":
-		return validateVLESSInbound(port, settingsRaw, streamRaw)
+		return validateVLESSInbound(port, settingsRaw, streamRaw, tlsDomain)
 	case "trojan":
 		return validateTrojanInbound(port, settingsRaw, streamRaw, tlsDomain)
 	case "shadowsocks":
 		return validateSSInbound(port, settingsRaw, streamRaw)
 	case "vmess":
-		return validateVMessInbound(port, settingsRaw, streamRaw)
+		return validateVMessInbound(port, settingsRaw, streamRaw, tlsDomain)
 	case "hysteria2":
 		return validateHysteria2Inbound(port, settingsRaw, streamRaw, tlsDomain)
+	case "socks5":
+		return validateSocks5Inbound(port, settingsRaw, streamRaw)
 	default:
-		return fmt.Errorf("unsupported protocol %q (only vless, trojan, shadowsocks, vmess and hysteria2 are supported)", protocol)
+		return fmt.Errorf("unsupported protocol %q (only vless, trojan, shadowsocks, vmess, hysteria2 and socks5 are supported)", protocol)
 	}
 }
 
@@ -219,14 +253,36 @@ func validateTLSStream(stream inboundStreamJSON, tlsDomain, wantNetwork string, 
 	return nil
 }
 
+// transportParams reads the transport fields out of a parsed
+// stream_settings document. WS / XHTTP hosts accept both the
+// top-level field (what Qiming's generators emit) and the legacy
+// headers.Host form (what an expert may hand-write).
+func transportParams(stream inboundStreamJSON) xrayconf.TransportParams {
+	wsHost := stream.WS.Host
+	if wsHost == "" {
+		wsHost = stream.WS.Headers.Host
+	}
+	xhttpHost := stream.XHTTP.Host
+	if xhttpHost == "" {
+		xhttpHost = stream.XHTTP.Headers.Host
+	}
+	return xrayconf.TransportParams{
+		WSPath:          stream.WS.Path,
+		WSHost:          wsHost,
+		GRPCServiceName: stream.GRPC.ServiceName,
+		XHTTPPath:       stream.XHTTP.Path,
+		XHTTPMode:       stream.XHTTP.Mode,
+		XHTTPHost:       xhttpHost,
+	}
+}
 // validateVMessInbound checks a VMess inbound: the settings clients
 // are only a template (membership is merged from the clients table),
 // so a stored entry just needs a valid uuid when present; the
 // top-level security, when present, must be a supported cipher. The
-// stream is TCP or WS (WS carries path + Host header); any security
-// setting is rejected — VMess encrypts its own payload and Qiming
-// does not offer VMess + TLS.
-func validateVMessInbound(port int, settingsRaw, streamRaw json.RawMessage) error {
+// stream is TCP or WS plain (WS carries path + Host header), or TCP
+// + TLS (ADR-019: panel-domain certificate, same gate as Trojan +
+// TLS); WS + TLS is not offered.
+func validateVMessInbound(port int, settingsRaw, streamRaw json.RawMessage, tlsDomain string) error {
 	if len(bytes.TrimSpace(settingsRaw)) == 0 || bytes.TrimSpace(settingsRaw)[0] != '{' {
 		return fmt.Errorf("settings must be a JSON object")
 	}
@@ -258,18 +314,85 @@ func validateVMessInbound(port int, settingsRaw, streamRaw json.RawMessage) erro
 	if network != "tcp" && network != "ws" {
 		return fmt.Errorf("stream_settings.network: unsupported network %q (only tcp and ws are supported)", stream.Network)
 	}
-	if stream.Security != "" && stream.Security != "none" {
-		return fmt.Errorf("stream_settings.security: unsupported security %q (vmess uses plain tcp/ws, no tls)", stream.Security)
+	security := stream.Security
+	if security == "none" {
+		security = ""
+	}
+	if security != "" && security != "tls" {
+		return fmt.Errorf("stream_settings.security: unsupported security %q (vmess only supports tcp/ws plain or tcp+tls)", stream.Security)
+	}
+	if security == "tls" {
+		if network != "tcp" {
+			return fmt.Errorf("stream_settings.security: vmess+tls is only offered over tcp, not %s", network)
+		}
+		if err := validateTLSStream(stream, tlsDomain, "tcp", nil); err != nil {
+			return err
+		}
 	}
 	sampleUUID, err := newUUIDv4()
 	if err != nil {
 		return err
 	}
-	cfg, err := xrayconf.GenerateVMess(xrayconf.VMessSpec{
+	spec := xrayconf.VMessSpec{
 		Port:    port,
 		Clients: []xrayconf.VMessClientEntry{{ID: sampleUUID}},
-		Network: network, WSPath: stream.WS.Path, WSHost: stream.WS.Headers.Host,
-		Cipher: settings.Security,
+		Network: network, WSPath: stream.WS.Path, WSHost: transportParams(stream).WSHost,
+		Cipher: settings.Security, Security: security,
+	}
+	if security == "tls" {
+		domain := stream.TLS.ServerName
+		if domain == "" {
+			domain = tlsDomain
+		}
+		spec.TLS = xrayconf.TLSSpec{
+			ServerName: domain,
+			CertFile:   "certs/" + domain + ".crt",
+			KeyFile:    "certs/" + domain + ".key",
+		}
+	}
+	cfg, err := xrayconf.GenerateVMess(spec)
+	if err != nil {
+		return err
+	}
+	return xrayconf.ValidateStructural(cfg)
+}
+
+// validateSocks5Inbound checks a SOCKS5 inbound (ADR-019): the
+// settings carry auth "password" and an accounts template (stored
+// entries just need a non-empty user/pass when present — membership
+// is merged from the clients table); the stream is plain TCP.
+func validateSocks5Inbound(port int, settingsRaw, streamRaw json.RawMessage) error {
+	if len(bytes.TrimSpace(settingsRaw)) == 0 || bytes.TrimSpace(settingsRaw)[0] != '{' {
+		return fmt.Errorf("settings must be a JSON object")
+	}
+	var settings inboundSettingsJSON
+	if err := json.Unmarshal(settingsRaw, &settings); err != nil {
+		return fmt.Errorf("settings: %w", err)
+	}
+	if settings.Auth != "" && settings.Auth != "password" {
+		return fmt.Errorf("settings.auth: unsupported auth %q (only password is supported)", settings.Auth)
+	}
+	for _, a := range settings.Accounts {
+		if a.User == "" || a.Password == "" {
+			return fmt.Errorf("settings.accounts: socks account user and pass are required")
+		}
+	}
+	if len(bytes.TrimSpace(streamRaw)) == 0 || bytes.TrimSpace(streamRaw)[0] != '{' {
+		return fmt.Errorf("stream_settings must be a JSON object")
+	}
+	var stream inboundStreamJSON
+	if err := json.Unmarshal(streamRaw, &stream); err != nil {
+		return fmt.Errorf("stream_settings: %w", err)
+	}
+	if stream.Network != "" && stream.Network != "tcp" {
+		return fmt.Errorf("stream_settings.network: unsupported network %q (only tcp is supported)", stream.Network)
+	}
+	if stream.Security != "" && stream.Security != "none" {
+		return fmt.Errorf("stream_settings.security: unsupported security %q (socks5 uses plain tcp)", stream.Security)
+	}
+	cfg, err := xrayconf.GenerateSocks(xrayconf.SocksSpec{
+		Port:     port,
+		Accounts: []xrayconf.SocksAccount{{User: "test-user", Password: "TestSocksPassword22"}},
 	})
 	if err != nil {
 		return err
@@ -335,6 +458,15 @@ func validateHysteria2Inbound(port int, settingsRaw, streamRaw json.RawMessage, 
 // settings clients are only a template (membership is merged from
 // the clients table), so a stored entry just needs a non-empty
 // password when present.
+// validateTrojanInbound checks a Trojan inbound (ADR-009, ADR-014,
+// ADR-019): TCP+REALITY (the v0.2 default), TCP+TLS (panel-domain
+// certificate), or gRPC+REALITY. The stream is validated exactly
+// like VLESS for reality (dest, serverNames, keypair, shortId,
+// fingerprint, plus the gRPC serviceName); for TLS the stream is
+// validated by validateTLSStream (panel domain, no stored cert
+// paths). The settings clients are only a template (membership is
+// merged from the clients table), so a stored entry just needs a
+// non-empty password when present.
 func validateTrojanInbound(port int, settingsRaw, streamRaw json.RawMessage, tlsDomain string) error {
 	if len(bytes.TrimSpace(settingsRaw)) == 0 || bytes.TrimSpace(settingsRaw)[0] != '{' {
 		return fmt.Errorf("settings must be a JSON object")
@@ -355,15 +487,23 @@ func validateTrojanInbound(port int, settingsRaw, streamRaw json.RawMessage, tls
 	if err := json.Unmarshal(streamRaw, &stream); err != nil {
 		return fmt.Errorf("stream_settings: %w", err)
 	}
-	if stream.Network != "" && stream.Network != "tcp" {
-		return fmt.Errorf("stream_settings.network: unsupported network %q (only tcp is supported)", stream.Network)
+	network := stream.Network
+	if network == "" {
+		network = "tcp"
+	}
+	if !xrayconf.LegalStreamCombo("trojan", network, stream.Security) {
+		return fmt.Errorf("stream_settings: unsupported trojan combination %s+%s (only tcp+reality, tcp+tls, grpc+reality)", network, stream.Security)
+	}
+	tp := transportParams(stream)
+	if err := xrayconf.ValidateTransportParams(network, tp); err != nil {
+		return fmt.Errorf("stream_settings: %w", err)
+	}
+	samplePassword, err := xrayconf.GeneratePassword(22)
+	if err != nil {
+		return err
 	}
 	if stream.Security == "tls" {
 		if err := validateTLSStream(stream, tlsDomain, "tcp", nil); err != nil {
-			return err
-		}
-		samplePassword, err := xrayconf.GeneratePassword(22)
-		if err != nil {
 			return err
 		}
 		domain := stream.TLS.ServerName
@@ -384,9 +524,6 @@ func validateTrojanInbound(port int, settingsRaw, streamRaw json.RawMessage, tls
 		}
 		return xrayconf.ValidateStructural(cfg)
 	}
-	if stream.Security != "reality" {
-		return fmt.Errorf("stream_settings.security: unsupported security %q (trojan only supports reality or tls)", stream.Security)
-	}
 	r := stream.Reality
 	if r.Dest == "" {
 		return fmt.Errorf("stream_settings.realitySettings.dest is required")
@@ -404,13 +541,10 @@ func validateTrojanInbound(port int, settingsRaw, streamRaw json.RawMessage, tls
 	if fingerprint == "" {
 		fingerprint = "chrome"
 	}
-	samplePassword, err := xrayconf.GeneratePassword(22)
-	if err != nil {
-		return err
-	}
-	cfg, err := xrayconf.GenerateTrojanReality(xrayconf.TrojanSpec{
+	cfg, err := xrayconf.GenerateTrojanStream(xrayconf.TrojanStreamSpec{
 		Port:    port,
 		Clients: []xrayconf.TrojanClientEntry{{Password: samplePassword}},
+		Network: network, Security: "reality", Transport: tp,
 		Reality: xrayconf.RealityParams{
 			Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
 			PublicKey: r.PublicKey, ShortID: r.ShortID, Fingerprint: fingerprint,
@@ -505,7 +639,17 @@ func validateSSInbound(port int, settingsRaw, streamRaw json.RawMessage) error {
 // persist the inbound. The UUID used to build the sample config is
 // generated fresh and discarded — the stored settings are untouched.
 // v0.1 only accepts VLESS + REALITY over TCP with Vision flow.
-func validateVLESSInbound(port int, settingsRaw, streamRaw json.RawMessage) error {
+// validateVLESSInbound checks the settings / stream_settings JSON of a
+// VLESS inbound and builds the desired Xray config for structural
+// validation. It never writes anything: on error the caller must not
+// persist the inbound. The UUID used to build the sample config is
+// generated fresh and discarded — the stored settings are untouched.
+// Offered combinations (ADR-019): TCP+REALITY with Vision flow,
+// WS+TLS, gRPC+REALITY, XHTTP+REALITY, XHTTP+TLS. A stored Vision
+// flow is only valid for TCP+REALITY — any other combination carrying
+// one is rejected (the desired builder strips it when the template
+// was written for TCP).
+func validateVLESSInbound(port int, settingsRaw, streamRaw json.RawMessage, tlsDomain string) error {
 	if len(bytes.TrimSpace(settingsRaw)) == 0 || bytes.TrimSpace(settingsRaw)[0] != '{' {
 		return fmt.Errorf("settings must be a JSON object")
 	}
@@ -518,7 +662,7 @@ func validateVLESSInbound(port int, settingsRaw, streamRaw json.RawMessage) erro
 			return fmt.Errorf("settings.clients: invalid uuid %q", c.ID)
 		}
 		if c.Flow != "" && c.Flow != "xtls-rprx-vision" {
-			return fmt.Errorf("settings.clients: unsupported flow %q (v0.1 only supports xtls-rprx-vision)", c.Flow)
+			return fmt.Errorf("settings.clients: unsupported flow %q (only xtls-rprx-vision is supported)", c.Flow)
 		}
 	}
 	if len(bytes.TrimSpace(streamRaw)) == 0 || bytes.TrimSpace(streamRaw)[0] != '{' {
@@ -528,41 +672,73 @@ func validateVLESSInbound(port int, settingsRaw, streamRaw json.RawMessage) erro
 	if err := json.Unmarshal(streamRaw, &stream); err != nil {
 		return fmt.Errorf("stream_settings: %w", err)
 	}
-	if stream.Network != "" && stream.Network != "tcp" {
-		return fmt.Errorf("stream_settings.network: unsupported network %q (v0.1 only supports tcp)", stream.Network)
+	network := stream.Network
+	if network == "" {
+		network = "tcp"
 	}
-	if stream.Security != "reality" {
-		return fmt.Errorf("stream_settings.security: unsupported security %q (v0.1 only supports reality)", stream.Security)
+	if !xrayconf.LegalStreamCombo("vless", network, stream.Security) {
+		return fmt.Errorf("stream_settings: unsupported vless combination %s+%s (only tcp+reality, ws+tls, grpc+reality, xhttp+reality, xhttp+tls)", network, stream.Security)
 	}
-	r := stream.Reality
-	if r.Dest == "" {
-		return fmt.Errorf("stream_settings.realitySettings.dest is required")
+	tp := transportParams(stream)
+	if err := xrayconf.ValidateTransportParams(network, tp); err != nil {
+		return fmt.Errorf("stream_settings: %w", err)
 	}
-	if len(r.ServerNames) == 0 || r.ServerNames[0] == "" {
-		return fmt.Errorf("stream_settings.realitySettings.serverNames must not be empty")
-	}
-	if r.PrivateKey == "" || r.PublicKey == "" {
-		return fmt.Errorf("stream_settings.realitySettings requires a REALITY key pair (generate with `xray x25519`)")
-	}
-	if r.ShortID == "" {
-		return fmt.Errorf("stream_settings.realitySettings.shortId is required (xray requires a non-empty shortIds list)")
-	}
-	fingerprint := r.Fingerprint
-	if fingerprint == "" {
-		fingerprint = "chrome"
+	isTCPReality := network == "tcp" && stream.Security == "reality"
+	for _, c := range settings.Clients {
+		if c.Flow != "" && !isTCPReality {
+			return fmt.Errorf("settings.clients: flow %q does not apply to vless %s+%s (vision only runs over tcp+reality)", c.Flow, network, stream.Security)
+		}
 	}
 	sampleUUID, err := newUUIDv4()
 	if err != nil {
 		return err
 	}
-	cfg, err := xrayconf.GenerateVLESSReality(xrayconf.InboundSpec{
+	flow := ""
+	if isTCPReality {
+		flow = "xtls-rprx-vision"
+	}
+	spec := xrayconf.VLESSStreamSpec{
 		Port:    port,
-		Clients: []xrayconf.ClientEntry{{ID: sampleUUID, Flow: "xtls-rprx-vision"}},
-		Reality: xrayconf.RealityParams{
+		Clients: []xrayconf.ClientEntry{{ID: sampleUUID, Flow: flow}},
+		Network: network, Security: stream.Security, Transport: tp,
+	}
+	if stream.Security == "tls" {
+		if err := validateTLSStream(stream, tlsDomain, network, nil); err != nil {
+			return err
+		}
+		domain := stream.TLS.ServerName
+		if domain == "" {
+			domain = tlsDomain
+		}
+		spec.TLS = xrayconf.TLSSpec{
+			ServerName: domain,
+			CertFile:   "certs/" + domain + ".crt",
+			KeyFile:    "certs/" + domain + ".key",
+		}
+	} else {
+		r := stream.Reality
+		if r.Dest == "" {
+			return fmt.Errorf("stream_settings.realitySettings.dest is required")
+		}
+		if len(r.ServerNames) == 0 || r.ServerNames[0] == "" {
+			return fmt.Errorf("stream_settings.realitySettings.serverNames must not be empty")
+		}
+		if r.PrivateKey == "" || r.PublicKey == "" {
+			return fmt.Errorf("stream_settings.realitySettings requires a REALITY key pair (generate with `xray x25519`)")
+		}
+		if r.ShortID == "" {
+			return fmt.Errorf("stream_settings.realitySettings.shortId is required (xray requires a non-empty shortIds list)")
+		}
+		fingerprint := r.Fingerprint
+		if fingerprint == "" {
+			fingerprint = "chrome"
+		}
+		spec.Reality = xrayconf.RealityParams{
 			Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
 			PublicKey: r.PublicKey, ShortID: r.ShortID, Fingerprint: fingerprint,
-		},
-	})
+		}
+	}
+	cfg, err := xrayconf.GenerateVLESSStream(spec)
 	if err != nil {
 		return err
 	}
@@ -899,8 +1075,8 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	if protocol == "" {
 		protocol = "vless"
 	}
-	if protocol != "vless" && protocol != "trojan" && protocol != "shadowsocks" && protocol != "vmess" && protocol != "hysteria2" {
-		http.Error(w, "unsupported protocol "+protocol+": only vless, trojan, shadowsocks, vmess and hysteria2 are supported", http.StatusBadRequest)
+	if protocol != "vless" && protocol != "trojan" && protocol != "shadowsocks" && protocol != "vmess" && protocol != "hysteria2" && protocol != "socks5" {
+		http.Error(w, "unsupported protocol "+protocol+": only vless, trojan, shadowsocks, vmess, hysteria2 and socks5 are supported", http.StatusBadRequest)
 		return
 	}
 	if req.Port < 1 || req.Port > 65535 {

@@ -14,6 +14,13 @@ import (
 //   - VLESS (VLESS page): `Name = vless, host, port,
 //     username=<uuid>, flow=xtls-rprx-vision, sni=<sni>,
 //     reality-public-key=<pbk>, reality-short-id=<sid>`.
+//     Transports (ADR-019): WS adds `ws=true, ws-path=<path>,
+//     ws-headers=Host:<host>` plus `tls=true` when TLS; gRPC
+//     adds `grpc=true, grpc-service-name=<name>`; XHTTP adds
+//     `xhttp=true, xhttp-path=<path>, xhttp-mode=<mode>,
+//     xhttp-host=<host>` plus `tls=true` when TLS. REALITY
+//     parameters only ride when security is reality; TLS nodes
+//     carry `tls=true` + sni instead.
 //     `client-fingerprint` only accepts auto / apple-26 /
 //     chromium-155 / none, so the panel fingerprint is mapped
 //     (chrome -> chromium-155, safari/ios -> apple-26, anything
@@ -38,7 +45,13 @@ import (
 //     encrypt-method=aes-128-gcm`; WS adds `ws=true,
 //     ws-path=<path>, ws-headers=Host:<host>`. `vmess-aead=true`
 //     is the AEAD switch (alterId=0 in Xray terms); the cipher
-//     rides in encrypt-method.
+//     rides in encrypt-method. TLS (ADR-019) adds `tls=true,
+//     sni=<panel domain>`.
+//   - SOCKS5: `Name = socks5, host, port, username=<user>,
+//     password=<password>`. This shape follows Surge's
+//     key=value proxy parameters by analogy — the manual page
+//     for SOCKS5 was not directly verified (ADR-019 §5), so a
+//     real Surge client check is still open.
 //   - Hysteria2 (Hysteria2 page): `Name = hysteria2, host, port,
 //     password=..., sni=..., udp-relay=true`. No obfuscation or
 //     port-hopping parameters — Qiming does not use them (ADR-014
@@ -72,12 +85,37 @@ func RenderSurge(nodes []Node) (string, error) {
 			if n.SNI != "" {
 				params = append(params, "sni="+iniValue(n.SNI))
 			}
-			params = append(params, "reality-public-key="+iniValue(n.PublicKey))
-			if n.ShortID != "" {
-				params = append(params, "reality-short-id="+iniValue(n.ShortID))
+			if n.Security == "reality" {
+				params = append(params, "reality-public-key="+iniValue(n.PublicKey))
+				if n.ShortID != "" {
+					params = append(params, "reality-short-id="+iniValue(n.ShortID))
+				}
+				if fp := surgeFingerprint(n.Fingerprint); fp != "" {
+					params = append(params, "client-fingerprint="+fp)
+				}
 			}
-			if fp := surgeFingerprint(n.Fingerprint); fp != "" {
-				params = append(params, "client-fingerprint="+fp)
+			switch n.Network {
+			case "ws":
+				params = append(params, "ws=true")
+				params = append(params, "ws-path="+iniValue(vlessWSPath(n)))
+				if n.WSHost != "" {
+					params = append(params, "ws-headers="+iniValue("Host:"+n.WSHost))
+				}
+			case "grpc":
+				params = append(params, "grpc=true")
+				params = append(params, "grpc-service-name="+iniValue(n.GRPCServiceName))
+			case "xhttp":
+				params = append(params, "xhttp=true")
+				params = append(params, "xhttp-path="+iniValue(xhttpPath(n)))
+				if n.XHTTPMode != "" && n.XHTTPMode != "auto" {
+					params = append(params, "xhttp-mode="+iniValue(n.XHTTPMode))
+				}
+				if n.XHTTPHost != "" {
+					params = append(params, "xhttp-host="+iniValue(n.XHTTPHost))
+				}
+			}
+			if n.Security == "tls" {
+				params = append(params, "tls=true")
 			}
 			fmt.Fprintf(&b, "%s = vless, %s, %d, %s\n", name, n.Address, n.Port, strings.Join(params, ", "))
 			names = append(names, name)
@@ -90,6 +128,12 @@ func RenderSurge(nodes []Node) (string, error) {
 				if n.WSHost != "" {
 					params = append(params, "ws-headers="+iniValue("Host:"+n.WSHost))
 				}
+			}
+			// VMess + TCP + TLS (ADR-019): plain TLS on the panel
+			// domain's certificate.
+			if n.Security == "tls" {
+				params = append(params, "tls=true")
+				params = append(params, "sni="+iniValue(n.SNI))
 			}
 			params = append(params, "vmess-aead=true")
 			params = append(params, "encrypt-method="+iniValue(vmessCipher(n)))
@@ -113,6 +157,10 @@ func RenderSurge(nodes []Node) (string, error) {
 			// No valid Surge form (see the doc comment above): omit
 			// the node, say why, keep the group consistent.
 			fmt.Fprintf(&b, "# %s (trojan): omitted — Surge does not support Trojan + REALITY (REALITY works with VLESS only).\n", name)
+		case "socks5":
+			fmt.Fprintf(&b, "%s = socks5, %s, %d, username=%s, password=%s\n",
+				name, n.Address, n.Port, iniValue(n.Username), iniValue(n.Password))
+			names = append(names, name)
 		case "shadowsocks":
 			fmt.Fprintf(&b, "%s = ss, %s, %d, encrypt-method=%s, password=%s, udp-relay=true\n",
 				name, n.Address, n.Port, iniValue(n.Method), iniValue(n.Password))

@@ -59,14 +59,20 @@ type VMessClientEntry struct {
 // inbound's Xray tag (xrayconf.InboundTag); the stats API keys
 // inbound counters by it. Empty means "no tag" — only tests that
 // build a config without a server context leave it empty.
+// Security is "" (plain) or "tls" (VMess + TCP + TLS, ADR-019):
+// TLS is only offered over TCP, with the panel domain's ACME
+// certificate (TLS field, same TLSSpec as Trojan + TLS). WS + TLS is
+// not offered.
 type VMessSpec struct {
-	Port    int              `json:"port"`
-	Tag     string           `json:"tag,omitempty"`
-	Clients []VMessClientEntry `json:"clients"`
-	Network string           `json:"network"`
-	WSPath  string           `json:"wsPath,omitempty"`
-	WSHost  string           `json:"wsHost,omitempty"`
-	Cipher  string           `json:"cipher,omitempty"`
+	Port     int              `json:"port"`
+	Tag      string           `json:"tag,omitempty"`
+	Clients  []VMessClientEntry `json:"clients"`
+	Network  string           `json:"network"`
+	WSPath   string           `json:"wsPath,omitempty"`
+	WSHost   string           `json:"wsHost,omitempty"`
+	Cipher   string           `json:"cipher,omitempty"`
+	Security string           `json:"security,omitempty"`
+	TLS      TLSSpec          `json:"tls,omitempty"`
 }
 
 // BuildSimpleVMess builds the settings / stream_settings pair for a
@@ -121,6 +127,21 @@ func GenerateVMess(spec VMessSpec) ([]byte, error) {
 	if network != "tcp" && network != "ws" {
 		return nil, fmt.Errorf("xrayconf: unsupported vmess network %q (only tcp and ws are supported)", network)
 	}
+	security := spec.Security
+	if security == "none" {
+		security = ""
+	}
+	if security != "" && security != "tls" {
+		return nil, fmt.Errorf("xrayconf: unsupported vmess security %q (only tls is supported)", security)
+	}
+	if security == "tls" {
+		if network != "tcp" {
+			return nil, fmt.Errorf("xrayconf: vmess+tls is only offered over tcp, not %s", network)
+		}
+		if err := ValidateTLSSpec(spec.TLS); err != nil {
+			return nil, err
+		}
+	}
 	cipher := spec.Cipher
 	if cipher == "" {
 		cipher = DefaultVMessCipher
@@ -155,6 +176,11 @@ func GenerateVMess(spec VMessSpec) ([]byte, error) {
 			wsSettings["headers"] = map[string]any{"Host": spec.WSHost}
 		}
 		streamSettings["wsSettings"] = wsSettings
+	}
+	if security == "tls" {
+		tlsStream := TLSStreamSettings("tcp", spec.TLS, nil)
+		streamSettings["security"] = "tls"
+		streamSettings["tlsSettings"] = tlsStream["tlsSettings"]
 	}
 	inbound := map[string]any{
 		"port":     spec.Port,

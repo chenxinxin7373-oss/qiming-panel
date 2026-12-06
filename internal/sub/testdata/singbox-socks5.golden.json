@@ -1,0 +1,14 @@
+{
+  "version": 3,
+  "outbounds": [
+    {
+      "type": "socks",
+      "tag": "启明-香港-17",
+      "server": "example.com",
+      "server_port": 24467,
+      "password": "TestSocksPassword22",
+      "username": "alice",
+      "version": "5"
+    }
+  ]
+}

@@ -137,7 +137,7 @@ func TestSimpleCreateAutoKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetInboundByID: %v", err)
 	}
-	if err := validateVLESSInbound(stored.Port, []byte(stored.Settings), []byte(stored.StreamSettings)); err != nil {
+	if err := validateVLESSInbound(stored.Port, []byte(stored.Settings), []byte(stored.StreamSettings), ""); err != nil {
 		t.Fatalf("stored simple inbound fails validation: %v", err)
 	}
 

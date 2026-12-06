@@ -1,0 +1,8 @@
+proxies:
+  - name: 启明-香港-17
+    type: socks5
+    server: example.com
+    port: 24467
+    username: alice
+    password: TestSocksPassword22
+    udp: true

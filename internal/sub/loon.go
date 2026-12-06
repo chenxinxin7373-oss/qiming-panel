@@ -14,7 +14,12 @@ import (
 //   - VLESS: `Name = VLESS,server,port,"UUID",transport=tcp,
 //     flow=xtls-rprx-vision,public-key="...",short-id=...,
 //     over-tls=true,sni=...,tls-profile=chrome,udp=true` (the
-//     XTLS Vision + Reality example). The UUID and the REALITY
+//     XTLS Vision + Reality example). Transports (ADR-019):
+//     WS adds `path=...,host=...`; gRPC adds
+//     `grpc-service-name="..."`; XHTTP adds `path=...,
+//     host=...,xhttp-mode=...` (mode only when not auto). TLS
+//     nodes carry `over-tls=true,sni=<panel domain>` with no
+//     REALITY parameters. The UUID and the REALITY
 //     public key are double-quoted, the short ID is an unquoted hex
 //     value; both follow the doc's Double Quotes table.
 //     `tls-profile` accepts global / default / safari-ios18 /
@@ -44,6 +49,8 @@ import (
 //     Hysteria2 only), so a TUIC node is OMITTED with a comment,
 //     like Trojan + REALITY in Surge — emitting a line Loon
 //     cannot parse would break the whole profile.
+//   - SOCKS5: `Name = socks5,server,port,username,"password",udp=true`
+//     (the Loon single-node SOCKS5 example).
 //   - Shadowsocks: `Name =
 //     Shadowsocks,server,port,method,"password",udp=true`. The
 //     SS2022 combined `serverKey:userKey` password (ADR-009 §3) is
@@ -63,20 +70,41 @@ func RenderLoon(nodes []Node) (string, error) {
 		switch n.Protocol {
 		case "vless":
 			var params []string
-			params = append(params, "transport=tcp")
+			params = append(params, "transport="+vlessNetwork(n))
 			if n.Flow != "" {
 				params = append(params, "flow="+n.Flow)
 			}
-			params = append(params, `public-key="`+iniQuoted(n.PublicKey)+`"`)
-			if n.ShortID != "" {
-				params = append(params, "short-id="+n.ShortID)
+			if n.Security == "reality" {
+				params = append(params, `public-key="`+iniQuoted(n.PublicKey)+`"`)
+				if n.ShortID != "" {
+					params = append(params, "short-id="+n.ShortID)
+				}
 			}
 			params = append(params, "over-tls=true")
 			if n.SNI != "" {
 				params = append(params, "sni="+n.SNI)
 			}
-			if fp := loonFingerprint(n.Fingerprint); fp != "" {
-				params = append(params, "tls-profile="+fp)
+			if n.Security == "reality" {
+				if fp := loonFingerprint(n.Fingerprint); fp != "" {
+					params = append(params, "tls-profile="+fp)
+				}
+			}
+			switch n.Network {
+			case "ws":
+				params = append(params, "path="+vlessWSPath(n))
+				if n.WSHost != "" {
+					params = append(params, "host="+n.WSHost)
+				}
+			case "grpc":
+				params = append(params, `grpc-service-name="`+iniQuoted(n.GRPCServiceName)+`"`)
+			case "xhttp":
+				params = append(params, "path="+xhttpPath(n))
+				if n.XHTTPHost != "" {
+					params = append(params, "host="+n.XHTTPHost)
+				}
+				if n.XHTTPMode != "" && n.XHTTPMode != "auto" {
+					params = append(params, "xhttp-mode="+n.XHTTPMode)
+				}
 			}
 			params = append(params, "udp=true")
 			fmt.Fprintf(&b, "%s = VLESS,%s,%d,\"%s\",%s\n",
@@ -96,6 +124,12 @@ func RenderLoon(nodes []Node) (string, error) {
 					params = append(params, "host="+n.WSHost)
 				}
 			}
+			// VMess + TCP + TLS (ADR-019): plain TLS on the panel
+			// domain's certificate.
+			if n.Security == "tls" {
+				params = append(params, "over-tls=true")
+				params = append(params, "sni="+n.SNI)
+			}
 			params = append(params, "udp=true")
 			fmt.Fprintf(&b, "%s = VMess,%s,%d,%s,\"%s\",%s\n",
 				name, n.Address, n.Port, vmessCipher(n), iniQuoted(n.UUID), strings.Join(params, ","))
@@ -110,7 +144,10 @@ func RenderLoon(nodes []Node) (string, error) {
 			fmt.Fprintf(&b, "# %s (tuic): omitted — Loon does not support TUIC.\n", name)
 		case "trojan":
 			var params []string
-			params = append(params, "transport=tcp")
+			params = append(params, "transport="+vlessNetwork(n))
+			if n.Network == "grpc" {
+				params = append(params, `grpc-service-name="`+iniQuoted(n.GRPCServiceName)+`"`)
+			}
 			if n.Security == "reality" {
 				params = append(params, `public-key="`+iniQuoted(n.PublicKey)+`"`)
 				if n.ShortID != "" {
@@ -128,6 +165,10 @@ func RenderLoon(nodes []Node) (string, error) {
 			params = append(params, "udp=true")
 			fmt.Fprintf(&b, "%s = Trojan,%s,%d,\"%s\",%s\n",
 				name, n.Address, n.Port, iniQuoted(n.Password), strings.Join(params, ","))
+			names = append(names, name)
+		case "socks5":
+			fmt.Fprintf(&b, "%s = socks5,%s,%d,%s,\"%s\",udp=true\n",
+				name, n.Address, n.Port, n.Username, iniQuoted(n.Password))
 			names = append(names, name)
 		case "shadowsocks":
 			fmt.Fprintf(&b, "%s = Shadowsocks,%s,%d,%s,\"%s\",udp=true\n",
@@ -160,4 +201,13 @@ func loonFingerprint(fp string) string {
 // line (UUID, password, REALITY public key).
 func iniQuoted(v string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(v, `\`, `\\`), `"`, `\"`)
+}
+
+// vlessNetwork is the transport a VLESS / Trojan node renders
+// ("tcp" when the stored stream had no network field).
+func vlessNetwork(n Node) string {
+	if n.Network == "" {
+		return "tcp"
+	}
+	return n.Network
 }

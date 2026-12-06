@@ -1,0 +1,12 @@
+proxies:
+  - name: 启明-香港-14
+    type: vless
+    server: example.com
+    port: 24464
+    uuid: 11111111-2222-3333-4444-555555555555
+    udp: true
+    tls: true
+    servername: panel.example.com
+    network: xhttp
+    xhttp-opts:
+      path: /xhttp

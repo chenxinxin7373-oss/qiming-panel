@@ -10,8 +10,8 @@ import (
 
 // RenderLink renders one node as a generic URI: vless:// for VLESS,
 // vmess:// for VMess (base64 JSON), trojan:// for Trojan,
-// hysteria2:// for Hysteria2, tuic:// for TUIC, ss:// for Shadowsocks
-// (v0.2, ADR-009, ADR-014).
+// hysteria2:// for Hysteria2, tuic:// for TUIC, ss:// for Shadowsocks,
+// socks:// for SOCKS5 (v0.2, ADR-009, ADR-014, ADR-019).
 func RenderLink(n Node) (string, error) {
 	if err := n.Validate(); err != nil {
 		return "", err
@@ -20,17 +20,41 @@ func RenderLink(n Node) (string, error) {
 	case "vless":
 		q := url.Values{}
 		q.Set("encryption", "none")
-		q.Set("flow", n.Flow)
+		if n.Flow != "" {
+			q.Set("flow", n.Flow)
+		}
 		q.Set("security", n.Security)
 		q.Set("sni", n.SNI)
-		q.Set("fp", n.Fingerprint)
-		q.Set("pbk", n.PublicKey)
-		q.Set("sid", n.ShortID)
-		// Same ML-KEM hint as the Clash reality-opts flag: Xray >= 26.9.8
-		// requires the hybrid key share; current Mihomo applies this URI
-		// parameter on import.
-		q.Set("support-x25519mlkem768", "true")
+		if n.Security == "reality" {
+			q.Set("fp", n.Fingerprint)
+			q.Set("pbk", n.PublicKey)
+			q.Set("sid", n.ShortID)
+			// Same ML-KEM hint as the Clash reality-opts flag: Xray >= 26.9.8
+			// requires the hybrid key share; current Mihomo applies this URI
+			// parameter on import.
+			q.Set("support-x25519mlkem768", "true")
+		}
+		// TLS (security == "tls") carries no reality parameters:
+		// the certificate is the panel domain's, trusted by the
+		// system roots.
 		q.Set("type", n.Network)
+		switch n.Network {
+		case "ws":
+			q.Set("path", vlessWSPath(n))
+			if n.WSHost != "" {
+				q.Set("host", n.WSHost)
+			}
+		case "grpc":
+			q.Set("serviceName", n.GRPCServiceName)
+		case "xhttp":
+			q.Set("path", xhttpPath(n))
+			if n.XHTTPMode != "" && n.XHTTPMode != "auto" {
+				q.Set("mode", n.XHTTPMode)
+			}
+			if n.XHTTPHost != "" {
+				q.Set("host", n.XHTTPHost)
+			}
+		}
 		u := &url.URL{
 			Scheme:   "vless",
 			User:     url.User(n.UUID),
@@ -48,6 +72,12 @@ func RenderLink(n Node) (string, error) {
 			"id": n.UUID, "aid": "0", "scy": vmessCipher(n),
 			"net": vmessNetwork(n), "type": "none",
 			"host": n.WSHost, "path": vmessWSPath(n), "tls": "",
+		}
+		// VMess + TCP + TLS (ADR-019): plain TLS on the panel
+		// domain's certificate.
+		if n.Security == "tls" {
+			vm["tls"] = "tls"
+			vm["sni"] = n.SNI
 		}
 		raw, err := json.Marshal(vm)
 		if err != nil {
@@ -93,11 +123,26 @@ func RenderLink(n Node) (string, error) {
 		// the certificate is the panel domain's, trusted by the
 		// system roots.
 		q.Set("type", n.Network)
+		if n.Network == "grpc" {
+			q.Set("serviceName", n.GRPCServiceName)
+		}
 		u := &url.URL{
 			Scheme:   "trojan",
 			User:     url.User(n.Password),
 			Host:     fmt.Sprintf("%s:%d", n.Address, n.Port),
 			RawQuery: q.Encode(),
+			Fragment: n.Name,
+		}
+		return u.String(), nil
+	case "socks5":
+		// socks://base64url(user:pass@host:port)#name — the
+		// userinfo form current clients accept. base64url keeps
+		// the password's special characters out of the URI.
+		info := fmt.Sprintf("%s:%s@%s:%d", n.Username, n.Password, n.Address, n.Port)
+		enc := base64.RawURLEncoding.EncodeToString([]byte(info))
+		u := &url.URL{
+			Scheme:   "socks",
+			Host:     enc,
 			Fragment: n.Name,
 		}
 		return u.String(), nil

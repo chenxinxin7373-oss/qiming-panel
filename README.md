@@ -14,7 +14,7 @@
 - 订阅：Clash YAML、SingBox JSON、Surge 配置、Loon 配置、通用链接（`?client=clash|singbox|surge|loon|links`，不带参数时按 User-Agent 自动识别，认不出返回通用链接）；限次限时临时订阅（见 `docs/adr/ADR-013.md`）
 - SQLite（默认）/ PostgreSQL（可选），Docker 一键部署
 
-v0.2 已交付：多服务器 Agent 传输（WebSocket 主通道 + HTTP 拉取兜底、Agent token 鉴权、心跳与离线判定，见 `docs/adr/ADR-005.md`）；ACME 证书管理（见 `docs/adr/ADR-006.md`）；简易模式（见 `docs/adr/ADR-007.md`）；本地多入站合并下发（见 `docs/adr/ADR-008.md`）；**协议扩展 Trojan + Shadowsocks（见 `docs/adr/ADR-009.md`）**：入站协议新增 trojan（仅 + REALITY，不做 + TLS）与 shadowsocks（SS2022 默认 2022-blake3-aes-256-gcm，另支持 2022-blake3-aes-128-gcm 与 aes-128/256-gcm、chacha20-poly1305、xchacha20-poly1305）；简易模式可先选协议再建入站；订阅三种格式都出 trojan / ss 节点（SS2022 订阅密码是 `服务端密钥:用户密钥`，见 ADR-009 §3）。**订阅格式扩展 Surge / Loon 与临时订阅（见 `docs/adr/ADR-013.md`）**：订阅新增 `?client=surge|loon`（Surge 出 VLESS+REALITY 与 SS，Trojan+REALITY 因 Surge 不支持而省略并注释；Loon 三种协议都出），不带 `client` 参数时按 User-Agent 自动识别（认不出返回通用链接）；临时订阅支持 `max_uses` / `expires_at`，用完或过期返回 410，计数原子防超用。**协议扩展 VMess / Hysteria2 / Trojan+TLS（见 `docs/adr/ADR-014.md`）**：入站协议新增 vmess（TCP / WS，alterId 0，默认 aes-128-gcm）与 hysteria2（UDP + TLS，密码凭据），Trojan 新增 + TLS（面板域名 ACME 证书，证书分发见 ADR-014 §4：本地落盘 `<config-dir>/certs/<域名>.crt/.key`，远程随 Agent 命令下发，续期自动重下发）；TUIC 服务端被 Xray-core 阻塞（无 TUIC 入站），订阅渲染已就绪、待 sidecar。
+v0.2 已交付：多服务器 Agent 传输（WebSocket 主通道 + HTTP 拉取兜底、Agent token 鉴权、心跳与离线判定，见 `docs/adr/ADR-005.md`）；ACME 证书管理（见 `docs/adr/ADR-006.md`）；简易模式（见 `docs/adr/ADR-007.md`）；本地多入站合并下发（见 `docs/adr/ADR-008.md`）；**协议扩展 Trojan + Shadowsocks（见 `docs/adr/ADR-009.md`）**：入站协议新增 trojan（仅 + REALITY，不做 + TLS）与 shadowsocks（SS2022 默认 2022-blake3-aes-256-gcm，另支持 2022-blake3-aes-128-gcm 与 aes-128/256-gcm、chacha20-poly1305、xchacha20-poly1305）；简易模式可先选协议再建入站；订阅三种格式都出 trojan / ss 节点（SS2022 订阅密码是 `服务端密钥:用户密钥`，见 ADR-009 §3）。**订阅格式扩展 Surge / Loon 与临时订阅（见 `docs/adr/ADR-013.md`）**：订阅新增 `?client=surge|loon`（Surge 出 VLESS+REALITY 与 SS，Trojan+REALITY 因 Surge 不支持而省略并注释；Loon 三种协议都出），不带 `client` 参数时按 User-Agent 自动识别（认不出返回通用链接）；临时订阅支持 `max_uses` / `expires_at`，用完或过期返回 410，计数原子防超用。**协议扩展 VMess / Hysteria2 / Trojan+TLS（见 `docs/adr/ADR-014.md`）**：入站协议新增 vmess（TCP / WS，alterId 0，默认 aes-128-gcm）与 hysteria2（UDP + TLS，密码凭据），Trojan 新增 + TLS（面板域名 ACME 证书，证书分发见 ADR-014 §4：本地落盘 `<config-dir>/certs/<域名>.crt/.key`，远程随 Agent 命令下发，续期自动重下发）；TUIC 服务端被 Xray-core 阻塞（无 TUIC 入站），订阅渲染已就绪、待 sidecar。**传输扩展（见 `docs/adr/ADR-019.md`）**：VLESS 新增 WS+TLS / gRPC+REALITY / XHTTP+REALITY / XHTTP+TLS，VMess 新增 TCP+TLS（WS+TLS 不提供），Trojan 新增 gRPC+REALITY，入站协议新增 socks5（TCP，无加密、无 TLS，用户名 = 面板用户名、密码 = 每用户密码）；TLS 类组合只支持面板域名证书；SingBox 订阅省略 XHTTP 节点（上游 sing-box 无 XHTTP 传输），Surge 省略 Trojan+REALITY（REALITY 只支持 VLESS）。
 **探针页与节点分组（见 `docs/adr/ADR-015.md`）**：前端「探针监控」页展示每台服务器的在线状态（Agent 心跳）与每个入站的最近延迟（Master 拨测端口；Hysteria2 本机看 UDP 绑定表，远端暂不支持探测）；后台探测器默认每 5 分钟跑一轮（`QIMING_PROBE_INTERVAL` 可配），结果写进 `probe_history`（保留最近 24 小时、每目标最多 100 条），探测只观测、永不触发下发；入站加自由文本分组（`group`），列表可按分组筛选，改分组不 bump 版本。
 **路由/出站可视化与中转组（见 `docs/adr/ADR-016.md`）**：路由规则、出站、DNS、嗅探的可视化编辑与转发链编排。
 **跨节点克隆/移动与 Agent 一键升级（见 `docs/adr/ADR-017.md`）**：入站可克隆/移动到另一台服务器（REALITY 密钥对与 SS2022 服务端密钥在目标服务器重新生成、私钥不跨服务器传输；移动时客户端跟随、订阅自动指向新节点，源入站停用）；Master 托管 Agent 发布二进制（管理员上传），一键触发 Agent 升级（SHA-256 校验 + 预检，失败旧版本继续运行、配置不动）。
@@ -57,7 +57,7 @@ Xray-core 版本：**v26.11.9**（XTLS/Xray-core，2026-11-09），见 `.tools/x
 打开 http://127.0.0.1:12889/ ，用初始管理员登录（首次启动见启动日志或 `QIMING_ADMIN_USER` / `QIMING_ADMIN_PASSWORD`），进入管理页：
 
 - **登录页**：用户名 / 密码，`POST /api/v1/login`，会话是 HttpOnly cookie（`qiming_session`）；未登录访问管理页自动回登录页；退出调用 `POST /api/v1/logout`，服务端会话真正删除。
-- **入站管理**：列表（协议、端口、客户端数、config_version、sync_status——pending 显示“待下发到 Xray”，syncing 显示“下发中…”，failed 显示失败原因 + “重试下发”按钮；每行“复制链接”“测延迟”“克隆”）、新建默认**简易模式**（先选协议：VLESS+REALITY / Trojan（REALITY 或 TLS）/ VMess（TCP 或 WS）/ Hysteria2（UDP + TLS）/ Shadowsocks，再只填服务器、节点名、端口、REALITY 域名、指纹——SS 只选加密方法，默认 2022-blake3-aes-256-gcm；VMess 的 WS 只填路径和 Host；Hysteria2 与 Trojan+TLS 用面板域名的 ACME 证书，不用填域名和密钥；密钥对与 shortId 由服务器自动生成；端口提交前预检占用、域名可探测延迟选最优）、**专家模式**保留手写 settings / stream_settings JSON（协议下拉 vless / trojan / vmess / hysteria2 / shadowsocks）、编辑（简易模板建的入站用简易表单改，换域名不换密钥，SS 编辑不丢服务端密钥；保存后 version+1、自动下发）、停用、节点开关、每行“立即下发”按钮（手动触发一次下发）。入站是节点的唯一事实来源，没有单独创建节点的入口。入站变 pending 后约 1 秒内自动下发，列表每 2 秒静默刷新直到状态落定（synced/failed），无需手动轮询。
+- **入站管理**：列表（协议、端口、客户端数、config_version、sync_status——pending 显示“待下发到 Xray”，syncing 显示“下发中…”，failed 显示失败原因 + “重试下发”按钮；每行“复制链接”“测延迟”“克隆”）、新建默认**简易模式**（先选协议：VLESS（TCP/WS/gRPC/XHTTP）/ Trojan（TCP/gRPC）/ VMess（TCP/WS/TLS）/ Hysteria2（UDP + TLS）/ Shadowsocks / SOCKS5，传输与安全层只显示该协议的合法组合——非法组合根本选不出来；再只填服务器、节点名、端口、REALITY 域名、指纹——SS 只选加密方法，默认 2022-blake3-aes-256-gcm；VMess 的 WS 只填路径和 Host；VLESS WS/XHTTP+TLS、VMess+TLS 与 Trojan+TLS 用面板域名的 ACME 证书，不用填域名和密钥；SOCKS5 只填端口；密钥对与 shortId 由服务器自动生成；端口提交前预检占用、域名可探测延迟选最优）、**专家模式**保留手写 settings / stream_settings JSON（协议下拉 vless / trojan / vmess / hysteria2 / shadowsocks / socks5）、编辑（简易模板建的入站用简易表单改，换域名不换密钥，SS 编辑不丢服务端密钥；保存后 version+1、自动下发）、停用、节点开关、每行“立即下发”按钮（手动触发一次下发）。入站是节点的唯一事实来源，没有单独创建节点的入口。入站变 pending 后约 1 秒内自动下发，列表每 2 秒静默刷新直到状态落定（synced/failed），无需手动轮询。
 - **用户与套餐**：用户列表与创建（密码至少 8 位）、改状态/套餐/到期/流量、改密码、停用（级联禁用 clients、吊销订阅）；重新启用会恢复 grants（订阅 token 不恢复，需重新签发）。套餐列表与创建、编辑、删除（仍有用户引用时拒绝删除）。列表里永远不出现 `password_hash`。
 - **审计日志**：全部写操作与扫描器状态变更的列表，按操作者（用户 ID）/ 操作 / 对象类型筛选，分页查看；只追加、不删除。
 - **路由规则**：按服务器的路由规则列表（域名 / IP / 端口 / 协议 / 入站分流，目标直连 / 拦截 / 自定义出站），新建、编辑、删除、启用/停用、上下移动改匹配顺序（第一条命中的规则生效）；内置规则测试器（给域名/IP/端口，算出会走哪个出站，不发真实流量）；转发链（每条入站选直连 / 拦截 / 指定出站，链优先于全部规则）。改动后该服务器入站标记待下发、自动重新下发。
@@ -87,12 +87,16 @@ curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users \
   -H 'Content-Type: application/json' \
   -d '{"username":"alice","password":"AlicePass123","role":"user","plan_id":1,"expires_at":"2030-01-01T00:00:00Z","traffic_limit_bytes":107374182400}'
 
-# 3. 创建入站：v0.2 接受 vless / trojan / shadowsocks / vmess / hysteria2，其他协议 400
-#    （Trojan 有 + REALITY 与 + TLS 两种；+ TLS 用面板域名 ACME 证书，须开启 ACME；
-#     Hysteria2 同样用面板域名证书；VMess 是 TCP 或 WS；SS 方法见 ADR-009；TUIC 暂不支持）
-#    面板里默认走简易模式：先选协议（VLESS+REALITY / Trojan / VMess /
-#    Hysteria2 / Shadowsocks），再只填端口和 REALITY 域名（SS 只选加密方法，默认
-#    2022-blake3-aes-256-gcm；VMess 的 WS 只填路径和 Host；TLS 入站不用填域名和密钥），密钥对与 shortId 由服务器自动生成
+# 3. 创建入站：v0.2 接受 vless / trojan / shadowsocks / vmess / hysteria2 / socks5，其他协议 400
+#    （VLESS 有 TCP+REALITY / WS+TLS / gRPC+REALITY / XHTTP+REALITY / XHTTP+TLS；Trojan 有
+#     TCP+REALITY / TCP+TLS / gRPC+REALITY；VMess 是 TCP/WS 明文或 TCP+TLS；SOCKS5 是 TCP
+#     无加密；TLS 类组合只用面板域名 ACME 证书，须开启 ACME；Hysteria2 同样用面板域名证书；
+#     SS 方法见 ADR-009；TUIC 暂不支持）
+#    面板里默认走简易模式：先选协议（VLESS / Trojan / VMess /
+#    Hysteria2 / Shadowsocks / SOCKS5），传输与安全层只显示该协议的合法组合，再只填端口和
+#    REALITY 域名（SS 只选加密方法，默认 2022-blake3-aes-256-gcm；VMess 的 WS 只填路径和 Host；
+#    VLESS WS/XHTTP+TLS、VMess+TLS 与 Trojan+TLS 不用填域名和密钥；SOCKS5 只填端口），密钥对与
+#    shortId 由服务器自动生成
 #    （`POST /api/v1/admin/reality/keypair`，或简易创建时省略密钥字段
 #    自动生成）。下面是专家模式的等价 curl：密钥对用
 #    `xray x25519` 生成，下例的 AAAA…/AbCd… 只是占位；shortId 必填
@@ -123,8 +127,8 @@ curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users/2/subscriptions \
   -H 'Content-Type: application/json' -d '{"max_uses":5,"expires_at":"2026-12-13T00:00:00Z"}'
 # 用返回的 token 拉订阅：
 curl -s "$BASE/sub/<token>?client=clash"
-curl -s "$BASE/sub/<token>?client=surge"   # Surge 配置（VLESS+REALITY、VMess、Hysteria2、TUIC、Trojan+TLS 与 SS；Trojan+REALITY 因 Surge 不支持而省略）
-curl -s "$BASE/sub/<token>?client=loon"    # Loon 配置（VLESS、VMess、Hysteria2、Trojan、SS；TUIC 因 Loon 不支持而省略）
+curl -s "$BASE/sub/<token>?client=surge"   # Surge 配置（VLESS 各传输、VMess、Hysteria2、TUIC、Trojan+TLS、SOCKS5 与 SS；Trojan+REALITY 因 Surge 不支持而省略）
+curl -s "$BASE/sub/<token>?client=loon"    # Loon 配置（VLESS 各传输、VMess、Hysteria2、Trojan、SOCKS5、SS；TUIC 因 Loon 不支持而省略）
 # 不带 client 参数时按 User-Agent 自动识别（Surge/Loon/Clash/SingBox），认不出返回通用链接：
 curl -s -A "Surge iOS/6.0.0" "$BASE/sub/<token>"
 

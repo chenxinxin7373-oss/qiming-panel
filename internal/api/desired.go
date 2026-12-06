@@ -195,9 +195,9 @@ func (s *Server) buildDesiredConfigForInbound(ctx context.Context, inboundID int
 		return nil, nil, false, err
 	}
 	switch in.Protocol {
-	case "vless", "trojan", "shadowsocks", "vmess", "hysteria2":
+	case "vless", "trojan", "shadowsocks", "vmess", "hysteria2", "socks5":
 	default:
-		return nil, nil, false, fmt.Errorf("unsupported protocol %q (only vless, trojan, shadowsocks, vmess and hysteria2 are supported)", in.Protocol)
+		return nil, nil, false, fmt.Errorf("unsupported protocol %q (only vless, trojan, shadowsocks, vmess, hysteria2 and socks5 are supported)", in.Protocol)
 	}
 	if !in.Enabled {
 		return xrayconf.EmptyConfig(), in, true, nil
@@ -227,28 +227,51 @@ func (s *Server) buildDesiredConfigForInbound(ctx context.Context, inboundID int
 	}
 	switch in.Protocol {
 	case "vless":
-		flowByUUID := map[string]string{}
-		for _, c := range settings.Clients {
-			if c.Flow != "" {
-				flowByUUID[c.ID] = c.Flow
-			}
+		network := stream.Network
+		if network == "" {
+			network = "tcp"
 		}
-		entries := make([]xrayconf.ClientEntry, 0, len(active))
-		for _, c := range active {
-			// Email is the client's UUID (ADR-012): Xray's stats
-			// API keys user counters by it, so it is the
-			// attribution key for traffic collection.
-			entries = append(entries, xrayconf.ClientEntry{ID: c.UUID, Flow: flowByUUID[c.UUID], Email: c.UUID})
-		}
-		cfg, err := xrayconf.GenerateVLESSReality(xrayconf.InboundSpec{
-			Port:    in.Port,
-			Tag:     xrayconf.InboundTag(in.ID),
-			Clients: entries,
+		tp := transportParams(stream)
+		spec := xrayconf.VLESSStreamSpec{
+			Port: in.Port, Tag: xrayconf.InboundTag(in.ID),
+			Network: network, Security: stream.Security, Transport: tp,
 			Reality: xrayconf.RealityParams{
 				Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
 				PublicKey: r.PublicKey, ShortID: r.ShortID, Fingerprint: fingerprint,
 			},
-		})
+		}
+		// The Vision flow only runs over TCP+REALITY (ADR-019):
+		// a template written for TCP must not leak a flow into a
+		// WS / gRPC / XHTTP config — the generator rejects it,
+		// so strip it here, where the template meets the live
+		// membership.
+		if network == "tcp" && stream.Security == "reality" {
+			flowByUUID := map[string]string{}
+			for _, c := range settings.Clients {
+				if c.Flow != "" {
+					flowByUUID[c.ID] = c.Flow
+				}
+			}
+			entries := make([]xrayconf.ClientEntry, 0, len(active))
+			for _, c := range active {
+				entries = append(entries, xrayconf.ClientEntry{ID: c.UUID, Flow: flowByUUID[c.UUID], Email: c.UUID})
+			}
+			spec.Clients = entries
+		} else {
+			entries := make([]xrayconf.ClientEntry, 0, len(active))
+			for _, c := range active {
+				entries = append(entries, xrayconf.ClientEntry{ID: c.UUID, Email: c.UUID})
+			}
+			spec.Clients = entries
+		}
+		if stream.Security == "tls" {
+			tlsSpec, err := s.tlsSpecForInbound(ctx, in, stream)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			spec.TLS = tlsSpec
+		}
+		cfg, err := xrayconf.GenerateVLESSStream(spec)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -283,10 +306,15 @@ func (s *Server) buildDesiredConfigForInbound(ctx context.Context, inboundID int
 			}
 			entries = append(entries, xrayconf.TrojanClientEntry{Password: password, Email: active[i].UUID})
 		}
-		cfg, err := xrayconf.GenerateTrojanReality(xrayconf.TrojanSpec{
+		network := stream.Network
+		if network == "" {
+			network = "tcp"
+		}
+		cfg, err := xrayconf.GenerateTrojanStream(xrayconf.TrojanStreamSpec{
 			Port:    in.Port,
 			Tag:     xrayconf.InboundTag(in.ID),
 			Clients: entries,
+			Network: network, Security: stream.Security, Transport: transportParams(stream),
 			Reality: xrayconf.RealityParams{
 				Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
 				PublicKey: r.PublicKey, ShortID: r.ShortID, Fingerprint: fingerprint,
@@ -301,10 +329,51 @@ func (s *Server) buildDesiredConfigForInbound(ctx context.Context, inboundID int
 		for _, c := range active {
 			entries = append(entries, xrayconf.VMessClientEntry{ID: c.UUID, Email: c.UUID})
 		}
-		cfg, err := xrayconf.GenerateVMess(xrayconf.VMessSpec{
+		security := stream.Security
+		if security == "none" {
+			security = ""
+		}
+		spec := xrayconf.VMessSpec{
 			Port: in.Port, Tag: xrayconf.InboundTag(in.ID), Clients: entries,
-			Network: stream.Network, WSPath: stream.WS.Path, WSHost: stream.WS.Headers.Host,
-			Cipher: settings.Security,
+			Network: stream.Network, WSPath: stream.WS.Path, WSHost: transportParams(stream).WSHost,
+			Cipher: settings.Security, Security: security,
+		}
+		if security == "tls" {
+			tlsSpec, err := s.tlsSpecForInbound(ctx, in, stream)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			spec.TLS = tlsSpec
+		}
+		cfg, err := xrayconf.GenerateVMess(spec)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return cfg, in, false, nil
+	case "socks5":
+		// SOCKS5 accounts: username = the panel username, password
+		// = the client's password credential (ADR-019). The
+		// username lookup is per client; a missing user row drops
+		// that grant instead of failing the whole inbound — the
+		// active-client filter already dropped disabled users,
+		// so this is only a defence against a deleted user row.
+		accounts := make([]xrayconf.SocksAccount, 0, len(active))
+		for i := range active {
+			u, err := s.Store.GetUserByID(ctx, active[i].UserID)
+			if err != nil || u == nil {
+				continue
+			}
+			password, err := s.ensureClientPassword(ctx, &active[i])
+			if err != nil {
+				return nil, nil, false, err
+			}
+			accounts = append(accounts, xrayconf.SocksAccount{User: u.Username, Password: password})
+		}
+		if len(accounts) == 0 {
+			return xrayconf.EmptyConfig(), in, true, nil
+		}
+		cfg, err := xrayconf.GenerateSocks(xrayconf.SocksSpec{
+			Port: in.Port, Tag: xrayconf.InboundTag(in.ID), Accounts: accounts,
 		})
 		if err != nil {
 			return nil, nil, false, err

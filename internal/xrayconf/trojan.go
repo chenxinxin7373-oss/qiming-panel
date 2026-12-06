@@ -10,7 +10,6 @@ package xrayconf
 
 import (
 	"encoding/json"
-	"fmt"
 )
 
 // TrojanClientEntry is one entry of settings.clients for a Trojan
@@ -92,113 +91,22 @@ type TrojanTLSSpec struct {
 
 // GenerateTrojanTLS builds the full Xray config JSON for one Trojan
 // + TLS inbound (plus a freedom outbound). It does NOT write anything
-// to disk — writing goes through Manager.Apply.
+// to disk — writing goes through Manager.Apply. It delegates to
+// GenerateTrojanStream (ADR-019) so TCP+TLS and gRPC+REALITY share
+// one implementation.
 func GenerateTrojanTLS(spec TrojanTLSSpec) ([]byte, error) {
-	if spec.Port <= 0 || spec.Port > 65535 {
-		return nil, fmt.Errorf("xrayconf: invalid port %d", spec.Port)
-	}
-	if len(spec.Clients) == 0 {
-		return nil, fmt.Errorf("xrayconf: inbound on port %d has no clients", spec.Port)
-	}
-	if err := ValidateTLSSpec(spec.TLS); err != nil {
-		return nil, err
-	}
-	clients := make([]any, 0, len(spec.Clients))
-	seen := map[string]bool{}
-	for _, c := range spec.Clients {
-		if c.Password == "" {
-			return nil, fmt.Errorf("xrayconf: trojan client password is required")
-		}
-		if seen[c.Password] {
-			return nil, fmt.Errorf("xrayconf: duplicate trojan client password")
-		}
-		seen[c.Password] = true
-		entry := map[string]any{"password": c.Password}
-		if c.Email != "" {
-			entry["email"] = c.Email
-		}
-		clients = append(clients, entry)
-	}
-	inbound := map[string]any{
-		"port":           spec.Port,
-		"protocol":       "trojan",
-		"settings":       map[string]any{"clients": clients},
-		"streamSettings": TLSStreamSettings("tcp", spec.TLS, nil),
-	}
-	// Same tag rule as VLESS (ADR-012): a missing tag is only built
-	// by tests that predate tags; production always sets it.
-	if spec.Tag != "" {
-		inbound["tag"] = spec.Tag
-	}
-	cfg := map[string]any{
-		"log":       map[string]any{"loglevel": "warning"},
-		"inbounds":  []any{inbound},
-		"outbounds": []any{map[string]any{"protocol": "freedom"}},
-	}
-	return json.MarshalIndent(cfg, "", "  ")
+	return GenerateTrojanStream(TrojanStreamSpec{
+		Port: spec.Port, Tag: spec.Tag, Clients: spec.Clients,
+		Network: "tcp", Security: "tls", TLS: spec.TLS,
+	})
 }
 
 // Trojan + REALITY inbound (plus a freedom outbound). It does NOT
-// write anything to disk — writing goes through Manager.Apply.
+// write anything to disk — writing goes through Manager.Apply. It
+// delegates to GenerateTrojanStream (ADR-019).
 func GenerateTrojanReality(spec TrojanSpec) ([]byte, error) {
-	if spec.Port <= 0 || spec.Port > 65535 {
-		return nil, fmt.Errorf("xrayconf: invalid port %d", spec.Port)
-	}
-	if len(spec.Clients) == 0 {
-		return nil, fmt.Errorf("xrayconf: inbound on port %d has no clients", spec.Port)
-	}
-	clients := make([]any, 0, len(spec.Clients))
-	seen := map[string]bool{}
-	for _, c := range spec.Clients {
-		if c.Password == "" {
-			return nil, fmt.Errorf("xrayconf: trojan client password is required")
-		}
-		if seen[c.Password] {
-			return nil, fmt.Errorf("xrayconf: duplicate trojan client password")
-		}
-		seen[c.Password] = true
-		entry := map[string]any{"password": c.Password}
-		if c.Email != "" {
-			entry["email"] = c.Email
-		}
-		clients = append(clients, entry)
-	}
-	if spec.Reality.PublicKey == "" || spec.Reality.PrivateKey == "" {
-		return nil, fmt.Errorf("xrayconf: reality key pair is required")
-	}
-	// Same shortIds rule as VLESS (v26.11.9 requires the array).
-	if spec.Reality.ShortID == "" {
-		return nil, fmt.Errorf("xrayconf: reality shortId is required")
-	}
-	inbound := map[string]any{
-		"port":     spec.Port,
-		"protocol": "trojan",
-		"settings": map[string]any{
-			"clients": clients,
-		},
-		"streamSettings": map[string]any{
-			"network":  "tcp",
-			"security": "reality",
-			"realitySettings": map[string]any{
-				"dest":        spec.Reality.Dest,
-				"serverNames": spec.Reality.ServerNames,
-				"privateKey":  spec.Reality.PrivateKey,
-				"publicKey":   spec.Reality.PublicKey,
-				"shortId":     spec.Reality.ShortID,
-				"shortIds":    []string{spec.Reality.ShortID},
-				"fingerprint": spec.Reality.Fingerprint,
-			},
-		},
-	}
-	// Same tag rule as VLESS (ADR-012): a missing tag is only built
-	// by tests that predate tags; production always sets it.
-	if spec.Tag != "" {
-		inbound["tag"] = spec.Tag
-	}
-	cfg := map[string]any{
-		"log":       map[string]any{"loglevel": "warning"},
-		"inbounds":  []any{inbound},
-		"outbounds": []any{map[string]any{"protocol": "freedom"}},
-	}
-	return json.MarshalIndent(cfg, "", "  ")
+	return GenerateTrojanStream(TrojanStreamSpec{
+		Port: spec.Port, Tag: spec.Tag, Clients: spec.Clients,
+		Network: "tcp", Security: "reality", Reality: spec.Reality,
+	})
 }

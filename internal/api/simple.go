@@ -72,9 +72,22 @@ type createSimpleInboundRequest struct {
 	Network string `json:"network"`
 	// WSPath / WSHost are the vmess WebSocket path and Host header
 	// (ws only; empty path defaults to /vmess, empty host omits the
-	// header).
+	// header). They double as the VLESS + WS + TLS path / Host.
 	WSPath string `json:"ws_path"`
 	WSHost string `json:"ws_host"`
+	// Transport selects the vless / trojan transport (ADR-019):
+	// "tcp" (default), "ws", "grpc" or "xhttp". Only the legal
+	// combinations are reachable — the handler rejects the rest.
+	Transport string `json:"transport"`
+	// GRPCServiceName is the gRPC service name (grpc only; empty =
+	// the default "grpc").
+	GRPCServiceName string `json:"grpc_service_name"`
+	// XHTTPPath / XHTTPMode / XHTTPHost are the XHTTP path, mode and
+	// Host header (xhttp only; empty path defaults to /xhttp,
+	// empty mode to auto, empty host omits the header).
+	XHTTPPath string `json:"xhttp_path"`
+	XHTTPMode string `json:"xhttp_mode"`
+	XHTTPHost string `json:"xhttp_host"`
 }
 
 // POST /inbounds/simple — create an inbound from plain fields, no
@@ -91,6 +104,32 @@ type createSimpleInboundRequest struct {
 // through the exact same validation and persistence as the expert
 // form (validateInbound + createInboundPersist), so a simple inbound
 // is byte-identical in kind to an expert one — only the input differs.
+// simpleRealityKeys resolves the REALITY keypair + shortId for a
+// simple-mode REALITY inbound: both keys supplied, or both omitted
+// to auto-generate (shortId auto-generated when blank). It writes
+// the error response itself and reports ok=false when it did, so
+// the caller just returns.
+func (s *Server) simpleRealityKeys(w http.ResponseWriter, req createSimpleInboundRequest) (xrayconf.RealityKeypair, string, bool) {
+	keys := xrayconf.RealityKeypair{PrivateKey: req.PrivateKey, PublicKey: req.PublicKey}
+	switch {
+	case keys.PrivateKey == "" && keys.PublicKey == "":
+		var err error
+		keys, err = xrayconf.GenerateRealityKeypair(s.xrayBin)
+		if err != nil {
+			http.Error(w, "cannot generate REALITY keypair: "+err.Error(), http.StatusInternalServerError)
+			return keys, "", false
+		}
+	case keys.PrivateKey == "" || keys.PublicKey == "":
+		http.Error(w, "private_key and public_key must be provided together, or both omitted to auto-generate", http.StatusBadRequest)
+		return keys, "", false
+	}
+	shortID := req.ShortID
+	if shortID == "" {
+		shortID = xrayconf.GenerateShortID(4)
+	}
+	return keys, shortID, true
+}
+
 func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Request) {
 	var req createSimpleInboundRequest
 	if !decodeJSONBody(w, r, &req) {
@@ -116,8 +155,8 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 	if protocol == "" {
 		protocol = "vless"
 	}
-	if protocol != "vless" && protocol != "trojan" && protocol != "shadowsocks" && protocol != "vmess" && protocol != "hysteria2" {
-		http.Error(w, "unsupported protocol "+protocol+": only vless, trojan, shadowsocks, vmess and hysteria2 are supported", http.StatusBadRequest)
+	if protocol != "vless" && protocol != "trojan" && protocol != "shadowsocks" && protocol != "vmess" && protocol != "hysteria2" && protocol != "socks5" {
+		http.Error(w, "unsupported protocol "+protocol+": only vless, trojan, shadowsocks, vmess, hysteria2 and socks5 are supported", http.StatusBadRequest)
 		return
 	}
 	group, gerr := validateGroupName(req.Group)
@@ -147,7 +186,51 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
 		return
 	}
+	if protocol == "socks5" {
+		settings, stream, err := xrayconf.BuildSimpleSocks()
+		if err != nil {
+			http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := validateInbound(protocol, port, settings, stream, s.panelTLSDomain()); err != nil {
+			http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
+		if err != nil {
+			http.Error(w, err.Error(), code)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
+		return
+	}
 	if protocol == "vmess" {
+		if req.Security == "tls" {
+			if req.Network != "" && req.Network != "tcp" {
+				http.Error(w, "vmess+tls is only offered over tcp, not "+req.Network, http.StatusBadRequest)
+				return
+			}
+			settings, stream, err := xrayconf.BuildSimpleVMessTLS()
+			if err != nil {
+				http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			if err := validateInbound(protocol, port, settings, stream, s.panelTLSDomain()); err != nil {
+				http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
+			if err != nil {
+				http.Error(w, err.Error(), code)
+				return
+			}
+			writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
+			return
+		}
+		if req.Security != "" {
+			http.Error(w, "security must be tls (vmess only offers plain tcp/ws or tcp+tls)", http.StatusBadRequest)
+			return
+		}
 		settings, stream, err := xrayconf.BuildSimpleVMess(req.Network, req.WSPath, req.WSHost)
 		if err != nil {
 			http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
@@ -165,11 +248,15 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
 		return
 	}
-	if protocol == "hysteria2" || (protocol == "trojan" && req.Security == "tls") {
+	if protocol == "hysteria2" || (protocol == "trojan" && req.Security == "tls" && (req.Transport == "" || req.Transport == "tcp")) {
 		// TLS inbounds (ADR-014 §4): no dest, no REALITY keypair —
 		// the certificate is the panel domain's, distributed by the
 		// desired-config builder. Validation fails loudly when ACME
-		// is off (no certificate to terminate with).
+		// is off (no certificate to terminate with). A non-TCP
+		// transport with security=tls is not a TLS inbound — it
+		// falls through to the transport switch, which rejects it
+		// (Trojan offers no ws / xhttp, and grpc only with
+		// REALITY).
 		var settings, stream json.RawMessage
 		var err error
 		if protocol == "hysteria2" {
@@ -192,6 +279,127 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
 		return
+	}
+	// Multi-transport combinations (ADR-019): the transport selects
+	// the combination, and only the legal ones are reachable. TCP
+	// falls through to the reality / tls paths below; anything else
+	// is built here and returned, so the generic path below only
+	// ever sees TCP+REALITY.
+	if protocol == "vless" || protocol == "trojan" {
+		transport := req.Transport
+		if transport == "" {
+			transport = "tcp"
+		}
+		switch transport {
+		case "tcp":
+			// Fall through to the reality / tls paths below.
+		case "ws":
+			if protocol != "vless" {
+				http.Error(w, "trojan does not offer ws (only vless ws+tls)", http.StatusBadRequest)
+				return
+			}
+			if req.Security != "" && req.Security != "tls" {
+				http.Error(w, "vless ws only offers tls (security must be tls)", http.StatusBadRequest)
+				return
+			}
+			settings, stream, err := xrayconf.BuildSimpleVLESSWS(req.WSPath, req.WSHost)
+			if err != nil {
+				http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			if err := validateInbound(protocol, port, settings, stream, s.panelTLSDomain()); err != nil {
+				http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
+			if err != nil {
+				http.Error(w, err.Error(), code)
+				return
+			}
+			writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
+			return
+		case "grpc":
+			if req.Security != "" && req.Security != "reality" {
+				http.Error(w, "grpc only offers reality (security must be reality)", http.StatusBadRequest)
+				return
+			}
+			if strings.TrimSpace(req.Dest) == "" {
+				http.Error(w, "dest is required (REALITY \u56de\u843d\u76ee\u6807\u57df\u540d\uff0c\u5982 www.microsoft.com)", http.StatusBadRequest)
+				return
+			}
+			keys, shortID, ok := s.simpleRealityKeys(w, req)
+			if !ok {
+				return
+			}
+			var settings, stream json.RawMessage
+			var err error
+			if protocol == "trojan" {
+				settings, stream, err = xrayconf.BuildSimpleTrojanGRPC(req.Dest, req.Fingerprint, keys, shortID, req.GRPCServiceName)
+			} else {
+				settings, stream, err = xrayconf.BuildSimpleVLESSGRPC(req.Dest, req.Fingerprint, keys, shortID, req.GRPCServiceName)
+			}
+			if err != nil {
+				http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			if err := validateInbound(protocol, port, settings, stream, s.panelTLSDomain()); err != nil {
+				http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
+			if err != nil {
+				http.Error(w, err.Error(), code)
+				return
+			}
+			writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
+			return
+		case "xhttp":
+			if protocol != "vless" {
+				http.Error(w, "trojan does not offer xhttp (only vless xhttp+reality / xhttp+tls)", http.StatusBadRequest)
+				return
+			}
+			security := req.Security
+			if security == "" {
+				security = "reality"
+			}
+			if security != "reality" && security != "tls" {
+				http.Error(w, "vless xhttp only offers reality or tls", http.StatusBadRequest)
+				return
+			}
+			var settings, stream json.RawMessage
+			var err error
+			if security == "tls" {
+				settings, stream, err = xrayconf.BuildSimpleVLESSXHTTP("tls", "", "", xrayconf.RealityKeypair{}, "", req.XHTTPPath, req.XHTTPMode, req.XHTTPHost)
+			} else {
+				if strings.TrimSpace(req.Dest) == "" {
+					http.Error(w, "dest is required (REALITY \u56de\u843d\u76ee\u6807\u57df\u540d\uff0c\u5982 www.microsoft.com)", http.StatusBadRequest)
+					return
+				}
+				keys, shortID, ok := s.simpleRealityKeys(w, req)
+				if !ok {
+					return
+				}
+				settings, stream, err = xrayconf.BuildSimpleVLESSXHTTP("reality", req.Dest, req.Fingerprint, keys, shortID, req.XHTTPPath, req.XHTTPMode, req.XHTTPHost)
+			}
+			if err != nil {
+				http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			if err := validateInbound(protocol, port, settings, stream, s.panelTLSDomain()); err != nil {
+				http.Error(w, "invalid inbound config: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			in, node, code, err := s.createInboundPersist(r, serverID, protocol, port, settings, stream, req.Name, nil, 0, "simple", 0, group)
+			if err != nil {
+				http.Error(w, err.Error(), code)
+				return
+			}
+			writeJSON(w, http.StatusCreated, map[string]any{"inbound": in, "node": node})
+			return
+		default:
+			http.Error(w, "unsupported transport "+transport+" (only tcp, ws, grpc and xhttp)", http.StatusBadRequest)
+			return
+		}
 	}
 	if req.Security != "" && req.Security != "reality" {
 		// A security value only means something for trojan (reality
@@ -425,28 +633,56 @@ func (s *Server) inboundLinkNode(ctx context.Context, in *core.Inbound, c *core.
 	if network == "" {
 		network = "tcp"
 	}
+	wsHost := stream.WS.Host
+	if wsHost == "" {
+		wsHost = stream.WS.Headers.Host
+	}
+	xhttpHost := stream.XHTTP.Host
+	if xhttpHost == "" {
+		xhttpHost = stream.XHTTP.Headers.Host
+	}
 	node := sub.Node{
 		Name: name, Address: address, Port: in.Port,
 		Protocol: in.Protocol, Network: network,
 		Security: stream.Security, SNI: sni,
 		PublicKey: stream.Reality.PublicKey, ShortID: stream.Reality.ShortID,
 		Fingerprint: stream.Reality.Fingerprint,
-		WSPath: stream.WS.Path, WSHost: stream.WS.Headers.Host,
+		WSPath: stream.WS.Path, WSHost: wsHost,
+		GRPCServiceName: stream.GRPC.ServiceName,
+		XHTTPPath: stream.XHTTP.Path, XHTTPMode: stream.XHTTP.Mode, XHTTPHost: xhttpHost,
 	}
 	switch in.Protocol {
 	case "vless":
 		node.UUID = c.UUID
-		node.Flow = "xtls-rprx-vision"
-		for _, cl := range settings.Clients {
-			if cl.ID == c.UUID && cl.Flow != "" {
-				node.Flow = cl.Flow
+		// The Vision flow only runs over TCP+REALITY (ADR-019):
+		// a WS / gRPC / XHTTP node must not carry it.
+		if network == "tcp" && stream.Security == "reality" {
+			node.Flow = "xtls-rprx-vision"
+			for _, cl := range settings.Clients {
+				if cl.ID == c.UUID && cl.Flow != "" {
+					node.Flow = cl.Flow
+				}
 			}
+		}
+		if stream.Security == "tls" {
+			node.SNI = stream.TLS.ServerName
+			if node.SNI == "" {
+				node.SNI = s.panelTLSDomain()
+			}
+			node.PublicKey = ""
+			node.ShortID = ""
 		}
 	case "vmess":
 		node.UUID = c.UUID
 		node.Cipher = settings.Security
 		if node.Cipher == "" {
 			node.Cipher = xrayconf.DefaultVMessCipher
+		}
+		if stream.Security == "tls" {
+			node.SNI = stream.TLS.ServerName
+			if node.SNI == "" {
+				node.SNI = s.panelTLSDomain()
+			}
 		}
 	case "trojan":
 		password, err := s.ensureClientPassword(ctx, c)
@@ -489,6 +725,15 @@ func (s *Server) inboundLinkNode(ctx context.Context, in *core.Inbound, c *core.
 				return sub.Node{}, err
 			}
 			node.Password = password
+		}
+	case "socks5":
+		password, err := s.ensureClientPassword(ctx, c)
+		if err != nil {
+			return sub.Node{}, err
+		}
+		node.Password = password
+		if u, err := s.Store.GetUserByID(ctx, c.UserID); err == nil && u != nil {
+			node.Username = u.Username
 		}
 	default:
 		return sub.Node{}, fmt.Errorf("unsupported protocol %q", in.Protocol)

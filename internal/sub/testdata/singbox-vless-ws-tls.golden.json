@@ -1,0 +1,24 @@
+{
+  "version": 3,
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "启明-香港-11",
+      "server": "example.com",
+      "server_port": 24461,
+      "uuid": "11111111-2222-3333-4444-555555555555",
+      "network": "ws",
+      "tls": {
+        "enabled": true,
+        "server_name": "panel.example.com"
+      },
+      "transport": {
+        "type": "ws",
+        "path": "/vless",
+        "headers": {
+          "Host": "cdn.example.com"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+vless://11111111-2222-3333-4444-555555555555@example.com:24462?encryption=none&fp=chrome&pbk=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd&security=reality&serviceName=grpc&sid=a1b2c3d4&sni=www.example.com&support-x25519mlkem768=true&type=grpc#%E5%90%AF%E6%98%8E-%E9%A6%99%E6%B8%AF-12

@@ -109,6 +109,10 @@ func (s *SQLiteStore) Migrate(ctx context.Context) error {
 		"011_inbound_protocol_check", "('vless','trojan','shadowsocks','vmess','hysteria2')"); err != nil {
 		return err
 	}
+	if err := s.widenInboundProtocolCheck(ctx,
+		"019_inbound_protocol_check", "('vless','trojan','shadowsocks','vmess','hysteria2','socks5')"); err != nil {
+		return err
+	}
 	return s.widenOutboundKindCheck(ctx,
 		"015_outbound_kind_check", "('vless','trojan','shadowsocks','vmess','warp')")
 }

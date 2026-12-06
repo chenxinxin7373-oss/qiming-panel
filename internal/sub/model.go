@@ -30,15 +30,29 @@ type Node struct {
 	PublicKey   string // reality public key (pbk)
 	ShortID     string // reality short id (sid)
 	Fingerprint string // e.g. "chrome"
-	WSPath      string // vmess ws path (empty = "/")
-	WSHost      string // vmess ws Host header (empty = none)
+	WSPath      string // vmess ws path (empty = "/"); vless ws path (empty = "/vless" in simple mode)
+	WSHost      string // vmess / vless ws Host header (empty = none)
+	// GRPCServiceName is the gRPC service name (vless / trojan +
+	// REALITY over grpc, ADR-019).
+	GRPCServiceName string
+	// XHTTPPath / XHTTPMode / XHTTPHost are the XHTTP path, mode
+	// (auto, packet-up, stream-up, stream-one) and Host header
+	// (vless + xhttp, ADR-019).
+	XHTTPPath string
+	XHTTPMode string
+	XHTTPHost string
+	// Username is the SOCKS5 account user (the panel username,
+	// ADR-019). Empty for every other protocol.
+	Username string
 }
 
 // Validate checks the fields a renderer needs, per protocol (v0.2,
-// ADR-009, ADR-014): VLESS needs uuid + reality, Trojan needs password
-// + reality or TLS, Shadowsocks needs password + a supported method,
-// VMess needs uuid (+ cipher if set), Hysteria2 needs password + TLS,
-// TUIC needs uuid + password + TLS.
+// ADR-009, ADR-014, ADR-019): VLESS needs uuid + reality or TLS on
+// one of the offered combinations, Trojan needs password + reality
+// or TLS, Shadowsocks needs password + a supported method, VMess
+// needs uuid (+ cipher if set, + TLS SNI when TLS), Hysteria2 needs
+// password + TLS, TUIC needs uuid + password + TLS, SOCKS5 needs
+// username + password.
 func (n Node) Validate() error {
 	switch n.Protocol {
 	case "vless":
@@ -48,19 +62,28 @@ func (n Node) Validate() error {
 		if n.UUID == "" {
 			return fmt.Errorf("sub: missing uuid")
 		}
-		if n.Security != "reality" {
-			return fmt.Errorf("sub: unsupported security %q (vless only supports reality)", n.Security)
+		network := n.Network
+		if network == "" {
+			network = "tcp"
 		}
-		if n.PublicKey == "" {
-			return fmt.Errorf("sub: missing reality public-key")
+		if !xrayconf.LegalStreamCombo("vless", network, n.Security) {
+			return fmt.Errorf("sub: unsupported vless combination %s+%s (only tcp+reality, ws+tls, grpc+reality, xhttp+reality, xhttp+tls)", network, n.Security)
 		}
-		return nil
-	case "trojan":
-		if n.Address == "" || n.Port <= 0 || n.Port > 65535 {
-			return fmt.Errorf("sub: invalid address/port %q:%d", n.Address, n.Port)
+		if n.Flow != "" && !(network == "tcp" && n.Security == "reality") {
+			return fmt.Errorf("sub: vless flow %q does not apply to %s+%s (vision only runs over tcp+reality)", n.Flow, network, n.Security)
 		}
-		if n.Password == "" {
-			return fmt.Errorf("sub: missing trojan password")
+		if network == "grpc" && n.GRPCServiceName == "" {
+			return fmt.Errorf("sub: missing grpc serviceName")
+		}
+		if network == "xhttp" {
+			if err := xrayconf.ValidateXHTTPPath(n.XHTTPPath); err != nil {
+				return fmt.Errorf("sub: %w", err)
+			}
+			if n.XHTTPMode != "" {
+				if err := xrayconf.ValidateXHTTPMode(n.XHTTPMode); err != nil {
+					return fmt.Errorf("sub: %w", err)
+				}
+			}
 		}
 		switch n.Security {
 		case "reality":
@@ -71,8 +94,34 @@ func (n Node) Validate() error {
 			if n.SNI == "" {
 				return fmt.Errorf("sub: missing tls sni (panel domain)")
 			}
-		default:
-			return fmt.Errorf("sub: unsupported security %q (trojan only supports reality and tls)", n.Security)
+		}
+		return nil
+	case "trojan":
+		if n.Address == "" || n.Port <= 0 || n.Port > 65535 {
+			return fmt.Errorf("sub: invalid address/port %q:%d", n.Address, n.Port)
+		}
+		if n.Password == "" {
+			return fmt.Errorf("sub: missing trojan password")
+		}
+		network := n.Network
+		if network == "" {
+			network = "tcp"
+		}
+		if !xrayconf.LegalStreamCombo("trojan", network, n.Security) {
+			return fmt.Errorf("sub: unsupported trojan combination %s+%s (only tcp+reality, tcp+tls, grpc+reality)", network, n.Security)
+		}
+		if network == "grpc" && n.GRPCServiceName == "" {
+			return fmt.Errorf("sub: missing grpc serviceName")
+		}
+		switch n.Security {
+		case "reality":
+			if n.PublicKey == "" {
+				return fmt.Errorf("sub: missing reality public-key")
+			}
+		case "tls":
+			if n.SNI == "" {
+				return fmt.Errorf("sub: missing tls sni (panel domain)")
+			}
 		}
 		return nil
 	case "shadowsocks":
@@ -96,10 +145,36 @@ func (n Node) Validate() error {
 		if n.Network != "" && n.Network != "tcp" && n.Network != "ws" {
 			return fmt.Errorf("sub: unsupported vmess network %q (only tcp and ws are supported)", n.Network)
 		}
+		security := n.Security
+		if security == "none" {
+			security = ""
+		}
+		if security != "" && security != "tls" {
+			return fmt.Errorf("sub: unsupported vmess security %q (only tls is supported)", n.Security)
+		}
+		if security == "tls" {
+			if n.Network != "" && n.Network != "tcp" {
+				return fmt.Errorf("sub: vmess+tls is only offered over tcp, not %s", n.Network)
+			}
+			if n.SNI == "" {
+				return fmt.Errorf("sub: missing tls sni (panel domain)")
+			}
+		}
 		if n.Cipher != "" {
 			if err := xrayconf.ValidateVMessCipher(n.Cipher); err != nil {
 				return fmt.Errorf("sub: %w", err)
 			}
+		}
+		return nil
+	case "socks5":
+		if n.Address == "" || n.Port <= 0 || n.Port > 65535 {
+			return fmt.Errorf("sub: invalid address/port %q:%d", n.Address, n.Port)
+		}
+		if n.Username == "" {
+			return fmt.Errorf("sub: missing socks5 username")
+		}
+		if n.Password == "" {
+			return fmt.Errorf("sub: missing socks5 password")
 		}
 		return nil
 	case "hysteria2":
@@ -134,7 +209,7 @@ func (n Node) Validate() error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("sub: unsupported protocol %q (only vless, trojan, shadowsocks, vmess, hysteria2 and tuic are supported)", n.Protocol)
+		return fmt.Errorf("sub: unsupported protocol %q (only vless, trojan, shadowsocks, vmess, hysteria2, tuic and socks5 are supported)", n.Protocol)
 	}
 }
 

@@ -116,81 +116,14 @@ func EmptyConfig() []byte {
 // VLESS + REALITY inbound (plus a freedom outbound). It does NOT write
 // anything to disk — writing goes through Manager.Apply. Clients must
 // not be empty: a zero-client inbound is served by EmptyConfig, never
-// by a VLESS inbound with an empty clients list.
+// by a VLESS inbound with an empty clients list. It delegates to
+// GenerateVLESSStream (ADR-019) so TCP+REALITY and the newer
+// transports share one implementation.
 func GenerateVLESSReality(spec InboundSpec) ([]byte, error) {
-	if spec.Port <= 0 || spec.Port > 65535 {
-		return nil, fmt.Errorf("xrayconf: invalid port %d", spec.Port)
-	}
-	if len(spec.Clients) == 0 {
-		return nil, fmt.Errorf("xrayconf: inbound on port %d has no clients", spec.Port)
-	}
-	clients := make([]any, 0, len(spec.Clients))
-	seen := map[string]bool{}
-	for _, c := range spec.Clients {
-		if len(c.ID) != 36 {
-			return nil, fmt.Errorf("xrayconf: uuid must be 36 chars, got %d", len(c.ID))
-		}
-		if seen[c.ID] {
-			return nil, fmt.Errorf("xrayconf: duplicate client uuid %s", c.ID)
-		}
-		seen[c.ID] = true
-		flow := c.Flow
-		if flow == "" {
-			flow = "xtls-rprx-vision"
-		}
-		if flow != "xtls-rprx-vision" {
-			return nil, fmt.Errorf("xrayconf: unsupported flow %q (v0.1 only supports xtls-rprx-vision)", flow)
-		}
-		entry := map[string]any{"id": c.ID, "flow": flow}
-		if c.Email != "" {
-			entry["email"] = c.Email
-		}
-		clients = append(clients, entry)
-	}
-	if spec.Reality.PublicKey == "" || spec.Reality.PrivateKey == "" {
-		return nil, fmt.Errorf("xrayconf: reality key pair is required")
-	}
-	// v26.11.9 requires the "shortIds" array (the singular "shortId"
-	// alone fails with `empty "shortIds"`). Emit both: shortIds is what
-	// current Xray reads, shortId keeps older Xray versions working.
-	if spec.Reality.ShortID == "" {
-		return nil, fmt.Errorf("xrayconf: reality shortId is required")
-	}
-	inbound := map[string]any{
-		"port":     spec.Port,
-		"protocol": "vless",
-		"settings": map[string]any{
-			"clients":    clients,
-			"decryption": "none",
-		},
-		"streamSettings": map[string]any{
-			"network":  "tcp",
-			"security": "reality",
-			"realitySettings": map[string]any{
-				"dest":        spec.Reality.Dest,
-				"serverNames": spec.Reality.ServerNames,
-				"privateKey":  spec.Reality.PrivateKey,
-				"publicKey":   spec.Reality.PublicKey,
-				"shortId":     spec.Reality.ShortID,
-				"shortIds":    []string{spec.Reality.ShortID},
-				"fingerprint": spec.Reality.Fingerprint,
-			},
-		},
-	}
-	// The tag is what the stats API keys the inbound's counters by
-	// (ADR-012). A tag-less inbound is only built by tests that
-	// predate tags: Xray accepts a missing tag, and the collector
-	// simply cannot attribute that inbound's counters. Production
-	// always sets the tag.
-	if spec.Tag != "" {
-		inbound["tag"] = spec.Tag
-	}
-	cfg := map[string]any{
-		"log":       map[string]any{"loglevel": "warning"},
-		"inbounds":  []any{inbound},
-		"outbounds": []any{map[string]any{"protocol": "freedom"}},
-	}
-	return json.MarshalIndent(cfg, "", "  ")
+	return GenerateVLESSStream(VLESSStreamSpec{
+		Port: spec.Port, Tag: spec.Tag, Clients: spec.Clients,
+		Network: "tcp", Security: "reality", Reality: spec.Reality,
+	})
 }
 
 // ValidateStructural checks the config parses and carries only
@@ -207,7 +140,8 @@ func GenerateVLESSReality(spec InboundSpec) ([]byte, error) {
 // legacy methods, empty for SS2022 — Xray rejects anything else),
 // VMess clients a uuid (alterId 0, cipher aes-128-gcm by default),
 // Hysteria2 clients an "auth" password (Xray's hysteria protocol,
-// version 2 — anything else is not a Hysteria2 inbound). TUIC has
+// version 2 — anything else is not a Hysteria2 inbound). SOCKS5
+// (ADR-019) carries accounts (user + pass), not clients. TUIC has
 // no case here on purpose: Xray-core has no TUIC inbound (ADR-014
 // §5), so a config claiming one must fail, not pass. The stats API
 // inbound (tag "api", dokodemo-door, injected by MergeConfigs,
@@ -227,12 +161,17 @@ func ValidateStructural(raw []byte) error {
 				Version  int    `json:"version"`
 				Method   string `json:"method"`
 				Password string `json:"password"`
+				Auth     string `json:"auth"`
 				Clients  []struct {
 					ID       string `json:"id"`
 					Password string `json:"password"`
 					Auth     string `json:"auth"`
 					Method   string `json:"method"`
 				} `json:"clients"`
+				Accounts []struct {
+					User string `json:"user"`
+					Pass string `json:"pass"`
+				} `json:"accounts"`
 			} `json:"settings"`
 		} `json:"inbounds"`
 		Outbounds []struct {
@@ -371,8 +310,23 @@ func ValidateStructural(raw []byte) error {
 					return fmt.Errorf("xrayconf: hysteria inbound on port %d has a client without auth password", in.Port)
 				}
 			}
+		case "socks":
+			// SOCKS5 (ADR-019): password auth, one account per
+			// granted client (user = panel username). No clients
+			// list — accounts are the membership.
+			if in.Settings.Auth != "password" {
+				return fmt.Errorf("xrayconf: socks inbound on port %d must use password auth", in.Port)
+			}
+			if len(in.Settings.Accounts) == 0 {
+				return fmt.Errorf("xrayconf: inbound on port %d has no accounts", in.Port)
+			}
+			for _, a := range in.Settings.Accounts {
+				if a.User == "" || a.Pass == "" {
+					return fmt.Errorf("xrayconf: socks inbound on port %d has an account without user/password", in.Port)
+				}
+			}
 		default:
-			return fmt.Errorf("xrayconf: unsupported protocol %q (only vless, trojan, shadowsocks, vmess and hysteria are supported)", in.Protocol)
+			return fmt.Errorf("xrayconf: unsupported protocol %q (only vless, trojan, shadowsocks, vmess, hysteria and socks are supported)", in.Protocol)
 		}
 	}
 	return nil
