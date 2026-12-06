@@ -178,6 +178,107 @@ func TestRegisterFailures(t *testing.T) {
 	}
 }
 
+func TestRegisterStringEndpoint(t *testing.T) {
+	// The shape the real Cloudflare API returned on 2026-12-06:
+	// config.peers[0].endpoint is a plain "host:port" string, not
+	// the {"host","v4","v6"} object the original parser assumed.
+	// That mismatch made Register fail and the panel answer 502.
+	cases := []struct {
+		name     string
+		endpoint any
+		want     string
+	}{
+		{"string ipv4 with port", "162.159.192.1:2408", "162.159.192.1:2408"},
+		{"string ipv4 without port", "162.159.192.1", "162.159.192.1:2408"},
+		{"string dns host", "engage.cloudflareclient.com:2408", "engage.cloudflareclient.com:2408"},
+		{"string dns host without port", "engage.cloudflareclient.com", "engage.cloudflareclient.com:2408"},
+		{"string ipv6 bracketed", "[2606:4700:d0::a29f:c007]:2408", "[2606:4700:d0::a29f:c007]:2408"},
+		{"string ipv6 bracketed without port", "[2606:4700:d0::a29f:c007]", "[2606:4700:d0::a29f:c007]:2408"},
+		{"string ipv6 bare", "2606:4700:d0::a29f:c007", "[2606:4700:d0::a29f:c007]:2408"},
+		// No "unbracketed IPv6 with port" case: "…::…:2408" parses
+		// as a valid bare IPv6 address, so it is indistinguishable
+		// from one — it is treated as an address, port 2408 added.
+		{"object host preferred", map[string]any{
+			"host": "engage.cloudflareclient.com",
+			"v4":   "162.159.192.1:2408",
+			"v6":   "[2606:4700:d0::a29f:c007]:2408",
+		}, "engage.cloudflareclient.com:2408"},
+		{"object v4 fallback", map[string]any{
+			"v4": "162.159.192.1:2408",
+			"v6": "[2606:4700:d0::a29f:c007]:2408",
+		}, "162.159.192.1:2408"},
+		{"object host without port", map[string]any{
+			"host": "engage.cloudflareclient.com",
+		}, "engage.cloudflareclient.com:2408"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fix := registrationFixture()
+			peers := fix["config"].(map[string]any)["peers"].([]any)
+			peers[0].(map[string]any)["endpoint"] = tc.endpoint
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(fix)
+			}))
+			defer srv.Close()
+			acct, err := NewClient(srv.URL).Register(context.Background(), fixtureKeypair(t))
+			if err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+			if acct.Endpoint != tc.want {
+				t.Fatalf("endpoint = %q, want %q", acct.Endpoint, tc.want)
+			}
+		})
+	}
+}
+
+func TestRegisterEndpointWrongType(t *testing.T) {
+	fix := registrationFixture()
+	peers := fix["config"].(map[string]any)["peers"].([]any)
+	peers[0].(map[string]any)["endpoint"] = 12345
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(fix)
+	}))
+	defer srv.Close()
+	if _, err := NewClient(srv.URL).Register(context.Background(), fixtureKeypair(t)); err == nil {
+		t.Fatalf("Register must fail on a numeric endpoint")
+	}
+}
+
+func TestRegisterCIDRAddresses(t *testing.T) {
+	// Interface addresses carrying a CIDR suffix must be stored
+	// bare — OutboundSettings re-adds /32 and /128 itself.
+	fix := registrationFixture()
+	addrs := fix["config"].(map[string]any)["interface"].(map[string]any)["addresses"].(map[string]any)
+	addrs["v4"] = "172.16.0.2/32"
+	addrs["v6"] = "2606:4700:110:8949:fed8:2642:a640:c8e1/128"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(fix)
+	}))
+	defer srv.Close()
+	acct, err := NewClient(srv.URL).Register(context.Background(), fixtureKeypair(t))
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if acct.IPv4 != "172.16.0.2" || acct.IPv6 != "2606:4700:110:8949:fed8:2642:a640:c8e1" {
+		t.Fatalf("addresses = %q/%q, want bare IPs", acct.IPv4, acct.IPv6)
+	}
+	raw, err := acct.OutboundSettings()
+	if err != nil {
+		t.Fatalf("OutboundSettings: %v", err)
+	}
+	var s map[string]any
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatalf("OutboundSettings is not JSON: %v", err)
+	}
+	addrsOut, _ := s["address"].([]any)
+	if len(addrsOut) != 2 || addrsOut[0] != "172.16.0.2/32" || addrsOut[1] != "2606:4700:110:8949:fed8:2642:a640:c8e1/128" {
+		t.Fatalf("address = %v, want single CIDR suffixes", addrsOut)
+	}
+}
+
 func TestRegisterEmptyKeypair(t *testing.T) {
 	if _, err := NewClient("http://127.0.0.1:1").Register(context.Background(), Keypair{}); err == nil {
 		t.Fatalf("Register with an empty keypair must fail before any request")

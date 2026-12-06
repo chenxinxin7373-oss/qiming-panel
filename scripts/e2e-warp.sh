@@ -11,6 +11,8 @@
 #
 # 注意：mock 返回的 endpoint 是 127.0.0.1:2408（无监听），所以本脚本验证的是
 # 注册 → 出站 → 路由 → 下发 → 配置合法的整条链，不是真实 Cloudflare 隧道。
+# mock 默认返回对象形态 endpoint，第 11 步重启为字符串形态
+# （真实 API 的形态，2026-12-06 修复）再注册一次作回归。
 # 真实隧道需要在真机上注册（Cloudflare 客户端 API + UDP 到
 # engage.cloudflareclient.com:2408），沙箱既无该出口也无稳定注册往返——
 # 详见 docs/adr/ADR-018.md。探针只拨入站端口本身，与 e2e-local.sh 第 10 步
@@ -210,6 +212,46 @@ assert not [o for o in cfg["outbounds"] if o.get("protocol") == "wireguard"], cf
 print("live config: wireguard outbound gone")
 EOF
 ss -ltn | grep -q ":$INBOUND_PORT" || fail "xray stopped listening after warp cleanup"
+
+step "11. 字符串 endpoint 形态（真实 Cloudflare 响应）回归：重启 mock 为 string 模式再注册"
+kill $MOCK_PID 2>/dev/null || true
+sleep 0.5
+: > "$E2E/mock.log"
+python3 "$ROOT/scripts/mock-warp-api.py" "$MOCK_PORT" "$E2E/mock.log" string >"$E2E/mock-string.out" 2>&1 &
+MOCK_PID=$!
+sleep 1
+curl -fsS -X POST "http://127.0.0.1:$MOCK_PORT/v0a123/reg" -H 'Content-Type: application/json' \
+  -d '{"key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","install_id":"00000000-0000-4000-8000-000000000000"}' \
+  -o /dev/null || fail "string-mode mock warp api did not come up"
+curl -fsS -b "$E2E/cookies.txt" -X POST "$BASE/api/v1/admin/servers/1/warp/register" \
+  -H 'Content-Type: application/json' -d '{}' -o "$E2E/warp-string.json"
+python3 - "$E2E/warp-string.json" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["account"]["endpoint"] == "127.0.0.1:2408", d["account"]
+assert d["outbound_id"], d
+print("string-endpoint warp registered, outbound id:", d["outbound_id"])
+EOF
+curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/servers/1/outbounds" -o "$E2E/outbounds-string.json"
+python3 - "$E2E/outbounds-string.json" <<'EOF'
+import json, sys
+obs = json.load(open(sys.argv[1]))
+assert len(obs) == 1 and obs[0]["kind"] == "warp", obs
+s = json.loads(obs[0]["settings"])
+assert s["endpoint"] == "127.0.0.1:2408", s
+print("string-endpoint warp outbound row ok")
+EOF
+curl -fsS -b "$E2E/cookies.txt" -X DELETE "$BASE/api/v1/admin/servers/1/warp" -o /dev/null -w "%{http_code}"
+code=$(curl -sS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/servers/1/warp" -o /dev/null -w "%{http_code}")
+[ "$code" = "404" ] || fail "warp status after string-mode delete returned $code, want 404"
+wait_status synced 60 || fail "auto-apply after string-mode warp delete did not reach synced"
+python3 - "$DATA/xray/config.json" <<'EOF'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+assert not [o for o in cfg["outbounds"] if o.get("protocol") == "wireguard"], cfg["outbounds"]
+print("live config: wireguard outbound gone after string-mode cleanup")
+EOF
+ss -ltn | grep -q ":$INBOUND_PORT" || fail "xray stopped listening after string-mode warp cleanup"
 
 echo
 echo "ALL WARP E2E STEPS PASSED"

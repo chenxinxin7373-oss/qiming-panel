@@ -37,6 +37,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -187,6 +188,90 @@ type registrationRequest struct {
 	Locale       string `json:"locale"`
 }
 
+// peerEndpoint is config.peers[].endpoint. Cloudflare returns it
+// in two shapes, and both are live in the wild:
+//
+//   - a plain string: "162.159.192.1:2408" — this is what the real
+//     API returned on 2026-12-06 (the object-only parser rejected
+//     it with "cannot unmarshal string", so registration 502'd);
+//   - an object: {"host": "engage.cloudflareclient.com",
+//     "v4": "162.159.192.1:2408", "v6": "[2606:4700:d0::…]:2408"}.
+//
+// UnmarshalJSON accepts both. resolve returns the host:port to
+// dial: a string endpoint is used as-is (port 2408 when absent);
+// an object endpoint prefers the DNS host, then the numeric v4.
+type peerEndpoint struct {
+	Raw  string // set when the endpoint arrived as a string
+	Host string
+	V4   string
+	V6   string
+}
+
+func (e *peerEndpoint) UnmarshalJSON(data []byte) error {
+	if len(data) > 0 && data[0] == '"' {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		e.Raw = strings.TrimSpace(s)
+		return nil
+	}
+	var obj struct {
+		Host string `json:"host"`
+		V4   string `json:"v4"`
+		V6   string `json:"v6"`
+	}
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	e.Host, e.V4, e.V6 = strings.TrimSpace(obj.Host), strings.TrimSpace(obj.V4), strings.TrimSpace(obj.V6)
+	return nil
+}
+
+// resolve returns the endpoint as host:port.
+func (e peerEndpoint) resolve() (string, error) {
+	switch {
+	case e.Raw != "":
+		return ensurePort(e.Raw), nil
+	case e.Host != "":
+		return ensurePort(e.Host), nil
+	case e.V4 != "":
+		return ensurePort(e.V4), nil
+	default:
+		return "", fmt.Errorf("warp: registration response peer has no endpoint")
+	}
+}
+
+// ensurePort adds the standard WARP port 2408 when the value
+// carries none. SplitHostPort already accepts host:port and
+// [ipv6]:port; a bare IP gets JoinHostPort (which brackets IPv6);
+// a hostname:port SplitHostPort rejected is kept as-is. Note an
+// unbracketed IPv6 with a port appended ("…::…:2408") parses as a
+// bare IPv6 address, so it is treated as one — that shape is
+// ambiguous and does not occur in the real API responses.
+func ensurePort(s string) string {
+	if _, _, err := net.SplitHostPort(s); err == nil {
+		return s
+	}
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		return s + ":2408" // bracketed IPv6 without a port
+	}
+	if ip := net.ParseIP(s); ip != nil {
+		return net.JoinHostPort(s, "2408")
+	}
+	if i := strings.LastIndex(s, ":"); i > 0 {
+		if port := s[i+1:]; port != "" {
+			if _, err := strconv.Atoi(port); err == nil {
+				if ip := net.ParseIP(s[:i]); ip != nil {
+					return net.JoinHostPort(s[:i], port)
+				}
+				return s // hostname:port in an unusual shape; keep it
+			}
+		}
+	}
+	return net.JoinHostPort(s, "2408")
+}
+
 // registrationResponse is the POST /reg response. The API returns
 // the account object directly; some deployments wrap it in a
 // "result" envelope, which Register unwraps (see parseResponse).
@@ -197,12 +282,8 @@ type registrationResponse struct {
 	Key    string `json:"key"`
 	Config struct {
 		Peers []struct {
-			PublicKey string `json:"public_key"`
-			Endpoint  struct {
-				Host string `json:"host"`
-				V4   string `json:"v4"`
-				V6   string `json:"v6"`
-			} `json:"endpoint"`
+			PublicKey string       `json:"public_key"`
+			Endpoint  peerEndpoint `json:"endpoint"`
 		} `json:"peers"`
 		Interface struct {
 			Addresses struct {
@@ -308,10 +389,11 @@ func (c *Client) Register(ctx context.Context, kp Keypair) (Account, error) {
 }
 
 // accountFromResponse validates a parsed registration response and
-// builds the Account. The peer endpoint prefers the DNS host
-// (engage.cloudflareclient.com — anycast, Cloudflare picks the
-// nearest point of presence) with the standard WARP port 2408; the
-// numeric v4 endpoint is the fallback when no host is given.
+// builds the Account. The peer endpoint is resolved by
+// peerEndpoint.resolve (string form as-is, object form preferring
+// the DNS host engage.cloudflareclient.com — anycast, Cloudflare
+// picks the nearest point of presence — with the numeric v4
+// endpoint as fallback).
 func accountFromResponse(r registrationResponse, installID string, kp Keypair) (Account, error) {
 	if len(r.Config.Peers) == 0 {
 		return Account{}, fmt.Errorf("warp: registration response has no peers")
@@ -323,26 +405,19 @@ func accountFromResponse(r registrationResponse, installID string, kp Keypair) (
 	if _, err := base64.StdEncoding.DecodeString(peer.PublicKey); err != nil {
 		return Account{}, fmt.Errorf("warp: peer public key is not base64: %w", err)
 	}
-	endpoint := ""
-	switch {
-	case peer.Endpoint.Host != "":
-		endpoint = peer.Endpoint.Host
-		if _, _, err := net.SplitHostPort(endpoint); err != nil {
-			endpoint = net.JoinHostPort(endpoint, "2408")
-		}
-	case peer.Endpoint.V4 != "":
-		endpoint = peer.Endpoint.V4
-		if _, _, err := net.SplitHostPort(endpoint); err != nil {
-			endpoint = net.JoinHostPort(endpoint, "2408")
-		}
-	default:
-		return Account{}, fmt.Errorf("warp: registration response peer has no endpoint")
+	endpoint, err := peer.Endpoint.resolve()
+	if err != nil {
+		return Account{}, err
 	}
 	if _, err := ReservedBytes(r.ClientID); err != nil {
 		return Account{}, fmt.Errorf("warp: invalid client_id: %w", err)
 	}
-	v4 := strings.TrimSpace(r.Config.Interface.Addresses.V4)
-	v6 := strings.TrimSpace(r.Config.Interface.Addresses.V6)
+	// Interface addresses are bare IPs in the responses seen so
+	// far; tolerate a CIDR suffix ("172.16.0.2/32") — the prefix
+	// is re-added by OutboundSettings, so a suffixed value stored
+	// verbatim would render ".../32/32".
+	v4 := bareIP(strings.TrimSpace(r.Config.Interface.Addresses.V4))
+	v6 := bareIP(strings.TrimSpace(r.Config.Interface.Addresses.V6))
 	if v4 == "" && v6 == "" {
 		return Account{}, fmt.Errorf("warp: registration response has no interface address")
 	}
@@ -365,6 +440,15 @@ func accountFromResponse(r registrationResponse, installID string, kp Keypair) (
 		PeerPublicKey: peer.PublicKey,
 		Endpoint:      endpoint,
 	}, nil
+}
+
+// bareIP strips a CIDR suffix ("172.16.0.2/32" -> "172.16.0.2");
+// a value without one is returned unchanged.
+func bareIP(s string) string {
+	if i := strings.IndexByte(s, '/'); i >= 0 {
+		return s[:i]
+	}
+	return s
 }
 
 // newUUID returns a random RFC 4122 version-4 UUID (no external

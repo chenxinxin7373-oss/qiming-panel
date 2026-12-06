@@ -29,6 +29,17 @@ func mockWarpAPI(t *testing.T, status int, body string) *httptest.Server {
 }
 
 func warpRegFixture() string {
+	return warpRegFixtureWithEndpoint(map[string]any{
+		"host": "engage.cloudflareclient.com",
+		"v4":   "162.159.192.1:2408",
+		"v6":   "[2606:4700:d0::a29f:c007]:2408",
+	})
+}
+
+// warpRegFixtureWithEndpoint renders the registration fixture
+// with the given endpoint value — an object (old shape) or a plain
+// string (the shape the real Cloudflare API returns).
+func warpRegFixtureWithEndpoint(endpoint any) string {
 	b64 := func(b ...byte) string { return base64.StdEncoding.EncodeToString(b) }
 	peerKey := b64([]byte("peer-public-key-32-bytes-long!!!")...)
 	fixture := map[string]any{
@@ -42,11 +53,7 @@ func warpRegFixture() string {
 		"config": map[string]any{
 			"peers": []any{map[string]any{
 				"public_key": peerKey,
-				"endpoint": map[string]any{
-					"host": "engage.cloudflareclient.com",
-					"v4":   "162.159.192.1:2408",
-					"v6":   "[2606:4700:d0::a29f:c007]:2408",
-				},
+				"endpoint":   endpoint,
 			}},
 			"interface": map[string]any{
 				"addresses": map[string]any{
@@ -59,6 +66,31 @@ func warpRegFixture() string {
 	}
 	raw, _ := json.Marshal(fixture)
 	return string(raw)
+}
+
+func TestWarpRegisterStringEndpoint(t *testing.T) {
+	// Regression test for the 2026-12-06 real-server 502: the
+	// live Cloudflare response carries endpoint as a plain
+	// "162.159.192.1:2408" string, not the {"host","v4","v6"}
+	// object. Registration must accept it end to end.
+	mock := mockWarpAPI(t, http.StatusOK, warpRegFixtureWithEndpoint("162.159.192.1:2408"))
+	defer mock.Close()
+	t.Setenv("QIMING_WARP_API_BASE", mock.URL)
+	_, h, _ := newWriteTestServer(t)
+	admin := login(t, h, "admin", "AdminPass123")
+
+	code, body, _ := doReq(t, h, "POST", "/api/v1/admin/servers/1/warp/register", "{}", admin)
+	expectCode(t, "warp register with string endpoint", code, http.StatusCreated, body)
+	var status warpStatusResponse
+	if err := json.Unmarshal([]byte(body), &status); err != nil {
+		t.Fatalf("warp status decode: %v", err)
+	}
+	if status.Account == nil || status.Account.Endpoint != "162.159.192.1:2408" {
+		t.Fatalf("endpoint = %+v", status.Account)
+	}
+	if status.OutboundID == nil {
+		t.Fatalf("warp register must render an outbound row")
+	}
 }
 
 func TestWarpRegisterStatusDelete(t *testing.T) {

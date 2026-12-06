@@ -11,7 +11,10 @@ verifies registration -> outbound row -> routing -> live config
 (`xray -test`), not a live Cloudflare tunnel, which needs real
 network access and UDP egress.
 
-Usage: mock-warp-api.py <port> <log-file>
+Usage: mock-warp-api.py <port> <log-file> [endpoint-mode]
+endpoint-mode is "object" (default: {"host","v4","v6"}) or "string"
+(the shape the real Cloudflare API returns: "127.0.0.1:2408").
+scripts/e2e-warp.sh runs both modes.
 """
 import base64
 import json
@@ -21,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(sys.argv[1])
 LOG = sys.argv[2]
+ENDPOINT_MODE = sys.argv[3] if len(sys.argv) > 3 else "object"
 
 PEER_KEY = base64.b64encode(os.urandom(32)).decode()
 CLIENT_ID = base64.b64encode(bytes([35, 74, 190]) + os.urandom(5)).decode()
@@ -52,6 +56,11 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"error":"key and install_id are required"}')
             return
+        endpoint = "127.0.0.1:2408" if ENDPOINT_MODE == "string" else {
+            "host": "127.0.0.1",
+            "v4": "127.0.0.1:2408",
+            "v6": "[::1]:2408",
+        }
         resp = {
             "id": "mock-device-id",
             "type": "free",
@@ -60,11 +69,7 @@ class Handler(BaseHTTPRequestHandler):
                 "peers": [
                     {
                         "public_key": PEER_KEY,
-                        "endpoint": {
-                            "host": "127.0.0.1",
-                            "v4": "127.0.0.1:2408",
-                            "v6": "[::1]:2408",
-                        },
+                        "endpoint": endpoint,
                     }
                 ],
                 "interface": {
