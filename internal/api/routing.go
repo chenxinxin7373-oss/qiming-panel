@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
@@ -83,6 +84,13 @@ func (s *Server) serverRoutingSpec(ctx context.Context, serverID int64) (xraycon
 		if err != nil {
 			return spec, fmt.Errorf("routing rule %d: %w", r.ID, err)
 		}
+		if r.UserID != nil {
+			emails, err := s.userEmailsForRouting(ctx, serverID, *r.UserID)
+			if err != nil {
+				return spec, fmt.Errorf("routing rule %d: %w", r.ID, err)
+			}
+			rule.User = emails
+		}
 		spec.Rules = append(spec.Rules, rule)
 	}
 	// Only referenced outbounds enter the spec (see the doc above):
@@ -127,6 +135,69 @@ func (s *Server) serverRoutingSpec(ctx context.Context, serverID int64) (xraycon
 		}
 	}
 	return spec, nil
+}
+
+// userEmailsForRouting resolves a routing rule's user_id to the
+// Xray "user" values it matches: every enabled client UUID (the
+// client email) that user holds on an inbound of this server, in
+// inbound-id order (deterministic — the same rule renders the same
+// user list on every build). The UUID is per (user, inbound) grant,
+// never per user, so one user is several emails and all of them
+// must be listed, or the rule would miss the user's other inbounds.
+// A user with no client on this server is an error, not an empty
+// list: a rule with "user": [] would be meaningless, and failing
+// loudly here is the ADR-008 §4 rule for stored inconsistencies
+// (the same stance as a rule pointing at a deleted outbound).
+func (s *Server) userEmailsForRouting(ctx context.Context, serverID, userID int64) ([]string, error) {
+	if _, err := s.Store.GetUserByID(ctx, userID); err != nil {
+		return nil, fmt.Errorf("user %d not found", userID)
+	}
+	inbounds, err := s.Store.ListInboundsByServer(ctx, serverID)
+	if err != nil {
+		return nil, err
+	}
+	onServer := map[int64]bool{}
+	for _, in := range inbounds {
+		onServer[in.ID] = true
+	}
+	clients, err := s.Store.ListClientsByUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	// Inbound-id order, so the rendered list is stable across
+	// builds (ListClientsByUser makes no order promise).
+	sort.Slice(clients, func(i, j int) bool { return clients[i].InboundID < clients[j].InboundID })
+	seen := map[string]bool{}
+	var emails []string
+	for _, c := range clients {
+		if !c.Enabled || !onServer[c.InboundID] || c.UUID == "" {
+			continue
+		}
+		if seen[c.UUID] {
+			continue
+		}
+		seen[c.UUID] = true
+		emails = append(emails, c.UUID)
+	}
+	if len(emails) == 0 {
+		return nil, fmt.Errorf("user %d has no client on this server", userID)
+	}
+	return emails, nil
+}
+
+// validateRuleUser checks a rule's optional user scope at write
+// time: the user must exist and hold at least one enabled client
+// on this server, or the rule could never match — the spec build
+// would fail it loudly on the next apply, so refuse it here
+// instead, like validateRuleTarget refuses a missing outbound.
+func (s *Server) validateRuleUser(ctx context.Context, serverID int64, userID *int64) error {
+	if userID == nil {
+		return nil
+	}
+	if _, err := s.userEmailsForRouting(ctx, serverID, *userID); err != nil {
+		return err
+	}
+	return nil
 }
 
 // storedRuleToRoutingRule converts one stored rule row to the
@@ -590,7 +661,11 @@ type createRoutingRuleRequest struct {
 	Networks         string `json:"networks"`
 	TargetKind       string `json:"target_kind"`
 	TargetOutboundID *int64 `json:"target_outbound_id"`
-	Enabled          *bool  `json:"enabled"`
+	// UserID (v0.2, ADR-024) is the optional per-user scope: nil =
+	// all users, set = only this user's traffic. It is validated
+	// like the target (the user must hold a client on this server).
+	UserID  *int64 `json:"user_id"`
+	Enabled *bool  `json:"enabled"`
 }
 
 // POST /api/v1/admin/servers/{id}/routing/rules — create a rule at
@@ -632,6 +707,10 @@ func (s *Server) handleCreateRoutingRule(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "invalid target: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	if err := s.validateRuleUser(r.Context(), serverID, req.UserID); err != nil {
+		http.Error(w, "invalid user: "+err.Error(), http.StatusBadRequest)
+		return
+	}
 	existing, err := s.Store.ListRoutingRulesByServer(r.Context(), serverID)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -649,15 +728,19 @@ func (s *Server) handleCreateRoutingRule(w http.ResponseWriter, r *http.Request)
 		ServerID: serverID, Name: req.Name, Kind: req.Kind,
 		MatchText: strings.TrimSpace(req.MatchText), InboundID: req.InboundID,
 		Networks: req.Networks, TargetKind: req.TargetKind,
-		TargetOutboundID: req.TargetOutboundID, Enabled: enabled,
+		TargetOutboundID: req.TargetOutboundID, UserID: req.UserID, Enabled: enabled,
 		Sort: nextSort(sorts),
 	}
 	if err := s.Store.CreateRoutingRule(r.Context(), rule); err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	userScope := "all"
+	if rule.UserID != nil {
+		userScope = fmt.Sprintf("user=%d", *rule.UserID)
+	}
 	s.audit(r, "routing.rule.create", fmt.Sprintf("routing_rule:%d", rule.ID),
-		fmt.Sprintf("server=%d kind=%s match=%s target=%s", serverID, rule.Kind, rule.MatchText, rule.TargetKind))
+		fmt.Sprintf("server=%d kind=%s match=%s target=%s %s", serverID, rule.Kind, rule.MatchText, rule.TargetKind, userScope))
 	s.markServerRoutingChanged(r.Context(), serverID)
 	writeJSON(w, http.StatusCreated, rule)
 }
@@ -779,6 +862,25 @@ func (s *Server) handlePatchRoutingRule(w http.ResponseWriter, r *http.Request) 
 		}
 		rule.TargetKind, rule.TargetOutboundID = newTargetKind, newTargetOutbound
 		affectsLive = true
+	}
+	if raw, ok := fields["user_id"]; ok {
+		var userID *int64
+		if string(raw) != "null" {
+			var v int64
+			if err := json.Unmarshal(raw, &v); err != nil {
+				http.Error(w, "bad request: user_id must be an integer or null", http.StatusBadRequest)
+				return
+			}
+			userID = &v
+		}
+		if !sameInt64Ptr(userID, rule.UserID) {
+			if err := s.validateRuleUser(r.Context(), rule.ServerID, userID); err != nil {
+				http.Error(w, "invalid user: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			rule.UserID = userID
+			affectsLive = true
+		}
 	}
 	if raw, ok := fields["enabled"]; ok {
 		var enabled bool
@@ -927,6 +1029,12 @@ type routeTestRequest struct {
 	Network   string `json:"network"`
 	Protocol  string `json:"protocol"`
 	InboundID int64  `json:"inbound_id"`
+	// UserID (v0.2, ADR-024) scopes the test to one user's traffic:
+	// the tester resolves it to that user's client emails on this
+	// server, the same values the live config's "user" field
+	// carries. 0 means "no user given" — a per-user rule then
+	// cannot match, exactly like live traffic with no identity.
+	UserID int64 `json:"user_id"`
 }
 
 // POST /api/v1/admin/servers/{id}/routing/test — pure rule
@@ -935,7 +1043,9 @@ type routeTestRequest struct {
 // and nothing is applied: the answer is arithmetic over the spec
 // the next apply would render. The test reads the stored state,
 // not the live config — a pending change is already reflected
-// here, before the apply lands it.
+// here, before the apply lands it. A user_id scopes the test to
+// one user's traffic (per-user rules only match when the test
+// names their user); without it, per-user rules never match.
 func (s *Server) handleRouteTest(w http.ResponseWriter, r *http.Request) {
 	serverID, err := parsePathID(r, "id")
 	if err != nil {
@@ -954,8 +1064,8 @@ func (s *Server) handleRouteTest(w http.ResponseWriter, r *http.Request) {
 	req.IP = strings.TrimSpace(req.IP)
 	req.Network = strings.ToLower(strings.TrimSpace(req.Network))
 	req.Protocol = strings.ToLower(strings.TrimSpace(req.Protocol))
-	if req.Domain == "" && req.IP == "" && req.Port <= 0 && req.Protocol == "" && req.InboundID <= 0 {
-		http.Error(w, "give at least one of domain, ip, port, protocol, inbound_id", http.StatusBadRequest)
+	if req.Domain == "" && req.IP == "" && req.Port <= 0 && req.Protocol == "" && req.InboundID <= 0 && req.UserID <= 0 {
+		http.Error(w, "give at least one of domain, ip, port, protocol, inbound_id, user_id", http.StatusBadRequest)
 		return
 	}
 	if req.Network != "" && req.Network != "tcp" && req.Network != "udp" {
@@ -973,6 +1083,15 @@ func (s *Server) handleRouteTest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var userEmails []string
+	if req.UserID > 0 {
+		emails, err := s.userEmailsForRouting(r.Context(), serverID, req.UserID)
+		if err != nil {
+			http.Error(w, "invalid user: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		userEmails = emails
+	}
 	spec, err := s.serverRoutingSpec(r.Context(), serverID)
 	if err != nil {
 		http.Error(w, "cannot build routing spec: "+err.Error(), http.StatusConflict)
@@ -981,6 +1100,7 @@ func (s *Server) handleRouteTest(w http.ResponseWriter, r *http.Request) {
 	res := xrayconf.MatchRoute(spec, xrayconf.MatchRequest{
 		Domain: req.Domain, IP: req.IP, Port: req.Port,
 		Network: req.Network, Protocol: req.Protocol, InboundID: req.InboundID,
+		UserEmails: userEmails,
 	})
 	writeJSON(w, http.StatusOK, res)
 }

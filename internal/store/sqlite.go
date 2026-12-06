@@ -113,6 +113,14 @@ func (s *SQLiteStore) Migrate(ctx context.Context) error {
 		"019_inbound_protocol_check", "('vless','trojan','shadowsocks','vmess','hysteria2','socks5')"); err != nil {
 		return err
 	}
+	// 020 (v0.2, ADR-024): the Tunnel inbound — protocol "tunnel"
+	// (Xray dokodemo-door). A tunnel row has no node and no clients,
+	// but it lives in the same table so port conflicts, sort order,
+	// the multi-inbound merge and the apply pipeline all cover it.
+	if err := s.widenInboundProtocolCheck(ctx,
+		"020_inbound_protocol_check", "('vless','trojan','shadowsocks','vmess','hysteria2','socks5','tunnel')"); err != nil {
+		return err
+	}
 	return s.widenOutboundKindCheck(ctx,
 		"015_outbound_kind_check", "('vless','trojan','shadowsocks','vmess','warp')")
 }
@@ -1509,41 +1517,43 @@ func scanWarpAccount(row *sql.Row) (*core.WarpAccount, error) {
 
 func scanRoutingRule(row *sql.Row) (*core.RoutingRule, error) {
 	var r core.RoutingRule
-	var inboundID, targetOutboundID sql.NullInt64
+	var inboundID, targetOutboundID, userID sql.NullInt64
 	var enabled int
 	err := row.Scan(&r.ID, &r.ServerID, &r.Name, &r.Kind, &r.MatchText, &inboundID, &r.Networks,
-		&r.TargetKind, &targetOutboundID, &enabled, &r.Sort, &r.CreatedAt, &r.UpdatedAt)
+		&r.TargetKind, &targetOutboundID, &userID, &enabled, &r.Sort, &r.CreatedAt, &r.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
 	r.InboundID = ptrInt64(inboundID)
 	r.TargetOutboundID = ptrInt64(targetOutboundID)
+	r.UserID = ptrInt64(userID)
 	r.Enabled = enabled != 0
 	return &r, nil
 }
 
 func scanRoutingRuleRows(rows *sql.Rows) (core.RoutingRule, error) {
 	var r core.RoutingRule
-	var inboundID, targetOutboundID sql.NullInt64
+	var inboundID, targetOutboundID, userID sql.NullInt64
 	var enabled int
 	err := rows.Scan(&r.ID, &r.ServerID, &r.Name, &r.Kind, &r.MatchText, &inboundID, &r.Networks,
-		&r.TargetKind, &targetOutboundID, &enabled, &r.Sort, &r.CreatedAt, &r.UpdatedAt)
+		&r.TargetKind, &targetOutboundID, &userID, &enabled, &r.Sort, &r.CreatedAt, &r.UpdatedAt)
 	if err != nil {
 		return r, err
 	}
 	r.InboundID = ptrInt64(inboundID)
 	r.TargetOutboundID = ptrInt64(targetOutboundID)
+	r.UserID = ptrInt64(userID)
 	r.Enabled = enabled != 0
 	return r, nil
 }
 
-const routingRuleCols = `id,server_id,name,kind,match_text,inbound_id,networks,target_kind,target_outbound_id,enabled,sort,created_at,updated_at`
+const routingRuleCols = `id,server_id,name,kind,match_text,inbound_id,networks,target_kind,target_outbound_id,user_id,enabled,sort,created_at,updated_at`
 
 func (s *SQLiteStore) CreateRoutingRule(ctx context.Context, r *core.RoutingRule) error {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO routing_rules (server_id,name,kind,match_text,inbound_id,networks,target_kind,target_outbound_id,enabled,sort) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO routing_rules (server_id,name,kind,match_text,inbound_id,networks,target_kind,target_outbound_id,user_id,enabled,sort) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
 		r.ServerID, r.Name, r.Kind, r.MatchText, nullInt64(r.InboundID), r.Networks,
-		r.TargetKind, nullInt64(r.TargetOutboundID), boolToInt(r.Enabled), r.Sort)
+		r.TargetKind, nullInt64(r.TargetOutboundID), nullInt64(r.UserID), boolToInt(r.Enabled), r.Sort)
 	if err != nil {
 		return err
 	}
@@ -1579,9 +1589,9 @@ func (s *SQLiteStore) ListRoutingRulesByServer(ctx context.Context, serverID int
 
 func (s *SQLiteStore) UpdateRoutingRule(ctx context.Context, r *core.RoutingRule) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE routing_rules SET server_id=?,name=?,kind=?,match_text=?,inbound_id=?,networks=?,target_kind=?,target_outbound_id=?,enabled=?,sort=?,updated_at=datetime('now') WHERE id=?`,
+		`UPDATE routing_rules SET server_id=?,name=?,kind=?,match_text=?,inbound_id=?,networks=?,target_kind=?,target_outbound_id=?,user_id=?,enabled=?,sort=?,updated_at=datetime('now') WHERE id=?`,
 		r.ServerID, r.Name, r.Kind, r.MatchText, nullInt64(r.InboundID), r.Networks,
-		r.TargetKind, nullInt64(r.TargetOutboundID), boolToInt(r.Enabled), r.Sort, r.ID)
+		r.TargetKind, nullInt64(r.TargetOutboundID), nullInt64(r.UserID), boolToInt(r.Enabled), r.Sort, r.ID)
 	return err
 }
 

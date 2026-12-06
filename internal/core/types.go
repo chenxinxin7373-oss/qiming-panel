@@ -337,6 +337,15 @@ type WarpAccount struct {
 // (any) or a comma-separated subset of tcp/udp. TargetKind is
 // freedom, blackhole or outbound (TargetOutboundID then holds the
 // outbounds row).
+//
+// UserID (v0.2, ADR-024) is an optional per-user scope: when set,
+// the rule only matches traffic authenticated as that user (the
+// Xray routing rule "user" field, matched against the client email
+// — the client UUID — on the inbound the traffic came in on).
+// nil means "all users", exactly as before. The user resolves to
+// their client UUIDs on the server at desired-config build time;
+// a user with no client on the server makes the spec build fail
+// loudly, like a rule pointing at a deleted outbound.
 type RoutingRule struct {
 	ID               int64     `json:"id"`
 	ServerID         int64     `json:"server_id"`
@@ -347,6 +356,7 @@ type RoutingRule struct {
 	Networks         string    `json:"networks,omitempty"`
 	TargetKind       string    `json:"target_kind"` // freedom | blackhole | outbound
 	TargetOutboundID *int64    `json:"target_outbound_id,omitempty"`
+	UserID           *int64    `json:"user_id,omitempty"`
 	Enabled          bool      `json:"enabled"`
 	Sort             int       `json:"sort"`
 	CreatedAt        time.Time `json:"created_at"`

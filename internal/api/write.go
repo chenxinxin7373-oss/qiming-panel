@@ -215,9 +215,33 @@ func validateInbound(protocol string, port int, settingsRaw, streamRaw json.RawM
 		return validateHysteria2Inbound(port, settingsRaw, streamRaw, tlsDomain)
 	case "socks5":
 		return validateSocks5Inbound(port, settingsRaw, streamRaw)
+	case "tunnel":
+		return validateTunnelInbound(port, settingsRaw, streamRaw)
 	default:
-		return fmt.Errorf("unsupported protocol %q (only vless, trojan, shadowsocks, vmess, hysteria2 and socks5 are supported)", protocol)
+		return fmt.Errorf("unsupported protocol %q (only vless, trojan, shadowsocks, vmess, hysteria2, socks5 and tunnel are supported)", protocol)
 	}
+}
+
+// validateTunnelInbound checks a Tunnel inbound (v0.2, ADR-024):
+// the destination lives in settings {address, port, udp?} and the
+// stream_settings must be empty — there is no transport, no TLS and
+// no REALITY on a raw forwarder, so a non-empty stream document is
+// a mistake, not a setting. The self-loop check (destination is
+// the tunnel's own listen port on loopback) needs the listen port,
+// so it runs here, not in ParseTunnelSettings.
+func validateTunnelInbound(port int, settingsRaw, streamRaw json.RawMessage) error {
+	var stream map[string]any
+	if err := json.Unmarshal(streamRaw, &stream); err != nil {
+		return fmt.Errorf("stream_settings: %w", err)
+	}
+	if len(stream) != 0 {
+		return fmt.Errorf("stream_settings: a tunnel inbound takes no stream settings (the destination lives in settings)")
+	}
+	s, err := xrayconf.ParseTunnelSettings(settingsRaw)
+	if err != nil {
+		return err
+	}
+	return xrayconf.ValidateTunnelSettings(s.Address, s.Port, port)
 }
 
 // validateTLSStream checks the TLS stream block shared by Trojan +
@@ -1086,8 +1110,8 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	if protocol == "" {
 		protocol = "vless"
 	}
-	if protocol != "vless" && protocol != "trojan" && protocol != "shadowsocks" && protocol != "vmess" && protocol != "hysteria2" && protocol != "socks5" {
-		http.Error(w, "unsupported protocol "+protocol+": only vless, trojan, shadowsocks, vmess, hysteria2 and socks5 are supported", http.StatusBadRequest)
+	if protocol != "vless" && protocol != "trojan" && protocol != "shadowsocks" && protocol != "vmess" && protocol != "hysteria2" && protocol != "socks5" && protocol != "tunnel" {
+		http.Error(w, "unsupported protocol "+protocol+": only vless, trojan, shadowsocks, vmess, hysteria2, socks5 and tunnel are supported", http.StatusBadRequest)
 		return
 	}
 	if req.Port < 1 || req.Port > 65535 {
@@ -1149,7 +1173,9 @@ func validateGroupName(group string) (string, error) {
 // detail; a clone is audited as inbound.clone with its source, a move
 // as inbound.move with its source and target server, and sourceID
 // is 0 for non-clones. group is the free-text group label (ADR-015);
-// a clone/move inherits its source's group.
+// a clone/move inherits its source's group. A tunnel (ADR-024) is
+// the one exception to the node rule: it is persisted with
+// CreateInbound (no node) and the returned node is nil.
 func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol string, port int, settingsRaw, streamRaw json.RawMessage, name string, groupID *int64, sort int, mode string, sourceID int64, group string) (*core.Inbound, *core.Node, int, error) {
 	ctx := r.Context()
 	inUse, err := s.portInUse(ctx, serverID, port, 0)
@@ -1182,14 +1208,28 @@ func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol 
 	}
 	// The inbound is the node's single source of truth (doc §4): the
 	// node is auto-synced at creation. There is no create-node API.
-	node := &core.Node{
-		Name: name, GroupID: groupID, Enabled: true, Sort: sort,
-	}
-	if err := s.Store.CreateInboundWithNode(ctx, in, node); err != nil {
-		if isUniqueViolation(err) {
-			return nil, nil, http.StatusConflict, fmt.Errorf("port already in use on this server")
+	// A tunnel is the exception (ADR-024): it has no node at all —
+	// it never appears in the node list, in subscriptions or in
+	// client merges — so it is persisted without one and the
+	// create response carries node: null.
+	var node *core.Node
+	if protocol == "tunnel" {
+		if err := s.Store.CreateInbound(ctx, in); err != nil {
+			if isUniqueViolation(err) {
+				return nil, nil, http.StatusConflict, fmt.Errorf("port already in use on this server")
+			}
+			return nil, nil, http.StatusInternalServerError, fmt.Errorf("internal error")
 		}
-		return nil, nil, http.StatusInternalServerError, fmt.Errorf("internal error")
+	} else {
+		node = &core.Node{
+			Name: name, GroupID: groupID, Enabled: true, Sort: sort,
+		}
+		if err := s.Store.CreateInboundWithNode(ctx, in, node); err != nil {
+			if isUniqueViolation(err) {
+				return nil, nil, http.StatusConflict, fmt.Errorf("port already in use on this server")
+			}
+			return nil, nil, http.StatusInternalServerError, fmt.Errorf("internal error")
+		}
 	}
 	s.notifyApply(in.ID)
 	action := "inbound.create"
@@ -1250,6 +1290,14 @@ func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
 	}
 	if !in.Enabled {
 		http.Error(w, "inbound is disabled", http.StatusBadRequest)
+		return
+	}
+	if in.Protocol == "tunnel" {
+		// A tunnel forwards raw bytes to a fixed destination — it
+		// has no clients, no node and no subscription (ADR-024).
+		// Granting a user on it would create a row that is never
+		// merged into any config, so refuse it loudly instead.
+		http.Error(w, "a tunnel inbound takes no clients", http.StatusBadRequest)
 		return
 	}
 	if u.Status != core.StatusActive {

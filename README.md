@@ -16,7 +16,7 @@
 
 v0.2 已交付：多服务器 Agent 传输（WebSocket 主通道 + HTTP 拉取兜底、Agent token 鉴权、心跳与离线判定，见 `docs/adr/ADR-005.md`）；ACME 证书管理（见 `docs/adr/ADR-006.md`）；简易模式（见 `docs/adr/ADR-007.md`）；本地多入站合并下发（见 `docs/adr/ADR-008.md`）；**协议扩展 Trojan + Shadowsocks（见 `docs/adr/ADR-009.md`）**：入站协议新增 trojan（仅 + REALITY，不做 + TLS）与 shadowsocks（SS2022 默认 2022-blake3-aes-256-gcm，另支持 2022-blake3-aes-128-gcm 与 aes-128/256-gcm、chacha20-poly1305、xchacha20-poly1305）；简易模式可先选协议再建入站；订阅三种格式都出 trojan / ss 节点（SS2022 订阅密码是 `服务端密钥:用户密钥`，见 ADR-009 §3）。**订阅格式扩展 Surge / Loon 与临时订阅（见 `docs/adr/ADR-013.md`）**：订阅新增 `?client=surge|loon`（Surge 出 VLESS+REALITY 与 SS，Trojan+REALITY 因 Surge 不支持而省略并注释；Loon 三种协议都出），不带 `client` 参数时按 User-Agent 自动识别（认不出返回通用链接）；临时订阅支持 `max_uses` / `expires_at`，用完或过期返回 410，计数原子防超用。**协议扩展 VMess / Hysteria2 / Trojan+TLS（见 `docs/adr/ADR-014.md`）**：入站协议新增 vmess（TCP / WS，alterId 0，默认 aes-128-gcm）与 hysteria2（UDP + TLS，密码凭据），Trojan 新增 + TLS（面板域名 ACME 证书，证书分发见 ADR-014 §4：本地落盘 `<config-dir>/certs/<域名>.crt/.key`，远程随 Agent 命令下发，续期自动重下发）；TUIC 服务端被 Xray-core 阻塞（无 TUIC 入站），订阅渲染已就绪、待 sidecar。**传输扩展（见 `docs/adr/ADR-019.md`）**：VLESS 新增 WS+TLS / gRPC+REALITY / XHTTP+REALITY / XHTTP+TLS，VMess 新增 TCP+TLS（WS+TLS 不提供），Trojan 新增 gRPC+REALITY，入站协议新增 socks5（TCP，无加密、无 TLS，用户名 = 面板用户名、密码 = 每用户密码）；TLS 类组合只支持面板域名证书；SingBox 订阅省略 XHTTP 节点（上游 sing-box 无 XHTTP 传输），Surge 省略 Trojan+REALITY（REALITY 只支持 VLESS）。**订阅格式扩展 Shadowrocket / Stash / QX / Surfboard / Egern（见 `docs/adr/ADR-020.md`）**：订阅格式从 5 种扩到 10 种（`?client=shadowrocket|stash|qx|surfboard|egern`，无参数时按 User-Agent 自动识别，Stash 从 Clash 的 UA 映射中独立出来）；Shadowrocket 是 base64 编码的通用链接列表、Stash 是带 proxy-groups 的完整 Mihomo YAML（代理条目与 Clash 逐字节一致），QX 只出 WS+TLS 的 VLESS / +TLS 的 Trojan / VMess / SS / SOCKS5（REALITY、gRPC、XHTTP、Hysteria2、TUIC 省略并注释），Surfboard 按官方手册参数表出全部组合（Trojan+REALITY/gRPC 省略），Egern 按官方文档出原生 YAML（XHTTP 与 Trojan+gRPC 省略）；SS2022 组合密码在 QX / Surfboard / Egern 均未在真实客户端上验证。
 **探针页与节点分组（见 `docs/adr/ADR-015.md`，探针修复与主机指标见 `docs/adr/ADR-022.md`）**：前端「探针监控」页展示每台服务器的在线状态（Agent 心跳）与每个入站的最近延迟（Master 拨测端口；Hysteria2 本机看 UDP 绑定表，远端暂不支持探测）；服务器行带真实延迟（本机回环拨测面板端口，远端取 Agent 心跳上报的往返）与主机指标（CPU / 内存 / 磁盘，Agent 心跳上报、本机由 Master 直接采集），本机 `xray_running` 取 live 值；后台探测器默认每 5 分钟跑一轮（`QIMING_PROBE_INTERVAL` 可配），结果写进 `probe_history`（保留最近 24 小时、每目标最多 100 条，指标历史同表同策略），探测只观测、永不触发下发；入站加自由文本分组（`group`），列表可按分组筛选，改分组不 bump 版本。**小白体验小项（见 `docs/adr/ADR-023.md`）**：简易模式新建入站默认取一个随机空闲端口（`GET /inbounds/suggest-port`，10000–60000，可改回 443；专家模式仍默认 443）；入站列表可拖动排序（`POST /inbounds/reorder`，顺序同时决定订阅节点排列与下发配置里的入站顺序，排序本身不 bump 版本）；VLESS / Trojan + REALITY 简易模式加可选 spiderX 路径（留空不设置；订阅里 Clash 与 vless:// / trojan:// 链接带 `spx`，SingBox 无对应字段故省略）。
-**路由/出站可视化与中转组（见 `docs/adr/ADR-016.md`）**：路由规则、出站、DNS、嗅探的可视化编辑与转发链编排。
+**路由/出站可视化与中转组（见 `docs/adr/ADR-016.md`）**：路由规则、出站、DNS、嗅探的可视化编辑与转发链编排；Tunnel 入站与按用户路由出站（见 `docs/adr/ADR-024.md`）。
 **跨节点克隆/移动与 Agent 一键升级（见 `docs/adr/ADR-017.md`）**：入站可克隆/移动到另一台服务器（REALITY 密钥对与 SS2022 服务端密钥在目标服务器重新生成、私钥不跨服务器传输；移动时客户端跟随、订阅自动指向新节点，源入站停用）；Master 托管 Agent 发布二进制（管理员上传），一键触发 Agent 升级（SHA-256 校验 + 预检，失败旧版本继续运行、配置不动）。
 v0.2 待做：见 `docs/comparison-3x-ui-mmw.md`（P1 剩余：TUIC 服务端被 Xray-core 阻塞）。见 `docs/adr/ADR-001.md` 与架构文档。
 
@@ -62,7 +62,8 @@ Xray-core 版本：**v26.11.9**（XTLS/Xray-core，2026-11-09），见 `.tools/x
 - **入站管理**：列表（协议、端口、客户端数、config_version、sync_status——pending 显示“待下发到 Xray”，syncing 显示“下发中…”，failed 显示失败原因 + “重试下发”按钮；每行“复制链接”“测延迟”“克隆”）、新建默认**简易模式**（先选协议：VLESS（TCP/WS/gRPC/XHTTP）/ Trojan（TCP/gRPC）/ VMess（TCP/WS/TLS）/ Hysteria2（UDP + TLS）/ Shadowsocks / SOCKS5，传输与安全层只显示该协议的合法组合——非法组合根本选不出来；端口默认取一个随机空闲端口（可改回 443 或任意端口）；REALITY 入站可填可选的 SpiderX 路径（留空不设置，须以 / 开头）；再只填服务器、节点名、端口、REALITY 域名、指纹——SS 只选加密方法，默认 2022-blake3-aes-256-gcm；VMess 的 WS 只填路径和 Host；VLESS WS/XHTTP+TLS、VMess+TLS 与 Trojan+TLS 用面板域名的 ACME 证书，不用填域名和密钥；SOCKS5 只填端口；密钥对与 shortId 由服务器自动生成；端口提交前预检占用、域名可探测延迟选最优）、**专家模式**保留手写 settings / stream_settings JSON（协议下拉 vless / trojan / vmess / hysteria2 / shadowsocks / socks5）、编辑（简易模板建的入站用简易表单改，换域名不换密钥，SS 编辑不丢服务端密钥；保存后 version+1、自动下发）、停用、节点开关、每行“立即下发”按钮（手动触发一次下发）；列表可拖动排序（行首 ⋮⋮ 拖柄，全部分组时才可拖，顺序同时决定订阅节点排列与下发配置里的入站顺序）。入站是节点的唯一事实来源，没有单独创建节点的入口。入站变 pending 后约 1 秒内自动下发，列表每 2 秒静默刷新直到状态落定（synced/failed），无需手动轮询。
 - **用户与套餐**：用户列表与创建（密码至少 8 位）、改状态/套餐/到期/流量、改密码、停用（级联禁用 clients、吊销订阅）；重新启用会恢复 grants（订阅 token 不恢复，需重新签发）。套餐列表与创建、编辑、删除（仍有用户引用时拒绝删除）。列表里永远不出现 `password_hash`。
 - **审计日志**：全部写操作与扫描器状态变更的列表，按操作者（用户 ID）/ 操作 / 对象类型筛选，分页查看；只追加、不删除。
-- **路由规则**：按服务器的路由规则列表（域名 / IP / 端口 / 协议 / 入站分流，目标直连 / 拦截 / 自定义出站），新建、编辑、删除、启用/停用、上下移动改匹配顺序（第一条命中的规则生效）；内置规则测试器（给域名/IP/端口，算出会走哪个出站，不发真实流量）；转发链（每条入站选直连 / 拦截 / 指定出站，链优先于全部规则）。改动后该服务器入站标记待下发、自动重新下发。
+- **路由规则**：按服务器的路由规则列表（域名 / IP / 端口 / 协议 / 入站分流，目标直连 / 拦截 / 自定义出站），新建、编辑、删除、启用/停用、上下移动改匹配顺序（第一条命中的规则生效）；规则可选手用户（留空 = 全部用户，选了只对该用户的流量生效——写进 Xray 路由规则的 `user` 字段，取该用户在入站上的 client UUID）；内置规则测试器（给域名/IP/端口/用户，算出会走哪个出站，不发真实流量）；转发链（每条入站选直连 / 拦截 / 指定出站，链优先于全部规则）。改动后该服务器入站标记待下发、自动重新下发。
+- **Tunnel 入站**：入站页单独的 Tunnel 管理区（列表、添加、删除），dokodemo-door 把监听端口的流量转发到指定目标地址+端口，可选同时转发 UDP；Tunnel 入站不进节点列表、不产生订阅节点、不开通 client；改目标 = 删除重建；参与多入站合并下发，删除不影响其他入站。
 - **出站管理**：按服务器的自定义远端出站列表（VLESS / Trojan / Shadowsocks / VMess，填远端地址、端口、凭据与传输安全），新建、编辑、启用/停用、删除；被规则或转发链引用的出站无法停用或删除。未被引用的出站不进 live 配置。
 - **用户详情 / 订阅**：开通入站（生成 UUID，重复开通 409）、签发订阅（token 明文**只显示一次**，带复制按钮和 Clash / SingBox / Surge / Loon / Shadowrocket / Stash / Quantumult X / Surfboard / Egern / 通用链接十个地址）、签发临时订阅（限次 `max_uses` 和/或限时 `expires_at`，用完或过期后订阅地址返回 410）、吊销（吊销后订阅地址立即 404）。订阅列表含剩余次数 / 过期时间 / 状态，只含元数据，明文与哈希都不展示。
 
@@ -168,7 +169,15 @@ client 时 404）、`POST /api/v1/admin/inbounds/{id}/ping`（拨入站端口测
 规则 `GET /api/v1/admin/servers/{id}/routing/rules`、`POST /api/v1/admin/servers/{id}/routing/rules`、
 `PATCH /api/v1/admin/routing/rules/{id}`、`DELETE /api/v1/admin/routing/rules/{id}`、
 `POST /api/v1/admin/servers/{id}/routing/rules/reorder`（`rule_ids` 须是该服务器全部规则、恰好一次）、
-`POST /api/v1/admin/servers/{id}/routing/test`（纯匹配演算，不发流量）；
+`POST /api/v1/admin/servers/{id}/routing/test`（纯匹配演算，不发流量，接受可选
+`user_id` 按用户演算）；Tunnel 入站（v0.2，ADR-024）：复用 `POST /api/v1/admin/inbounds`
+（`protocol:"tunnel"`，`settings:{"address","port","udp?"}`，`stream_settings` 须为空对象；
+不建 node，返回 `node:null`）、`DELETE /api/v1/admin/inbounds/{id}`、`PATCH`；Tunnel
+上开通 client 400；自环目标（回环地址 + 自身监听端口）400。按用户路由（v0.2，
+ADR-024）：规则创建/PATCH 接受可选 `user_id`（`null` 清掉限定；用户须存在且在该
+服务器至少一个入站上有已启用 client，否则 400）；下发时解析为该用户在该服务器
+全部入站上的 client UUID，写进 Xray 路由规则的 `user` 字段；SOCKS5 入站的流量
+没有 client email，按用户规则对其永不生效。
 转发链 `GET /api/v1/admin/servers/{id}/chains`、`POST /api/v1/admin/inbounds/{id}/chain`
 （`target_kind` 只接受 blackhole / outbound，链到 freedom 请 DELETE）、
 `DELETE /api/v1/admin/inbounds/{id}/chain`。路由改动会把该服务器全部入站标 pending 并触发
@@ -286,7 +295,7 @@ Agent 在每次心跳前采集，随心跳回传（WebSocket 与 HTTP 拉取模�
 
 路由是服务器级状态：同一服务器上所有入站共享同一套规则与出站，嵌进每个入站的
 期望配置、随合并下发一起生效。匹配顺序是转发链（入站级，排最前）→ 用户规则
-（按 sort，第一条命中生效）→ 未命中走默认直连（freedom）。规则类型：域名
+（按 sort，第一条命中生效；规则可带 `user_id` 只对该用户生效，见下）→ 未命中走默认直连（freedom）。规则类型：域名
 （普通精确、`domain:` 后缀、`keyword:` 子串、`regexp:` 正则）、IP（单个 IP 或
 CIDR）、端口（`443`、`80,443`、`1000-2000`）、协议（http / tls / bittorrent）、
 入站（按来源入站分流）；另可叠加 tcp/udp 网络过滤。目标出站：直连 freedom、
@@ -296,6 +305,27 @@ CIDR）、端口（`443`、`80,443`、`1000-2000`）、协议（http / tls / bit
 待下发的改动在测试里已生效、live 配置里要等下发完成。远端服务器同样生效：
 Agent 收到的每条命令自带当前 spec，旧条目会被重写（restamp）后再合并，无需
 改 Agent 协议。验证见 `scripts/e2e-routing.sh`。
+
+### 按用户路由出站与 Tunnel 入站（v0.2，ADR-024）
+
+**按用户路由**：规则的 `user_id` 限定只对该用户的流量生效（留空 = 全部用户）。
+下发时解析为该用户在该服务器全部入站上的 client UUID，写进 Xray 路由规则的
+`user` 字段；同一入站上多条不同用户的规则可并存，各自指向不同出站。带 `user`
+的规则只匹配该用户的流量、且与其他匹配字段是 AND 关系；没有 user 的请求
+（SOCKS5 入站的流量没有 client email）永远匹配不到带 user 的规则。写时校验：
+用户不存在、或在该服务器没有任何已启用 client 时 400。测试器接受 `user_id`
+按用户演算。
+
+**Tunnel 入站**：`protocol:"tunnel"`（Xray dokodemo-door），监听端口的流量原样
+转发到 `settings` 的目标地址+端口，可选 `udp:true` 同时转发 UDP。Tunnel 没有
+client、不进节点列表、不产生订阅节点；启用即转发（零 client 空配置规则不适用）；
+参与多入站合并下发，删除不影响其他入站。验证见 `scripts/e2e-tunnel-routing.sh`：
+真实转发取回目标页面、bob 走 VLESS 远端出站而 alice 走默认的真实流量 A/B、
+alice → blackhole 与 bob 互不干扰、删 Tunnel 后其余入站逐字节不变。
+
+附带修掉的潜伏 bug：出站侧 REALITY 配置曾同时写 `serverName` 与 `serverNames`、
+`shortId` 与 `shortIds`，Xray 26.11.9 在出站侧只认单数形式——此前没有任何规则
+指过 REALITY 出站所以一直没爆出来；现在出站侧只写单数形式，入站侧不变。
 
 ### WARP 出站（v0.2 P2，ADR-018）
 

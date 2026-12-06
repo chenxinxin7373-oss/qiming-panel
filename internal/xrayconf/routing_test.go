@@ -525,3 +525,135 @@ func TestBuildOutboundWarpInvalid(t *testing.T) {
 		t.Fatalf("default mtu = %v, want 1280", s["mtu"])
 	}
 }
+
+// Per-user routing (v0.2, ADR-024): a rule's User list renders to
+// the Xray routing rule "user" field, and only traffic carrying
+// one of those emails matches it. The emails are client UUIDs —
+// fixtures only, never real credentials.
+func TestRoutingSpecRenderUserRule(t *testing.T) {
+	alice := "11111111-2222-3333-4444-555555555555"
+	bob := "22222222-3333-4444-5555-666666666666"
+	spec := RoutingSpec{
+		Rules: []RoutingRule{
+			{ID: 1, Source: "rule", InboundTags: []string{InboundTag(1)}, User: []string{alice}, OutboundTag: BlackholeOutboundTag},
+			{ID: 2, Source: "rule", InboundTags: []string{InboundTag(1)}, User: []string{bob}, OutboundTag: FreedomOutboundTag},
+			{ID: 3, Source: "rule", Domains: []string{"example.org"}, OutboundTag: BlackholeOutboundTag},
+		},
+	}
+	rules, _, err := spec.Render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rules) != 3 {
+		t.Fatalf("rules = %d, want 3", len(rules))
+	}
+	first := rules[0].(map[string]any)
+	users, ok := first["user"].([]string)
+	if !ok || len(users) != 1 || users[0] != alice {
+		t.Fatalf("user rule renders user = %v (want [%s])", first["user"], alice)
+	}
+	if first["inboundTag"] == nil || first["outboundTag"] != "blackhole" {
+		t.Fatalf("user rule = %v", first)
+	}
+	// A rule without a user carries no user field at all.
+	third := rules[2].(map[string]any)
+	if _, ok := third["user"]; ok {
+		t.Fatalf("rule without a user must not render a user field: %v", third)
+	}
+}
+
+func TestMatchRoutePerUser(t *testing.T) {
+	alice := "11111111-2222-3333-4444-555555555555"
+	bob := "22222222-3333-4444-5555-666666666666"
+	// Two users on the same inbound, different outbounds — the
+	// MMW X per-user routing shape: several rules on one inbound
+	// coexist, and sort order breaks ties.
+	spec := RoutingSpec{
+		Rules: []RoutingRule{
+			{Source: "chain", InboundID: 9, InboundTags: []string{InboundTag(9)}, OutboundTag: "qm-out-9"},
+			{ID: 1, Source: "rule", InboundTags: []string{InboundTag(1)}, User: []string{alice}, OutboundTag: BlackholeOutboundTag},
+			{ID: 2, Source: "rule", InboundTags: []string{InboundTag(1)}, User: []string{bob}, OutboundTag: FreedomOutboundTag},
+			{ID: 3, Source: "rule", InboundTags: []string{InboundTag(1)}, User: []string{alice, bob}, Domains: []string{"example.org"}, OutboundTag: "qm-out-3"},
+		},
+	}
+	cases := []struct {
+		req  MatchRequest
+		want MatchResult
+	}{
+		// Alice's traffic on inbound 1 hits her rule; bob's hits his.
+		{MatchRequest{InboundID: 1, UserEmails: []string{alice}}, MatchResult{OutboundTag: "blackhole", Matched: true, Source: "rule", RuleID: 1}},
+		{MatchRequest{InboundID: 1, UserEmails: []string{bob}}, MatchResult{OutboundTag: "freedom", Matched: true, Source: "rule", RuleID: 2}},
+		// A user with several emails matches on any of them (one
+		// user, several grants — the rule lists them all).
+		{MatchRequest{InboundID: 1, UserEmails: []string{"33333333-4444-5555-6666-777777777777", alice}}, MatchResult{OutboundTag: "blackhole", Matched: true, Source: "rule", RuleID: 1}},
+		// An unknown user matches neither per-user rule.
+		{MatchRequest{InboundID: 1, UserEmails: []string{"99999999-8888-7777-6666-555555555555"}}, MatchResult{OutboundTag: "freedom", Source: "default"}},
+		// No user given: a per-user rule never silently widens to
+		// all users, so the traffic falls through to default.
+		{MatchRequest{InboundID: 1}, MatchResult{OutboundTag: "freedom", Source: "default"}},
+		// The user field ANDs with the other fields: alice on
+		// example.org hits rule 1 first (sort order), not rule 3.
+		{MatchRequest{Domain: "example.org", InboundID: 1, UserEmails: []string{alice}}, MatchResult{OutboundTag: "blackhole", Matched: true, Source: "rule", RuleID: 1}},
+		// But a user rule on another inbound does not match here.
+		{MatchRequest{Domain: "example.org", InboundID: 2, UserEmails: []string{alice}}, MatchResult{OutboundTag: "freedom", Source: "default"}},
+		// Chain priority is unchanged: a chained inbound's traffic
+		// never reaches a user rule, even for the rule's user.
+		{MatchRequest{InboundID: 9, UserEmails: []string{alice}}, MatchResult{OutboundTag: "qm-out-9", Matched: true, Source: "chain", InboundID: 9}},
+	}
+	for i, c := range cases {
+		got := MatchRoute(spec, c.req)
+		if got != c.want {
+			t.Fatalf("case %d (%+v): got %+v, want %+v", i, c.req, got, c.want)
+		}
+	}
+}
+
+// A VLESS REALITY outbound behind a per-user rule must pass the
+// Xray binary's own check (ADR-024): the client-side
+// realitySettings takes only the singular "serverName" / "shortId"
+// — the list forms ("serverNames" / "shortIds") belong to the
+// INBOUND side, and Xray 26.11.9 rejects them here with "please
+// use serverName / shortId instead". Before the fix, any rule
+// pointing at a REALITY outbound failed the whole server apply.
+func TestRoutingSpecWithRealityOutboundPassesXrayTest(t *testing.T) {
+	keys, err := GenerateRealityKeypair(xrayBin(t))
+	if err != nil {
+		t.Skipf("no xray binary for keypair generation: %v", err)
+	}
+	out, err := BuildOutbound("qm-out-1", "vless", json.RawMessage(`{"address":"127.0.0.1","port":24556,"uuid":"11111111-2222-3333-4444-555555555555","security":"reality","serverName":"www.microsoft.com","publicKey":"`+keys.PublicKey+`","shortId":"a1b2c3d4","fingerprint":"chrome"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var streamDoc map[string]any
+	if err := json.Unmarshal(out.StreamSettings, &streamDoc); err != nil {
+		t.Fatal(err)
+	}
+	reality, _ := streamDoc["realitySettings"].(map[string]any)
+	if _, ok := reality["serverNames"]; ok {
+		t.Fatalf("client realitySettings must not carry serverNames: %v", reality)
+	}
+	if _, ok := reality["shortIds"]; ok {
+		t.Fatalf("client realitySettings must not carry shortIds: %v", reality)
+	}
+	cfg, err := GenerateVLESSReality(InboundSpec{
+		Port: 24456, Tag: InboundTag(1),
+		Clients: []ClientEntry{{ID: "11111111-2222-3333-4444-555555555555", Flow: "xtls-rprx-vision", Email: "11111111-2222-3333-4444-555555555555"}},
+		Reality: RealityParams{Dest: "www.microsoft.com:443", ServerNames: []string{"www.microsoft.com"}, PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ShortID: "a1b2c3d4", Fingerprint: "chrome"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := RoutingSpec{
+		Outbounds: []OutboundConfig{out},
+		Rules: []RoutingRule{
+			{ID: 1, Source: "rule", InboundTags: []string{InboundTag(1)}, User: []string{"22222222-3333-4444-5555-666666666666"}, OutboundTag: "qm-out-1"},
+		},
+	}
+	injected, err := InjectRouting(cfg, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateWithXray(xrayBin(t), injected); err != nil {
+		t.Fatalf("xray -test on the injected config: %v", err)
+	}
+}

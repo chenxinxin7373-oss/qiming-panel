@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, AuthError } from '../api'
-import type { Inbound, InboundChain, Outbound, RouteTestResult, RoutingRule, Server } from '../types'
+import type { Inbound, InboundChain, Outbound, RouteTestResult, RoutingRule, Server, User } from '../types'
 import { ErrorBox, Loading, errText } from '../ui'
 
 type RuleKind = RoutingRule['kind']
@@ -29,6 +29,12 @@ function matchSummary(r: RoutingRule): string {
   return r.networks ? `${base} · ${r.networks}` : base
 }
 
+function userLabel(r: RoutingRule, users: User[]): string {
+  if (r.user_id == null) return '全部用户'
+  const u = users.find((x) => x.id === r.user_id)
+  return u ? `仅 ${u.username}` : `仅用户 #${r.user_id}`
+}
+
 function targetLabel(r: RoutingRule, outbounds: Outbound[]): string {
   if (r.target_kind === 'freedom') return '直连（freedom）'
   if (r.target_kind === 'blackhole') return '拦截（blackhole）'
@@ -43,6 +49,7 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
   const [outbounds, setOutbounds] = useState<Outbound[]>([])
   const [inbounds, setInbounds] = useState<Inbound[]>([])
   const [chains, setChains] = useState<InboundChain[]>([])
+  const [users, setUsers] = useState<User[]>([])
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
   const [notice, setNotice] = useState('')
@@ -54,6 +61,7 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
   const [ruleKind, setRuleKind] = useState<RuleKind>('domain')
   const [matchText, setMatchText] = useState('')
   const [ruleInboundId, setRuleInboundId] = useState('')
+  const [ruleUserId, setRuleUserId] = useState('')
   const [netTCP, setNetTCP] = useState(false)
   const [netUDP, setNetUDP] = useState(false)
   const [targetKind, setTargetKind] = useState<TargetKind>('freedom')
@@ -67,6 +75,7 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
   const [testNetwork, setTestNetwork] = useState('')
   const [testProtocol, setTestProtocol] = useState('')
   const [testInboundId, setTestInboundId] = useState('')
+  const [testUserId, setTestUserId] = useState('')
   const [testResult, setTestResult] = useState<RouteTestResult | null>(null)
   const [testing, setTesting] = useState(false)
 
@@ -74,18 +83,20 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
     setLoading(true)
     setErr('')
     try {
-      const [svs, rs, obs, ibs, chs] = await Promise.all([
+      const [svs, rs, obs, ibs, chs, us] = await Promise.all([
         api.get<Server[]>('/api/v1/admin/servers'),
         api.get<RoutingRule[]>(`/api/v1/admin/servers/${serverId}/routing/rules`),
         api.get<Outbound[]>(`/api/v1/admin/servers/${serverId}/outbounds`),
         api.get<Inbound[]>(`/api/v1/admin/inbounds?server_id=${serverId}`),
         api.get<InboundChain[]>(`/api/v1/admin/servers/${serverId}/chains`),
+        api.get<User[]>('/api/v1/admin/users'),
       ])
       setServers(svs)
       setRules(rs)
       setOutbounds(obs)
       setInbounds(ibs)
       setChains(chs)
+      setUsers(us)
     } catch (e) {
       if (e instanceof AuthError) return onAuthError()
       setErr(errText(e))
@@ -112,6 +123,7 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
     setRuleKind('domain')
     setMatchText('')
     setRuleInboundId('')
+    setRuleUserId('')
     setNetTCP(false)
     setNetUDP(false)
     setTargetKind('freedom')
@@ -126,6 +138,7 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
     setRuleKind(r.kind)
     setMatchText(r.match_text)
     setRuleInboundId(r.inbound_id != null ? String(r.inbound_id) : '')
+    setRuleUserId(r.user_id != null ? String(r.user_id) : '')
     const nets = (r.networks ?? '').split(',').map((x) => x.trim())
     setNetTCP(nets.includes('tcp'))
     setNetUDP(nets.includes('udp'))
@@ -151,6 +164,7 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
         networks: networksValue(),
         target_kind: targetKind,
         target_outbound_id: targetKind === 'outbound' && targetOutboundId ? Number(targetOutboundId) : null,
+        user_id: ruleUserId ? Number(ruleUserId) : null,
       }
       if (creating) {
         await api.post<RoutingRule>(`/api/v1/admin/servers/${serverId}/routing/rules`, body)
@@ -223,6 +237,7 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
         network: testNetwork || undefined,
         protocol: testProtocol.trim() || undefined,
         inbound_id: testInboundId ? Number(testInboundId) : undefined,
+        user_id: testUserId ? Number(testUserId) : undefined,
       })
       setTestResult(res)
     } catch (e) {
@@ -282,7 +297,8 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
       )}
       <p className="muted">
         路由规则决定流量从哪个出站离开：按顺序逐条匹配，第一条命中的规则生效，未命中任何规则的走默认直连（freedom）。
-        转发链是入站级的——一条入站的全部流量经指定出站转发，优先级高于所有规则。规则与转发链按服务器生效，当前服务器：
+        优先级是：转发链（入站级，最高）→ 用户规则（按下面列表的顺序）→ 默认直连。规则可以限定只对某一个用户生效（留空 = 全部用户）：
+        同一入站上可以有多条不同用户的规则，各走各的出站。规则与转发链按服务器生效，当前服务器：
         <select
           value={serverId}
           onChange={(e) => setServerId(Number(e.target.value))}
@@ -351,6 +367,18 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
               ))}
             </select>
           </label>
+          <label className="field">
+            <span>用户（按用户规则演算时必填）</span>
+            <select value={testUserId} onChange={(e) => setTestUserId(e.target.value)}>
+              <option value="">（不指定用户）</option>
+              {users.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.username}
+                </option>
+              ))}
+            </select>
+            <small>不指定用户时，按用户限定的规则永远不命中——和真实流量没有身份时一样。</small>
+          </label>
         </div>
         <div className="row">
           <button className="btn" onClick={() => void runTest()} disabled={testing}>
@@ -388,6 +416,7 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
               <th>名称</th>
               <th>类型</th>
               <th>匹配</th>
+              <th>用户</th>
               <th>目标出站</th>
               <th>启用</th>
               <th>操作</th>
@@ -402,6 +431,7 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
                 <td>
                   <code>{matchSummary(r)}</code>
                 </td>
+                <td>{userLabel(r, users)}</td>
                 <td>{targetLabel(r, outbounds)}</td>
                 <td>
                   {r.enabled ? (
@@ -494,6 +524,22 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
                 <small>{KIND_HELP[ruleKind]}</small>
               </label>
             )}
+            <label className="field">
+              <span>用户（可选，留空 = 全部用户）</span>
+              <select value={ruleUserId} onChange={(e) => setRuleUserId(e.target.value)}>
+                <option value="">全部用户</option>
+                {users.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.username}
+                    {u.status !== 'active' ? '（非启用）' : ''}
+                  </option>
+                ))}
+              </select>
+              <small>
+                选了用户后，这条规则只对该用户的流量生效（按该用户在入站上的客户端身份匹配）。用户须已在这台服务器的入站上开通，
+                否则保存时会被拒绝。同一入站可以有多条不同用户的规则，各走各的出站。
+              </small>
+            </label>
             <label className="field">
               <span>网络（可空 = 不限）</span>
               <span className="row">

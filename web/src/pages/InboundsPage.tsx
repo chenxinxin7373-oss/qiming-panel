@@ -1148,6 +1148,17 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
   const [crossOp, setCrossOp] = useState<{ ib: Inbound; kind: 'clone' | 'move' } | null>(null)
   const [crossTarget, setCrossTarget] = useState<number | null>(null)
   const [crossBusy, setCrossBusy] = useState(false)
+  // Tunnel inbounds (ADR-024): a raw TCP (+ optional UDP)
+  // forwarder (dokodemo-door) with no node, no clients and no
+  // subscription. Managed in their own section below, not in the
+  // serving-inbound table.
+  const [showTunnelCreate, setShowTunnelCreate] = useState(false)
+  const [tunnelPort, setTunnelPort] = useState('')
+  const [tunnelAddress, setTunnelAddress] = useState('')
+  const [tunnelDestPort, setTunnelDestPort] = useState('')
+  const [tunnelUDP, setTunnelUDP] = useState(false)
+  const [tunnelErr, setTunnelErr] = useState('')
+  const [tunnelSaving, setTunnelSaving] = useState(false)
 
   const loadServers = async () => {
     try {
@@ -1612,6 +1623,71 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
     }
   }
 
+  // Tunnel destination for display: the settings JSON is
+  // {address, port, udp?} — a parse failure shows as "—" instead
+  // of breaking the row (the row was valid when written).
+  function tunnelDest(ib: Inbound): { address: string; port: number; udp: boolean } | null {
+    try {
+      const s = JSON.parse(ib.settings) as { address?: unknown; port?: unknown; udp?: unknown }
+      if (typeof s.address !== 'string' || typeof s.port !== 'number') return null
+      return { address: s.address, port: s.port, udp: s.udp === true }
+    } catch {
+      return null
+    }
+  }
+
+  async function submitTunnelCreate(e: React.FormEvent) {
+    e.preventDefault()
+    if (serverId === null) return
+    const port = Number(tunnelPort)
+    const destPort = Number(tunnelDestPort)
+    const address = tunnelAddress.trim()
+    if (!port || port < 1 || port > 65535) return setTunnelErr('监听端口须为 1-65535')
+    if (!address) return setTunnelErr('目标地址必填（域名或 IP）')
+    if (!destPort || destPort < 1 || destPort > 65535) return setTunnelErr('目标端口须为 1-65535')
+    setTunnelSaving(true)
+    setTunnelErr('')
+    try {
+      await api.post('/api/v1/admin/inbounds', {
+        server_id: serverId,
+        protocol: 'tunnel',
+        port,
+        settings: { address, port: destPort, udp: tunnelUDP },
+        stream_settings: {},
+      })
+      setNotice(`Tunnel 已创建：:${port} → ${address}:${destPort}${tunnelUDP ? '（TCP+UDP）' : '（TCP）'}，正在自动下发。`)
+      setShowTunnelCreate(false)
+      setTunnelPort('')
+      setTunnelAddress('')
+      setTunnelDestPort('')
+      setTunnelUDP(false)
+      await load()
+    } catch (err) {
+      if (err instanceof AuthError) return onAuthError()
+      setTunnelErr(errText(err))
+    } finally {
+      setTunnelSaving(false)
+    }
+  }
+
+  async function deleteTunnel(ib: Inbound) {
+    const dest = tunnelDest(ib)
+    if (
+      !window.confirm(
+        `删除 Tunnel :${ib.port}${dest ? ` → ${dest.address}:${dest.port}` : ''}？删除后该端口停止转发，其他入站不受影响（可再新建）。`,
+      )
+    )
+      return
+    try {
+      await api.del(`/api/v1/admin/inbounds/${ib.id}`)
+      setNotice('Tunnel 已删除，其他入站不受影响。')
+      await load()
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+    }
+  }
+
   async function toggleNode(n: Node) {
     try {
       await api.post(`/api/v1/admin/nodes/${n.id}/toggle`, {})
@@ -1762,7 +1838,12 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
 
   // Group filter (ADR-015): the distinct labels come from the loaded
   // rows, so the chips never disappear while filtering.
-  const visibleInbounds = groupFilter === 'all' ? inbounds : inbounds.filter((ib) => (ib.group ?? '') === groupFilter)
+  // Tunnels (ADR-024) are not serving inbounds: they have no node,
+  // no clients and no subscription, so they live in their own
+  // section below and never in this table.
+  const servingInbounds = inbounds.filter((ib) => ib.protocol !== 'tunnel')
+  const tunnels = inbounds.filter((ib) => ib.protocol === 'tunnel')
+  const visibleInbounds = groupFilter === 'all' ? servingInbounds : servingInbounds.filter((ib) => (ib.group ?? '') === groupFilter)
 
   return (
     <section>
@@ -1968,7 +2049,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         </form>
       )}
 
-      {inbounds.length === 0 ? (
+      {servingInbounds.length === 0 ? (
         <p className="muted">这台服务器上还没有入站。点右上角「新建入站」，先建一个入站（VLESS / Trojan + REALITY，或 Shadowsocks）。</p>
       ) : visibleInbounds.length === 0 ? (
         <p className="muted">这个分组下没有入站。换个分组，或给入站填上这个分组。</p>
@@ -2032,7 +2113,14 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
                     const dragged = visibleInbounds.find((x) => x.id === dragId)
                     if (!dragged) return
                     next.splice(at, 0, dragged)
-                    void reorderInbounds(next)
+                    // Tunnels (ADR-024) are not draggable, but the
+                    // reorder endpoint wants the server's full
+                    // inbound list: merge them back in their old
+                    // positions, so a serving-inbound drag never
+                    // moves a tunnel.
+                    let i = 0
+                    const merged = inbounds.map((x) => (x.protocol === 'tunnel' ? x : next[i++]))
+                    void reorderInbounds(merged)
                   }}
                   onDragEnd={() => {
                     setDragId(null)
@@ -2152,6 +2240,134 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
                       </button>
                     ) : (
                       <button className="btn btn-sm" onClick={() => enableInbound(ib)}>
+                        启用
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      )}
+
+      <h3>Tunnel（端口转发）</h3>
+      <p className="muted">
+        <small>
+          Tunnel 把本服务器某个端口的流量原样转发到固定目标（Xray dokodemo-door），无认证、无客户端、不进节点列表、不产生订阅。
+          目标改了要删除重建；删除 Tunnel 只停掉自己的监听，不影响其他入站。
+        </small>
+      </p>
+      <div className="row">
+        <button
+          className="btn"
+          onClick={() => {
+            setShowTunnelCreate((v) => !v)
+            setTunnelErr('')
+          }}
+        >
+          {showTunnelCreate ? '收起' : '新建 Tunnel'}
+        </button>
+      </div>
+      {showTunnelCreate && (
+        <form className="card" onSubmit={submitTunnelCreate}>
+          <h3>新建 Tunnel</h3>
+          <div className="form-grid">
+            <label className="field">
+              <span>监听端口 *</span>
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                value={tunnelPort}
+                onChange={(e) => setTunnelPort(e.target.value)}
+                required
+                placeholder="如 24480"
+              />
+            </label>
+            <label className="field">
+              <span>目标地址 *</span>
+              <input
+                value={tunnelAddress}
+                onChange={(e) => setTunnelAddress(e.target.value)}
+                required
+                placeholder="域名或 IP，如 203.0.113.10"
+              />
+            </label>
+            <label className="field">
+              <span>目标端口 *</span>
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                value={tunnelDestPort}
+                onChange={(e) => setTunnelDestPort(e.target.value)}
+                required
+                placeholder="如 8080"
+              />
+            </label>
+            <label className="field">
+              <span>同时转发 UDP</span>
+              <span className="row">
+                <label className="field-check">
+                  <span>
+                    <input type="checkbox" checked={tunnelUDP} onChange={(e) => setTunnelUDP(e.target.checked)} /> UDP（默认只转发 TCP）
+                  </span>
+                </label>
+              </span>
+            </label>
+          </div>
+          <ErrorBox msg={tunnelErr} />
+          <button className="btn" type="submit" disabled={tunnelSaving}>
+            {tunnelSaving ? '提交中…' : '创建 Tunnel'}
+          </button>
+        </form>
+      )}
+      {tunnels.length === 0 ? (
+        <p className="muted">这台服务器还没有 Tunnel。</p>
+      ) : (
+        <table className="table">
+          <thead>
+            <tr>
+              <th>监听端口</th>
+              <th>目标</th>
+              <th>UDP</th>
+              <th>版本</th>
+              <th>同步状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {tunnels.map((ib) => {
+              const dest = tunnelDest(ib)
+              return (
+                <tr key={ib.id}>
+                  <td>
+                    <strong>:{ib.port}</strong>
+                    {!ib.enabled && <span className="badge badge-bad">已停用</span>}
+                  </td>
+                  <td>{dest ? `${dest.address}:${dest.port}` : <span className="muted">—</span>}</td>
+                  <td>{dest?.udp ? '是' : '否'}</td>
+                  <td>v{ib.config_version}</td>
+                  <td>{syncBadge(ib.sync_status, ib.sync_detail)}</td>
+                  <td className="row">
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => applyInbound(ib)}
+                      disabled={applyingId === ib.id || ib.sync_status === 'syncing'}
+                    >
+                      {applyingId === ib.id || ib.sync_status === 'syncing'
+                        ? '下发中…'
+                        : ib.sync_status === 'failed'
+                          ? '重试下发'
+                          : '立即下发'}
+                    </button>
+                    {ib.enabled ? (
+                      <button className="btn btn-danger btn-sm" onClick={() => void deleteTunnel(ib)}>
+                        删除
+                      </button>
+                    ) : (
+                      <button className="btn btn-sm" onClick={() => void enableInbound(ib)}>
                         启用
                       </button>
                     )}

@@ -405,6 +405,8 @@ export interface TelegramStatus {
 // ADR-016). sort is the match order (first match wins); match_text
 // is kind-specific (domain patterns / IPs / port spec / protocol
 // names; empty for kind=inbound, where inbound_id is the match).
+// user_id (v0.2, ADR-024) is the optional per-user scope: null =
+// all users, set = only that user's traffic.
 export interface RoutingRule {
   id: number
   server_id: number
@@ -415,6 +417,7 @@ export interface RoutingRule {
   networks?: string
   target_kind: 'freedom' | 'blackhole' | 'outbound'
   target_outbound_id?: number | null
+  user_id?: number | null
   enabled: boolean
   sort: number
   created_at: string

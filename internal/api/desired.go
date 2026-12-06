@@ -188,16 +188,19 @@ func (s *Server) desiredConfigForInbound(ctx context.Context, inboundID int64) (
 // the inbound's stored settings. Trojan + TLS and Hysteria2 also
 // take the panel-domain TLS parameters (tlsSpecForInbound) — the
 // certificate paths, never the certificate itself, which travels
-// through the distribution, not the config.
+// through the distribution, not the config. A tunnel (ADR-024)
+// takes no credential and no client merge at all: its desired
+// config is the dokodemo-door forwarder built from its settings,
+// and it is never the empty config while enabled.
 func (s *Server) buildDesiredConfigForInbound(ctx context.Context, inboundID int64) ([]byte, *core.Inbound, bool, error) {
 	in, err := s.Store.GetInboundByID(ctx, inboundID)
 	if err != nil {
 		return nil, nil, false, err
 	}
 	switch in.Protocol {
-	case "vless", "trojan", "shadowsocks", "vmess", "hysteria2", "socks5":
+	case "vless", "trojan", "shadowsocks", "vmess", "hysteria2", "socks5", "tunnel":
 	default:
-		return nil, nil, false, fmt.Errorf("unsupported protocol %q (only vless, trojan, shadowsocks, vmess, hysteria2 and socks5 are supported)", in.Protocol)
+		return nil, nil, false, fmt.Errorf("unsupported protocol %q (only vless, trojan, shadowsocks, vmess, hysteria2, socks5 and tunnel are supported)", in.Protocol)
 	}
 	if !in.Enabled {
 		return xrayconf.EmptyConfig(), in, true, nil
@@ -209,6 +212,25 @@ func (s *Server) buildDesiredConfigForInbound(ctx context.Context, inboundID int
 	var stream inboundStreamJSON
 	if err := json.Unmarshal([]byte(in.StreamSettings), &stream); err != nil {
 		return nil, nil, false, fmt.Errorf("stream_settings: %w", err)
+	}
+	if in.Protocol == "tunnel" {
+		// Tunnel (ADR-024): a raw forwarder with no clients — the
+		// zero-client empty-config rule does not apply (there is
+		// never a client to wait for), and no client merge runs.
+		// An enabled tunnel always listens; a disabled one took
+		// the empty-config branch above.
+		tun, err := xrayconf.ParseTunnelSettings(json.RawMessage(in.Settings))
+		if err != nil {
+			return nil, nil, false, err
+		}
+		cfg, err := xrayconf.GenerateTunnel(xrayconf.TunnelSpec{
+			Port: in.Port, Tag: xrayconf.InboundTag(in.ID),
+			Address: tun.Address, DestPort: tun.Port, UDP: tun.UDP,
+		})
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return cfg, in, false, nil
 	}
 	active, err := s.activeClientsForInbound(ctx, inboundID)
 	if err != nil {

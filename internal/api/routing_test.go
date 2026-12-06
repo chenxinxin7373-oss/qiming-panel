@@ -321,3 +321,107 @@ func TestDesiredConfigWithRulesMerges(t *testing.T) {
 		}
 	}
 }
+
+// Per-user routing rules (v0.2, ADR-024): a rule with user_id only
+// matches that user's traffic — the same inbound carries two users
+// to two different outbounds, and the tester演算s per user.
+func TestRoutingRulePerUser(t *testing.T) {
+	_, h, _ := newWriteTestServer(t)
+	admin := login(t, h, "admin", "AdminPass123")
+	inID := createRoutingInbound(t, h, admin, 24464)
+	aliceID := createRoutingUser(t, h, admin, "alice-rt")
+	bobID := createRoutingUser(t, h, admin, "bob-rt")
+	createRoutingClient(t, h, admin, aliceID, inID)
+	createRoutingClient(t, h, admin, bobID, inID)
+	outID := createTestOutbound(t, h, admin, "relay-1")
+
+	// The users' client UUIDs are the emails the rule renders.
+	userUUID := func(userID int64) string {
+		t.Helper()
+		code, body, _ := doReq(t, h, "GET", fmt.Sprintf("/api/v1/admin/users/%d/clients", userID), "", admin)
+		expectCode(t, "list clients", code, http.StatusOK, body)
+		clients := mustDecode[[]core.Client](t, body)
+		if len(clients) != 1 || clients[0].UUID == "" {
+			t.Fatalf("user %d clients = %+v", userID, clients)
+		}
+		return clients[0].UUID
+	}
+	aliceUUID, bobUUID := userUUID(aliceID), userUUID(bobID)
+
+	// A rule for a user with no client on this server is refused
+	// at write time (like a rule pointing at a missing outbound).
+	lonelyID := createRoutingUser(t, h, admin, "lonely-rt")
+	code, body, _ := doReq(t, h, "POST", "/api/v1/admin/servers/1/routing/rules",
+		fmt.Sprintf(`{"kind":"inbound","inbound_id":%d,"target_kind":"blackhole","user_id":%d}`, inID, lonelyID), admin)
+	expectCode(t, "rule for user without a client", code, http.StatusBadRequest, body)
+	code, body, _ = doReq(t, h, "POST", "/api/v1/admin/servers/1/routing/rules",
+		fmt.Sprintf(`{"kind":"inbound","inbound_id":%d,"target_kind":"blackhole","user_id":99999}`, inID), admin)
+	expectCode(t, "rule for unknown user", code, http.StatusBadRequest, body)
+
+	// Alice -> blackhole, bob -> the relay outbound, both scoped to
+	// the same inbound. Sort order: alice's rule first.
+	ruleAlice := createTestRule(t, h, admin,
+		fmt.Sprintf(`{"name":"alice drop","kind":"inbound","inbound_id":%d,"target_kind":"blackhole","user_id":%d}`, inID, aliceID))
+	ruleBob := createTestRule(t, h, admin,
+		fmt.Sprintf(`{"name":"bob relay","kind":"inbound","inbound_id":%d,"target_kind":"outbound","target_outbound_id":%d,"user_id":%d}`, inID, outID, bobID))
+
+	// The desired config renders the user field with the right
+	// client UUIDs, in rule order.
+	code, body, _ = doReq(t, h, "GET", fmt.Sprintf("/api/v1/admin/inbounds/%d/desired-config", inID), "", admin)
+	expectCode(t, "desired config", code, http.StatusOK, body)
+	desired := mustDecode[struct {
+		Config map[string]any `json:"config"`
+	}](t, body)
+	routing, ok := desired.Config["routing"].(map[string]any)
+	if !ok {
+		t.Fatalf("desired config has no routing section: %v", desired.Config)
+	}
+	rules, _ := routing["rules"].([]any)
+	if len(rules) != 2 {
+		t.Fatalf("desired routing rules = %v", rules)
+	}
+	rule := rules[0].(map[string]any)
+	users, _ := rule["user"].([]any)
+	if len(users) != 1 || users[0] != aliceUUID || rule["outboundTag"] != "blackhole" {
+		t.Fatalf("alice rule = %v (want user=[%s] blackhole)", rule, aliceUUID)
+	}
+	rule = rules[1].(map[string]any)
+	users, _ = rule["user"].([]any)
+	if len(users) != 1 || users[0] != bobUUID || rule["outboundTag"] != "qm-out-1" {
+		t.Fatalf("bob rule = %v (want user=[%s] qm-out-1)", rule, bobUUID)
+	}
+
+	// The tester演算s per user: alice drops, bob relays, nobody
+	// named falls through to default.
+	test := func(body, wantTag, wantSource string, wantRule int64) {
+		t.Helper()
+		code, respBody, _ := doReq(t, h, "POST", "/api/v1/admin/servers/1/routing/test", body, admin)
+		expectCode(t, "route test "+body, code, http.StatusOK, respBody)
+		res := mustDecode[xrayconf.MatchResult](t, respBody)
+		if res.OutboundTag != wantTag || res.Source != wantSource || res.RuleID != wantRule {
+			t.Fatalf("test %s: got %+v, want tag=%s source=%s rule=%d", body, res, wantTag, wantSource, wantRule)
+		}
+	}
+	test(fmt.Sprintf(`{"inbound_id":%d,"user_id":%d}`, inID, aliceID), "blackhole", "rule", ruleAlice)
+	test(fmt.Sprintf(`{"inbound_id":%d,"user_id":%d}`, inID, bobID), "qm-out-1", "rule", ruleBob)
+	test(fmt.Sprintf(`{"inbound_id":%d}`, inID), "freedom", "default", 0)
+	// A user_id alone is a valid test input — but it cannot match
+	// an inbound-scoped rule without the inbound: the rule needs
+	// both fields, so this falls through to default.
+	test(fmt.Sprintf(`{"user_id":%d}`, aliceID), "freedom", "default", 0)
+	// A user with no client on this server cannot be tested.
+	code, body, _ = doReq(t, h, "POST", "/api/v1/admin/servers/1/routing/test",
+		fmt.Sprintf(`{"user_id":%d}`, lonelyID), admin)
+	expectCode(t, "test unknown-user traffic", code, http.StatusBadRequest, body)
+
+	// PATCH clears the user scope (null = all users): alice's rule
+	// then matches bob too — first match wins, so bob's test now
+	// reports alice's rule.
+	code, body, _ = doReq(t, h, "PATCH", fmt.Sprintf("/api/v1/admin/routing/rules/%d", ruleAlice),
+		`{"user_id":null}`, admin)
+	expectCode(t, "clear user scope", code, http.StatusOK, body)
+	if got := mustDecode[core.RoutingRule](t, body); got.UserID != nil {
+		t.Fatalf("patched rule user_id = %v, want nil", got.UserID)
+	}
+	test(fmt.Sprintf(`{"inbound_id":%d,"user_id":%d}`, inID, bobID), "blackhole", "rule", ruleAlice)
+}

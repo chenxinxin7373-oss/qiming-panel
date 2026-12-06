@@ -147,8 +147,10 @@ func GenerateVLESSReality(spec InboundSpec) ([]byte, error) {
 // version 2 — anything else is not a Hysteria2 inbound). SOCKS5
 // (ADR-019) carries accounts (user + pass), not clients. TUIC has
 // no case here on purpose: Xray-core has no TUIC inbound (ADR-014
-// §5), so a config claiming one must fail, not pass. The stats API
-// inbound (tag "api", dokodemo-door, injected by MergeConfigs,
+// §5), so a config claiming one must fail, not pass. A Tunnel
+// inbound (ADR-024) is dokodemo-door: it carries a destination
+// address + port and no clients by design. The stats API inbound
+// (tag "api", dokodemo-door, injected by MergeConfigs,
 // ADR-012) is skipped: it is not a serving inbound — it has no
 // clients by design — and its Xray validity is still checked by the
 // `xray -test` half of ValidateWithXray.
@@ -166,6 +168,9 @@ func ValidateStructural(raw []byte) error {
 				Method   string `json:"method"`
 				Password string `json:"password"`
 				Auth     string `json:"auth"`
+				Address  string `json:"address"`
+				Port     int    `json:"port"`
+				Network  string `json:"network"`
 				Clients  []struct {
 					ID       string `json:"id"`
 					Password string `json:"password"`
@@ -329,8 +334,21 @@ func ValidateStructural(raw []byte) error {
 					return fmt.Errorf("xrayconf: socks inbound on port %d has an account without user/password", in.Port)
 				}
 			}
+		case "dokodemo-door":
+			// Tunnel inbound (ADR-024): no clients by design —
+			// the destination address + port are the whole
+			// config. The stats API inbound (tag "api") is
+			// skipped above by tag, so any dokodemo-door
+			// reaching here is a serving tunnel and must carry
+			// a destination.
+			if in.Settings.Address == "" || in.Settings.Port < 1 || in.Settings.Port > 65535 {
+				return fmt.Errorf("xrayconf: dokodemo-door inbound on port %d has no destination address/port", in.Port)
+			}
+			if in.Settings.Network != "" && in.Settings.Network != "tcp" && in.Settings.Network != "udp" && in.Settings.Network != "tcp,udp" {
+				return fmt.Errorf("xrayconf: dokodemo-door inbound on port %d has unsupported network %q", in.Port, in.Settings.Network)
+			}
 		default:
-			return fmt.Errorf("xrayconf: unsupported protocol %q (only vless, trojan, shadowsocks, vmess, hysteria and socks are supported)", in.Protocol)
+			return fmt.Errorf("xrayconf: unsupported protocol %q (only vless, trojan, shadowsocks, vmess, hysteria, socks and dokodemo-door (tunnel) are supported)", in.Protocol)
 		}
 	}
 	return nil

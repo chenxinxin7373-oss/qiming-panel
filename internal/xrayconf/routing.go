@@ -69,6 +69,13 @@ type RoutingRule struct {
 	Networks    []string `json:"networks,omitempty"`  // "tcp" | "udp"
 	Protocols   []string `json:"protocols,omitempty"` // sniffed names: http, tls, bittorrent
 	InboundTags []string `json:"inbound_tags,omitempty"`
+	// User (v0.2, ADR-024) is the per-user scope: the client emails
+	// (client UUIDs) the rule matches, from the Xray routing rule
+	// "user" field. Empty means "all users". A rule carrying only
+	// this field matches all traffic of those users — that is the
+	// per-user outbound (one rule per user per outbound, several
+	// rules on the same inbound with different outbounds coexist).
+	User        []string `json:"user,omitempty"`
 	OutboundTag string   `json:"outbound_tag"`
 }
 
@@ -175,6 +182,9 @@ func renderRule(r RoutingRule) map[string]any {
 	}
 	if len(r.InboundTags) > 0 {
 		rule["inboundTag"] = r.InboundTags
+	}
+	if len(r.User) > 0 {
+		rule["user"] = r.User
 	}
 	return rule
 }
@@ -370,19 +380,22 @@ func realityStreamSettings(sec outboundSecurity) (map[string]any, error) {
 	if fingerprint == "" {
 		fingerprint = "chrome"
 	}
-	serverNames := []string{}
-	if sec.ServerName != "" {
-		serverNames = []string{sec.ServerName}
-	}
+	// Client-side realitySettings takes ONLY "serverName" (singular):
+	// Xray 26.11.9 rejects a non-empty "serverNames" list here
+	// ("please use serverName instead") — that list form belongs to
+	// the INBOUND realitySettings (transports.go), not the outbound.
+	// The same holds for "shortIds" ("please use shortId instead").
+	// A VLESS / Trojan REALITY outbound carrying either list failed
+	// `xray -test` and took the whole server apply down with it;
+	// this was latent until a rule actually pointed at such an
+	// outbound (ADR-024).
 	return map[string]any{
 		"network":  "tcp",
 		"security": "reality",
 		"realitySettings": map[string]any{
 			"serverName":  sec.ServerName,
-			"serverNames": serverNames,
 			"publicKey":   sec.PublicKey,
 			"shortId":     sec.ShortID,
-			"shortIds":    []string{sec.ShortID},
 			"fingerprint": fingerprint,
 		},
 	}, nil
@@ -901,13 +914,18 @@ func ValidateRuleNetworks(networks string) error {
 // looks like. Empty fields mean "not given" — a rule needing that
 // field cannot match it (except Networks: an empty network matches
 // any rule's network filter, since there is nothing to disprove).
+// UserEmails (v0.2, ADR-024) is the traffic's authenticated
+// identity: the client emails (client UUIDs) of the user the test
+// is run for, resolved by the API from user_id. A rule carrying a
+// User list needs a non-empty intersection with it.
 type MatchRequest struct {
-	Domain    string
-	IP        string
-	Port      int
-	Network   string // "tcp" | "udp" | ""
-	Protocol  string
-	InboundID int64
+	Domain     string
+	IP         string
+	Port       int
+	Network    string // "tcp" | "udp" | ""
+	Protocol   string
+	InboundID  int64
+	UserEmails []string
 }
 
 // MatchResult is what MatchRoute returns: the outbound the traffic
@@ -984,6 +1002,31 @@ func matchRule(r RoutingRule, req MatchRequest) bool {
 		for _, t := range r.InboundTags {
 			if t == want {
 				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+		matchedAny = true
+	}
+	if len(r.User) > 0 {
+		// Per-user scope (ADR-024): the request must carry at
+		// least one of the rule's emails. A test that names no
+		// user cannot prove the rule, so it does not match —
+		// the rule never silently widens to all users.
+		if len(req.UserEmails) == 0 {
+			return false
+		}
+		found := false
+		for _, want := range r.User {
+			for _, have := range req.UserEmails {
+				if want == have {
+					found = true
+					break
+				}
+			}
+			if found {
 				break
 			}
 		}
