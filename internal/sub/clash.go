@@ -47,6 +47,12 @@ func appendClashProxy(b *strings.Builder, n Node) {
 			b.WriteString("    reality-opts:\n")
 			fmt.Fprintf(b, "      public-key: %s\n", yamlQuote(n.PublicKey))
 			fmt.Fprintf(b, "      short-id: %s\n", yamlQuote(n.ShortID))
+			// spiderX (ADR-023): recent Mihomo takes spider-x in
+			// reality-opts; only when set — older cores may
+			// reject the unknown field.
+			if n.SpiderX != "" {
+				fmt.Fprintf(b, "      spider-x: %s\n", yamlQuote(n.SpiderX))
+			}
 			// Xray-core >= 26.9.8 rejects a REALITY ClientHello without an
 			// X25519MLKEM768 key share, silently falling back to the decoy
 			// site; Mihomo honours this flag and sends the hybrid share.
@@ -143,6 +149,10 @@ func appendClashProxy(b *strings.Builder, n Node) {
 			b.WriteString("    reality-opts:\n")
 			fmt.Fprintf(b, "      public-key: %s\n", yamlQuote(n.PublicKey))
 			fmt.Fprintf(b, "      short-id: %s\n", yamlQuote(n.ShortID))
+			// spiderX (ADR-023): same as the VLESS block above.
+			if n.SpiderX != "" {
+				fmt.Fprintf(b, "      spider-x: %s\n", yamlQuote(n.SpiderX))
+			}
 			b.WriteString("      support-x25519mlkem768: true\n")
 			fmt.Fprintf(b, "    client-fingerprint: %s\n", yamlQuote(n.Fingerprint))
 		}

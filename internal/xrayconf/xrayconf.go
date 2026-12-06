@@ -28,6 +28,10 @@ type RealityParams struct {
 	PublicKey   string   `json:"publicKey"`
 	ShortID     string   `json:"shortId"`
 	Fingerprint string   `json:"fingerprint"` // e.g. "chrome"
+	// SpiderX is the optional REALITY spider path (realitySettings.spiderX,
+	// ADR-023): the path the handshake pretends to crawl, e.g. "/".
+	// Empty means unset — Xray then behaves exactly as before.
+	SpiderX string `json:"spiderX,omitempty"`
 }
 
 // ClientEntry is one entry of settings.clients in the desired config:

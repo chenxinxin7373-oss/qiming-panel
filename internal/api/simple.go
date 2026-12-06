@@ -88,6 +88,10 @@ type createSimpleInboundRequest struct {
 	XHTTPPath string `json:"xhttp_path"`
 	XHTTPMode string `json:"xhttp_mode"`
 	XHTTPHost string `json:"xhttp_host"`
+	// SpiderX is the optional REALITY spider path (ADR-023): "" =
+	// unset, otherwise a "/"-prefixed path written to
+	// realitySettings.spiderX. Only the REALITY combinations use it.
+	SpiderX string `json:"spider_x"`
 }
 
 // POST /inbounds/simple — create an inbound from plain fields, no
@@ -334,9 +338,9 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 			var settings, stream json.RawMessage
 			var err error
 			if protocol == "trojan" {
-				settings, stream, err = xrayconf.BuildSimpleTrojanGRPC(req.Dest, req.Fingerprint, keys, shortID, req.GRPCServiceName)
+				settings, stream, err = xrayconf.BuildSimpleTrojanGRPC(req.Dest, req.Fingerprint, keys, shortID, req.GRPCServiceName, req.SpiderX)
 			} else {
-				settings, stream, err = xrayconf.BuildSimpleVLESSGRPC(req.Dest, req.Fingerprint, keys, shortID, req.GRPCServiceName)
+				settings, stream, err = xrayconf.BuildSimpleVLESSGRPC(req.Dest, req.Fingerprint, keys, shortID, req.GRPCServiceName, req.SpiderX)
 			}
 			if err != nil {
 				http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
@@ -369,7 +373,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 			var settings, stream json.RawMessage
 			var err error
 			if security == "tls" {
-				settings, stream, err = xrayconf.BuildSimpleVLESSXHTTP("tls", "", "", xrayconf.RealityKeypair{}, "", req.XHTTPPath, req.XHTTPMode, req.XHTTPHost)
+				settings, stream, err = xrayconf.BuildSimpleVLESSXHTTP("tls", "", "", xrayconf.RealityKeypair{}, "", req.XHTTPPath, req.XHTTPMode, req.XHTTPHost, "")
 			} else {
 				if strings.TrimSpace(req.Dest) == "" {
 					http.Error(w, "dest is required (REALITY \u56de\u843d\u76ee\u6807\u57df\u540d\uff0c\u5982 www.microsoft.com)", http.StatusBadRequest)
@@ -379,7 +383,7 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 				if !ok {
 					return
 				}
-				settings, stream, err = xrayconf.BuildSimpleVLESSXHTTP("reality", req.Dest, req.Fingerprint, keys, shortID, req.XHTTPPath, req.XHTTPMode, req.XHTTPHost)
+				settings, stream, err = xrayconf.BuildSimpleVLESSXHTTP("reality", req.Dest, req.Fingerprint, keys, shortID, req.XHTTPPath, req.XHTTPMode, req.XHTTPHost, req.SpiderX)
 			}
 			if err != nil {
 				http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
@@ -432,9 +436,9 @@ func (s *Server) handleCreateSimpleInbound(w http.ResponseWriter, r *http.Reques
 	var settings, stream json.RawMessage
 	var err error
 	if protocol == "trojan" {
-		settings, stream, err = xrayconf.BuildSimpleTrojan(port, req.Dest, req.Fingerprint, keys, shortID)
+		settings, stream, err = xrayconf.BuildSimpleTrojan(port, req.Dest, req.Fingerprint, keys, shortID, req.SpiderX)
 	} else {
-		settings, stream, err = xrayconf.BuildSimpleInbound(port, req.Dest, req.Fingerprint, keys, shortID)
+		settings, stream, err = xrayconf.BuildSimpleInbound(port, req.Dest, req.Fingerprint, keys, shortID, req.SpiderX)
 	}
 	if err != nil {
 		http.Error(w, "invalid inbound: "+err.Error(), http.StatusBadRequest)
@@ -545,6 +549,106 @@ func (s *Server) handlePortCheck(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// randomFreePort returns a random free port in 10000-60000 for the
+// simple-mode default (ADR-023): no fixed default port — MMW X's
+// simple mode also generates a random free port, and a random default
+// avoids the "every fresh install fights over 443" collision. "Free"
+// is the same check portInUse makes: no enabled inbound on this
+// server uses it, and it is not one of the Master's own listen ports
+// (ADR-011, local server only). After 20 random tries it falls back
+// to suggestPort's candidate list, so a nearly-full range still
+// returns something usable instead of an error.
+func (s *Server) randomFreePort(ctx context.Context, serverID int64) (int, error) {
+	for range 20 {
+		n, err := rand.Int(rand.Reader, big.NewInt(50000))
+		if err != nil {
+			return 0, err
+		}
+		p := 10000 + int(n.Int64())
+		inUse, err := s.portInUse(ctx, serverID, p, 0)
+		if err != nil {
+			return 0, err
+		}
+		if !inUse {
+			return p, nil
+		}
+	}
+	return s.suggestPort(ctx, serverID, 443)
+}
+
+// GET /inbounds/suggest-port?server_id= — one random free port for
+// the simple-mode create form's default. The form fetches it once
+// when it opens; the user can still type 443 or any other port. The
+// port is only a suggestion: creation still re-checks with portInUse,
+// so a race with another admin surfaces as a 409, never a silent
+// overwrite.
+func (s *Server) handleSuggestPort(w http.ResponseWriter, r *http.Request) {
+	serverID := int64(1)
+	if q := r.URL.Query().Get("server_id"); q != "" {
+		if v, err := strconv.ParseInt(q, 10, 64); err == nil && v > 0 {
+			serverID = v
+		}
+	}
+	if _, err := s.Store.GetServerByID(r.Context(), serverID); err != nil {
+		http.Error(w, "server not found", http.StatusBadRequest)
+		return
+	}
+	port, err := s.randomFreePort(r.Context(), serverID)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if port == 0 {
+		http.Error(w, "no free port found on this server", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"server_id": serverID, "port": port})
+}
+
+type reorderInboundsRequest struct {
+	ServerID int64   `json:"server_id"`
+	IDs      []int64 `json:"ids"` // the server's inbound ids in the new order
+}
+
+// POST /inbounds/reorder — persist a drag-to-reorder result
+// (ADR-023). The ids must be exactly the server's inbound set
+// (UpdateInboundSorts enforces it); a filtered list can never be
+// submitted, so the frontend only enables dragging with the "all
+// groups" filter. A reorder is display metadata, like a group
+// change: it does not bump config_version and does not trigger an
+// apply — the merged live config picks the new order up at the next
+// apply, and subscriptions render from the DB immediately.
+func (s *Server) handleReorderInbounds(w http.ResponseWriter, r *http.Request) {
+	var req reorderInboundsRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	serverID := req.ServerID
+	if serverID == 0 {
+		serverID = 1
+	}
+	if _, err := s.Store.GetServerByID(r.Context(), serverID); err != nil {
+		http.Error(w, "server not found", http.StatusBadRequest)
+		return
+	}
+	if len(req.IDs) == 0 {
+		http.Error(w, "ids must not be empty", http.StatusBadRequest)
+		return
+	}
+	if err := s.Store.UpdateInboundSorts(r.Context(), serverID, req.IDs); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.audit(r, "inbound.reorder", fmt.Sprintf("server:%d", serverID),
+		fmt.Sprintf("ids=%v", req.IDs))
+	inbounds, err := s.Store.ListInboundsByServer(r.Context(), serverID)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"inbounds": inbounds})
+}
+
 type probeRequest struct {
 	Hosts []string `json:"hosts"` // 1-8, host or host:port
 }
@@ -646,6 +750,7 @@ func (s *Server) inboundLinkNode(ctx context.Context, in *core.Inbound, c *core.
 		Protocol: in.Protocol, Network: network,
 		Security: stream.Security, SNI: sni,
 		PublicKey: stream.Reality.PublicKey, ShortID: stream.Reality.ShortID,
+		SpiderX: stream.Reality.SpiderX,
 		Fingerprint: stream.Reality.Fingerprint,
 		WSPath: stream.WS.Path, WSHost: wsHost,
 		GRPCServiceName: stream.GRPC.ServiceName,
@@ -671,6 +776,7 @@ func (s *Server) inboundLinkNode(ctx context.Context, in *core.Inbound, c *core.
 			}
 			node.PublicKey = ""
 			node.ShortID = ""
+			node.SpiderX = ""
 		}
 	case "vmess":
 		node.UUID = c.UUID
@@ -697,6 +803,7 @@ func (s *Server) inboundLinkNode(ctx context.Context, in *core.Inbound, c *core.
 			}
 			node.PublicKey = ""
 			node.ShortID = ""
+			node.SpiderX = ""
 		}
 	case "hysteria2":
 		password, err := s.ensureClientPassword(ctx, c)

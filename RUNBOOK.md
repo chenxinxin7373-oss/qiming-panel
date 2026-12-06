@@ -333,6 +333,9 @@ curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users \
 # VMess 只给端口和传输（WS 时给路径和 Host，TCP+TLS 只给端口），TLS 入站只给端口，
 # SOCKS5 只给端口，SS 只给端口和方法）；专家模式的密钥对用 `xray x25519` 生成，下例的
 # AAAA…/AbCd… 只是占位。shortId 必填（Xray 要求非空 shortIds）。
+# 简易模式新建时端口默认取随机空闲端口（`GET /inbounds/suggest-port`，
+# 10000–60000，可改回 443；专家模式仍默认 443）；VLESS/Trojan+REALITY 可选
+# `spider_x`（留空不设置，填了须以 / 开头，见 ADR-023）。
 # 创建后 sync_status=pending——只记录期望配置，下发见下节“下发到真实 Xray”。
 curl -s -b cookies.txt -X POST $BASE/api/v1/admin/inbounds \
   -H 'Content-Type: application/json' \
@@ -376,9 +379,9 @@ curl -s -o /dev/null -w '%{http_code}\n' "$BASE/sub/$TOKEN?client=clash"  # 404
   `QIMING_SERVER_ADDRESS=example.com`（或兼容的 `QIMING_SERVER_NAME`）设成
   可拨号的域名/IP；`name` 只是展示名，不再当地址用。已有库在启动时会自动
   从环境变量回填空的 address。
-- 入站创建/修改时先由 `xrayconf` 生成期望配置并结构校验，校验失败返回 400 且不落库；端口冲突 409；vless / trojan / shadowsocks / vmess / hysteria2 / socks5 以外的协议 400；缺 shortId 400；SS2022 用了 2022-blake3-chacha20-poly1305（Xray 多用户不支持）400；TLS 入站（VLESS WS/XHTTP+TLS、VMess+TLS、Trojan+TLS、Hysteria2）要求 ACME 已开启且 serverName 为空或等于面板域名，否则 400；非法传输组合 400（VLESS WS+REALITY、VLESS gRPC+TLS、VMess WS+TLS、Trojan WS 等，组合表见 ADR-019 §1）；Vision flow 只在 VLESS TCP+REALITY 上合法；VMess 的 network 只支持 tcp / ws，加密方式只支持 auto / none / zero / aes-128-gcm / chacha20-poly1305；SOCKS5 只支持 TCP、无加密，settings.auth 必须是 password。
+- 入站创建/修改时先由 `xrayconf` 生成期望配置并结构校验，校验失败返回 400 且不落库；端口冲突 409；vless / trojan / shadowsocks / vmess / hysteria2 / socks5 以外的协议 400；缺 shortId 400；spiderX 不以 / 开头 400（见 ADR-023）；SS2022 用了 2022-blake3-chacha20-poly1305（Xray 多用户不支持）400；TLS 入站（VLESS WS/XHTTP+TLS、VMess+TLS、Trojan+TLS、Hysteria2）要求 ACME 已开启且 serverName 为空或等于面板域名，否则 400；非法传输组合 400（VLESS WS+REALITY、VLESS gRPC+TLS、VMess WS+TLS、Trojan WS 等，组合表见 ADR-019 §1）；Vision flow 只在 VLESS TCP+REALITY 上合法；VMess 的 network 只支持 tcp / ws，加密方式只支持 auto / none / zero / aes-128-gcm / chacha20-poly1305；SOCKS5 只支持 TCP、无加密，settings.auth 必须是 password。
 - 订阅 token 明文只在签发响应里出现一次，库里只存 SHA-256 哈希；用户停用时其订阅 token 会被吊销、clients 被禁用（`audit_logs` 可查）。
-- 节点没有创建接口：建入站时自动同步创建，改名/开关/排序走 `POST /admin/nodes/{id}/toggle` 与 `PATCH /admin/nodes/{id}`。
+- 节点没有创建接口：建入站时自动同步创建，改名/开关/排序走 `POST /admin/nodes/{id}/toggle` 与 `PATCH /admin/nodes/{id}`。入站本身的顺序走 `POST /admin/inbounds/reorder`（`{"server_id","ids"}`，ids 须是该服务器的全部入站；只改展示顺序，不 bump 版本、不触发下发；订阅节点排列与下发配置里的入站顺序都跟它走，见 ADR-023）。
 - 路由 / 出站（v0.2 P2，ADR-016）：先建出站、再建规则或链引用它。示例——Trojan 远端出站 +
   域名走出站规则 + 域名拦截规则 + 测试 + 转发链（服务器 1、入站 1）：
   ```bash

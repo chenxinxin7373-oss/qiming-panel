@@ -170,7 +170,9 @@ func (s *SQLiteStore) widenInboundProtocolCheck(ctx context.Context, version, ta
 	// group_name (012, ADR-015) must be listed here: the rebuild
 	// runs after the .sql migrations, so a fresh database already
 	// has the column, and omitting it would silently drop every
-	// inbound's group on first boot.
+	// inbound's group on first boot. sort (018, ADR-023) is the
+	// same: omit it and a fresh install loses the display order
+	// (and the index below with it — DROP TABLE drops indexes).
 	create := `CREATE TABLE inbounds_new (
 	    id              INTEGER PRIMARY KEY AUTOINCREMENT,
 	    server_id       INTEGER NOT NULL REFERENCES servers(id),
@@ -185,14 +187,16 @@ func (s *SQLiteStore) widenInboundProtocolCheck(ctx context.Context, version, ta
 	    enabled         INTEGER NOT NULL DEFAULT 1,
 	    sync_detail     TEXT NOT NULL DEFAULT '',
 	    group_name      TEXT NOT NULL DEFAULT '',
+	    sort            INTEGER NOT NULL DEFAULT 0,
 	    UNIQUE (server_id, port)
 	)`
-	cols := "id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,created_at,updated_at,enabled,sync_detail,group_name"
+	cols := "id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,created_at,updated_at,enabled,sync_detail,group_name,sort"
 	steps := []string{
 		create,
 		`INSERT INTO inbounds_new (` + cols + `) SELECT ` + cols + ` FROM inbounds`,
 		`DROP TABLE inbounds`,
 		`ALTER TABLE inbounds_new RENAME TO inbounds`,
+		`CREATE INDEX IF NOT EXISTS idx_inbounds_server_sort ON inbounds(server_id, sort, id)`,
 	}
 	for _, step := range steps {
 		if _, err := conn.ExecContext(ctx, step); err != nil {
@@ -679,8 +683,8 @@ func (s *SQLiteStore) DeleteServer(ctx context.Context, id int64) error {
 
 func (s *SQLiteStore) CreateInbound(ctx context.Context, in *core.Inbound) error {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO inbounds (server_id,protocol,port,settings,stream_settings,config_version,sync_status,enabled,group_name) VALUES (?,?,?,?,?,?,?,?,?)`,
-		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, boolToInt(in.Enabled), in.Group)
+		`INSERT INTO inbounds (server_id,protocol,port,settings,stream_settings,config_version,sync_status,enabled,group_name,sort) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, boolToInt(in.Enabled), in.Group, in.Sort)
 	if err != nil {
 		return err
 	}
@@ -699,8 +703,8 @@ func (s *SQLiteStore) CreateInboundWithNode(ctx context.Context, in *core.Inboun
 	}
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO inbounds (server_id,protocol,port,settings,stream_settings,config_version,sync_status,enabled,group_name) VALUES (?,?,?,?,?,?,?,?,?)`,
-		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, boolToInt(in.Enabled), in.Group)
+		`INSERT INTO inbounds (server_id,protocol,port,settings,stream_settings,config_version,sync_status,enabled,group_name,sort) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, boolToInt(in.Enabled), in.Group, in.Sort)
 	if err != nil {
 		return err
 	}
@@ -732,8 +736,8 @@ func (s *SQLiteStore) GetInboundByID(ctx context.Context, id int64) (*core.Inbou
 	var enabled int
 	var detail string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,sync_detail,enabled,group_name,created_at,updated_at FROM inbounds WHERE id=?`, id).
-		Scan(&in.ID, &in.ServerID, &in.Protocol, &in.Port, &in.Settings, &in.StreamSettings, &in.ConfigVersion, &in.SyncStatus, &detail, &enabled, &in.Group, &in.CreatedAt, &in.UpdatedAt)
+		`SELECT id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,sync_detail,enabled,group_name,sort,created_at,updated_at FROM inbounds WHERE id=?`, id).
+		Scan(&in.ID, &in.ServerID, &in.Protocol, &in.Port, &in.Settings, &in.StreamSettings, &in.ConfigVersion, &in.SyncStatus, &detail, &enabled, &in.Group, &in.Sort, &in.CreatedAt, &in.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -744,7 +748,7 @@ func (s *SQLiteStore) GetInboundByID(ctx context.Context, id int64) (*core.Inbou
 
 func (s *SQLiteStore) ListInboundsByServer(ctx context.Context, serverID int64) ([]core.Inbound, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,sync_detail,enabled,group_name,created_at,updated_at FROM inbounds WHERE server_id=? ORDER BY port`, serverID)
+		`SELECT id,server_id,protocol,port,settings,stream_settings,config_version,sync_status,sync_detail,enabled,group_name,sort,created_at,updated_at FROM inbounds WHERE server_id=? ORDER BY sort, id`, serverID)
 	if err != nil {
 		return nil, err
 	}
@@ -754,7 +758,7 @@ func (s *SQLiteStore) ListInboundsByServer(ctx context.Context, serverID int64) 
 		var in core.Inbound
 		var enabled int
 		var detail string
-		if err := rows.Scan(&in.ID, &in.ServerID, &in.Protocol, &in.Port, &in.Settings, &in.StreamSettings, &in.ConfigVersion, &in.SyncStatus, &detail, &enabled, &in.Group, &in.CreatedAt, &in.UpdatedAt); err != nil {
+		if err := rows.Scan(&in.ID, &in.ServerID, &in.Protocol, &in.Port, &in.Settings, &in.StreamSettings, &in.ConfigVersion, &in.SyncStatus, &detail, &enabled, &in.Group, &in.Sort, &in.CreatedAt, &in.UpdatedAt); err != nil {
 			return nil, err
 		}
 		in.SyncDetail = detail
@@ -764,10 +768,72 @@ func (s *SQLiteStore) ListInboundsByServer(ctx context.Context, serverID int64) 
 	return out, rows.Err()
 }
 
+func (s *SQLiteStore) NextInboundSort(ctx context.Context, serverID int64) (int, error) {
+	var maxSort sql.NullInt64
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT MAX(sort) FROM inbounds WHERE server_id=?`, serverID).Scan(&maxSort); err != nil {
+		return 0, err
+	}
+	if !maxSort.Valid {
+		return 0, nil
+	}
+	return int(maxSort.Int64) + 1, nil
+}
+
+// UpdateInboundSorts rewrites one server's whole inbound order in a
+// single transaction (migration 018, ADR-023): ids is the new order,
+// written dense 0..n-1. The ids must be exactly the server's inbound
+// set — a partial list is rejected, so a filtered drag can never
+// silently drop a row's position.
+func (s *SQLiteStore) UpdateInboundSorts(ctx context.Context, serverID int64, ids []int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM inbounds WHERE server_id=?`, serverID)
+	if err != nil {
+		return err
+	}
+	have := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		have[id] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(ids) != len(have) {
+		return fmt.Errorf("reorder ids (%d) do not match the server's inbound count (%d)", len(ids), len(have))
+	}
+	seen := map[int64]bool{}
+	for _, id := range ids {
+		if !have[id] {
+			return fmt.Errorf("reorder id %d is not an inbound on this server", id)
+		}
+		if seen[id] {
+			return fmt.Errorf("reorder id %d is duplicated", id)
+		}
+		seen[id] = true
+	}
+	for i, id := range ids {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE inbounds SET sort=?,updated_at=datetime('now') WHERE id=? AND server_id=?`, i, id, serverID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *SQLiteStore) UpdateInbound(ctx context.Context, in *core.Inbound) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE inbounds SET server_id=?,protocol=?,port=?,settings=?,stream_settings=?,config_version=?,sync_status=?,sync_detail=?,enabled=?,group_name=?,updated_at=datetime('now') WHERE id=?`,
-		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, in.SyncDetail, boolToInt(in.Enabled), in.Group, in.ID)
+		`UPDATE inbounds SET server_id=?,protocol=?,port=?,settings=?,stream_settings=?,config_version=?,sync_status=?,sync_detail=?,enabled=?,group_name=?,sort=?,updated_at=datetime('now') WHERE id=?`,
+		in.ServerID, in.Protocol, in.Port, in.Settings, in.StreamSettings, in.ConfigVersion, in.SyncStatus, in.SyncDetail, boolToInt(in.Enabled), in.Group, in.Sort, in.ID)
 	return err
 }
 

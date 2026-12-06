@@ -20,6 +20,10 @@ func RenderSingBox(nodes []Node) ([]byte, error) {
 		Enabled   bool   `json:"enabled"`
 		PublicKey string `json:"public_key"`
 		ShortID   string `json:"short_id,omitempty"`
+		// No spider field (ADR-023): sing-box's reality block
+		// has only public_key / short_id (official TLS docs), so
+		// a node's SpiderX is deliberately omitted here — the
+		// node still connects, it just sends no spider path.
 	}
 	type tls struct {
 		Enabled    bool     `json:"enabled"`

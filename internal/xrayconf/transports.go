@@ -275,15 +275,24 @@ func StreamSettingsFor(network, security string, reality RealityParams, tls TLSS
 		if reality.ShortID == "" {
 			return nil, fmt.Errorf("xrayconf: reality shortId is required")
 		}
-		stream["realitySettings"] = map[string]any{
-			"dest":        reality.Dest,
-			"serverNames": reality.ServerNames,
-			"privateKey":  reality.PrivateKey,
-			"publicKey":   reality.PublicKey,
-			"shortId":     reality.ShortID,
-			"shortIds":    []string{reality.ShortID},
-			"fingerprint": reality.Fingerprint,
-		}
+		stream["realitySettings"] = func() map[string]any {
+			m := map[string]any{
+				"dest":        reality.Dest,
+				"serverNames": reality.ServerNames,
+				"privateKey":  reality.PrivateKey,
+				"publicKey":   reality.PublicKey,
+				"shortId":     reality.ShortID,
+				"shortIds":    []string{reality.ShortID},
+				"fingerprint": reality.Fingerprint,
+			}
+			// spiderX (ADR-023): only when set — an empty value
+			// must not appear, so an unset spiderX keeps the
+			// config byte-identical to before.
+			if reality.SpiderX != "" {
+				m["spiderX"] = reality.SpiderX
+			}
+			return m
+		}()
 	case "tls":
 		if err := ValidateTLSSpec(tls); err != nil {
 			return nil, err
@@ -526,15 +535,16 @@ func BuildSimpleVLESSWS(wsPath, wsHost string) (settings, stream json.RawMessage
 }
 
 // BuildSimpleVLESSGRPC builds VLESS + gRPC + REALITY: the service
-// name defaults to DefaultGRPCServiceName.
-func BuildSimpleVLESSGRPC(dest, fingerprint string, keys RealityKeypair, shortID, serviceName string) (settings, stream json.RawMessage, err error) {
+// name defaults to DefaultGRPCServiceName. spiderX is the optional
+// REALITY spider path (ADR-023, "" = unset).
+func BuildSimpleVLESSGRPC(dest, fingerprint string, keys RealityKeypair, shortID, serviceName, spiderX string) (settings, stream json.RawMessage, err error) {
 	if serviceName == "" {
 		serviceName = DefaultGRPCServiceName
 	}
 	if err := ValidateGRPCServiceName(serviceName); err != nil {
 		return nil, nil, err
 	}
-	settings, stream, err = BuildSimpleInboundGRPC(dest, fingerprint, keys, shortID, serviceName)
+	settings, stream, err = BuildSimpleInboundGRPC(dest, fingerprint, keys, shortID, serviceName, spiderX)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -545,7 +555,7 @@ func BuildSimpleVLESSGRPC(dest, fingerprint string, keys RealityKeypair, shortID
 // builder for VLESS (settings carry decryption none). Trojan +
 // gRPC + REALITY reuses it through BuildSimpleTrojanGRPC, which
 // swaps only the settings.
-func BuildSimpleInboundGRPC(dest, fingerprint string, keys RealityKeypair, shortID, serviceName string) (settings, stream json.RawMessage, err error) {
+func BuildSimpleInboundGRPC(dest, fingerprint string, keys RealityKeypair, shortID, serviceName, spiderX string) (settings, stream json.RawMessage, err error) {
 	normalized, host, err := NormalizeDest(dest)
 	if err != nil {
 		return nil, nil, err
@@ -553,10 +563,13 @@ func BuildSimpleInboundGRPC(dest, fingerprint string, keys RealityKeypair, short
 	if fingerprint == "" {
 		fingerprint = "chrome"
 	}
+	if err := ValidateSpiderX(spiderX); err != nil {
+		return nil, nil, err
+	}
 	streamObj, err := StreamSettingsFor("grpc", "reality", RealityParams{
 		Dest: normalized, ServerNames: []string{host},
 		PrivateKey: keys.PrivateKey, PublicKey: keys.PublicKey,
-		ShortID: shortID, Fingerprint: fingerprint,
+		ShortID: shortID, Fingerprint: fingerprint, SpiderX: spiderX,
 	}, TLSSpec{}, TransportParams{GRPCServiceName: serviceName})
 	if err != nil {
 		return nil, nil, err
@@ -571,15 +584,16 @@ func BuildSimpleInboundGRPC(dest, fingerprint string, keys RealityKeypair, short
 
 // BuildSimpleTrojanGRPC builds Trojan + gRPC + REALITY: the same
 // stream as VLESS + gRPC + REALITY, only the settings differ
-// (Trojan has no "decryption" field).
-func BuildSimpleTrojanGRPC(dest, fingerprint string, keys RealityKeypair, shortID, serviceName string) (settings, stream json.RawMessage, err error) {
+// (Trojan has no "decryption" field). spiderX is the optional
+// REALITY spider path (ADR-023, "" = unset).
+func BuildSimpleTrojanGRPC(dest, fingerprint string, keys RealityKeypair, shortID, serviceName, spiderX string) (settings, stream json.RawMessage, err error) {
 	if serviceName == "" {
 		serviceName = DefaultGRPCServiceName
 	}
 	if err := ValidateGRPCServiceName(serviceName); err != nil {
 		return nil, nil, err
 	}
-	_, stream, err = BuildSimpleInboundGRPC(dest, fingerprint, keys, shortID, serviceName)
+	_, stream, err = BuildSimpleInboundGRPC(dest, fingerprint, keys, shortID, serviceName, spiderX)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -590,7 +604,9 @@ func BuildSimpleTrojanGRPC(dest, fingerprint string, keys RealityKeypair, shortI
 // security selects the layer ("reality" needs dest + keypair,
 // "tls" needs nothing — the panel-domain certificate). Path
 // defaults to DefaultXHTTPPath, mode to DefaultXHTTPMode.
-func BuildSimpleVLESSXHTTP(security, dest, fingerprint string, keys RealityKeypair, shortID, xhttpPath, xhttpMode, xhttpHost string) (settings, stream json.RawMessage, err error) {
+// spiderX is the optional REALITY spider path (ADR-023, "" =
+// unset; only the reality branch uses it).
+func BuildSimpleVLESSXHTTP(security, dest, fingerprint string, keys RealityKeypair, shortID, xhttpPath, xhttpMode, xhttpHost, spiderX string) (settings, stream json.RawMessage, err error) {
 	if xhttpPath == "" {
 		xhttpPath = DefaultXHTTPPath
 	}
@@ -618,10 +634,13 @@ func BuildSimpleVLESSXHTTP(security, dest, fingerprint string, keys RealityKeypa
 		if fingerprint == "" {
 			fingerprint = "chrome"
 		}
+		if err := ValidateSpiderX(spiderX); err != nil {
+			return nil, nil, err
+		}
 		streamObj, err = StreamSettingsFor("xhttp", "reality", RealityParams{
 			Dest: normalized, ServerNames: []string{host},
 			PrivateKey: keys.PrivateKey, PublicKey: keys.PublicKey,
-			ShortID: shortID, Fingerprint: fingerprint,
+			ShortID: shortID, Fingerprint: fingerprint, SpiderX: spiderX,
 		}, TLSSpec{}, tp)
 		if err != nil {
 			return nil, nil, err

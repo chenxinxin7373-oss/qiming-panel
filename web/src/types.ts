@@ -48,6 +48,10 @@ export interface Inbound {
   // Free-text group label (migration 012, ADR-015): "" = ungrouped.
   // Display metadata only — changing it never bumps config_version.
   group: string
+  // Display order on the server (migration 018, ADR-023): the list,
+  // the subscription order and the desired-config merge all follow
+  // (sort, id). Drag-to-reorder writes dense 0..n-1.
+  sort: number
   // Enabled-client count on this inbound, filled by the list endpoint
   // (simple-mode rows show it; absent on single-inbound responses).
   client_count?: number
@@ -197,6 +201,13 @@ export interface PortCheckResult {
   // reason is only present when in_use: why the port is taken —
   // an inbound, or the panel itself (ADR-011).
   reason?: string
+}
+
+// SuggestPortResult is GET /inbounds/suggest-port (ADR-023): one
+// random free port in 10000-60000 for the simple-mode default.
+export interface SuggestPortResult {
+  server_id: number
+  port: number
 }
 
 export interface ProbeResult {

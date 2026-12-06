@@ -15,20 +15,37 @@ import (
 // transport and security parameters, and the display name. It is the only
 // thing renderers may read.
 type Node struct {
-	Name        string // display name, e.g. "启明-香港-01"
-	Address     string // server address / domain
-	Port        int
-	UUID        string // client credential (vless / vmess uuid, tuic uuid)
-	Password    string // client credential (trojan / shadowsocks / hysteria2 password, tuic password)
-	Method      string // shadowsocks cipher, e.g. "2022-blake3-aes-256-gcm"
-	Cipher      string // vmess cipher, e.g. "aes-128-gcm" (empty = default)
-	Protocol    string // v0.2: "vless", "trojan", "shadowsocks", "vmess", "hysteria2", "tuic"
-	Network     string // v0.2: "tcp"; vmess: "tcp"/"ws"; hysteria2/tuic: "udp"
-	Flow        string // vless: "xtls-rprx-vision"
-	Security    string // vless/trojan: "reality"; trojan/hysteria2/tuic: "tls"; vmess: ""
-	SNI         string // reality server name, or the TLS SNI (panel domain) for tls inbounds
-	PublicKey   string // reality public key (pbk)
-	ShortID     string // reality short id (sid)
+	Name      string // display name, e.g. "启明-香港-01"
+	Address   string // server address / domain
+	Port      int
+	UUID      string // client credential (vless / vmess uuid, tuic uuid)
+	Password  string // client credential (trojan / shadowsocks / hysteria2 password, tuic password)
+	Method    string // shadowsocks cipher, e.g. "2022-blake3-aes-256-gcm"
+	Cipher    string // vmess cipher, e.g. "aes-128-gcm" (empty = default)
+	Protocol  string // v0.2: "vless", "trojan", "shadowsocks", "vmess", "hysteria2", "tuic"
+	Network   string // v0.2: "tcp"; vmess: "tcp"/"ws"; hysteria2/tuic: "udp"
+	Flow      string // vless: "xtls-rprx-vision"
+	Security  string // vless/trojan: "reality"; trojan/hysteria2/tuic: "tls"; vmess: ""
+	SNI       string // reality server name, or the TLS SNI (panel domain) for tls inbounds
+	PublicKey string // reality public key (pbk)
+	ShortID   string // reality short id (sid)
+	// SpiderX is the optional REALITY spider path (ADR-023), e.g.
+	// "/". Empty means unset. Rendering matrix, verified against
+	// the clients' own specs:
+	//   - vless:// / trojan:// links: spx=<path> (Xray share-link
+	//     standard, discussion #716; v2rayN / v2rayNG read it).
+	//   - Clash / Mihomo reality-opts: spider-x (recent Mihomo,
+	//     MetaCubeX/mihomo#2983); older cores may reject the
+	//     unknown field, so it is only emitted when set.
+	//   - SingBox: OMITTED — sing-box's reality block has no
+	//     spider field (official TLS docs list only public_key /
+	//     short_id); converters reject spx as unrepresentable.
+	//   - Surge / Loon / Stash / QX / Surfboard / Egern /
+	//     Shadowrocket: OMITTED — no documented spider field.
+	// A node with spiderX still handshakes fine on a client that
+	// ignores it: the server accepts any spiderX the client sends,
+	// including none — the path only matters for camouflage.
+	SpiderX     string
 	Fingerprint string // e.g. "chrome"
 	WSPath      string // vmess ws path (empty = "/"); vless ws path (empty = "/vless" in simple mode)
 	WSHost      string // vmess / vless ws Host header (empty = none)

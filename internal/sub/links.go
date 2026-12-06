@@ -29,6 +29,11 @@ func RenderLink(n Node) (string, error) {
 			q.Set("fp", n.Fingerprint)
 			q.Set("pbk", n.PublicKey)
 			q.Set("sid", n.ShortID)
+			// spiderX (ADR-023): spx is the share-link standard
+			// for the REALITY spider path; only when set.
+			if n.SpiderX != "" {
+				q.Set("spx", n.SpiderX)
+			}
 			// Same ML-KEM hint as the Clash reality-opts flag: Xray >= 26.9.8
 			// requires the hybrid key share; current Mihomo applies this URI
 			// parameter on import.
@@ -117,6 +122,11 @@ func RenderLink(n Node) (string, error) {
 			q.Set("fp", n.Fingerprint)
 			q.Set("pbk", n.PublicKey)
 			q.Set("sid", n.ShortID)
+			// spiderX (ADR-023): spx is the share-link standard
+			// for the REALITY spider path; only when set.
+			if n.SpiderX != "" {
+				q.Set("spx", n.SpiderX)
+			}
 			q.Set("support-x25519mlkem768", "true")
 		}
 		// TLS (security == "tls") carries no reality parameters:

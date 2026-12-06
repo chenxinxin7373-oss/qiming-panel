@@ -127,19 +127,24 @@ type Server struct {
 // ungrouped. It is display metadata only: changing it never bumps
 // config_version and never triggers an apply.
 type Inbound struct {
-	ID             int64     `json:"id"`
-	ServerID       int64     `json:"server_id"`
-	Protocol       string    `json:"protocol"` // v0.1: only "vless"
-	Port           int       `json:"port"`
-	Settings       string    `json:"settings"`        // JSON
-	StreamSettings string    `json:"stream_settings"` // JSON
-	ConfigVersion  int64     `json:"config_version"`
-	SyncStatus     string    `json:"sync_status"`           // pending | syncing | synced | failed
-	SyncDetail     string    `json:"sync_detail,omitempty"` // last apply failure, '' on success
-	Enabled        bool      `json:"enabled"`
-	Group          string    `json:"group"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	ID             int64  `json:"id"`
+	ServerID       int64  `json:"server_id"`
+	Protocol       string `json:"protocol"` // v0.1: only "vless"
+	Port           int    `json:"port"`
+	Settings       string `json:"settings"`        // JSON
+	StreamSettings string `json:"stream_settings"` // JSON
+	ConfigVersion  int64  `json:"config_version"`
+	SyncStatus     string `json:"sync_status"`           // pending | syncing | synced | failed
+	SyncDetail     string `json:"sync_detail,omitempty"` // last apply failure, '' on success
+	Enabled        bool   `json:"enabled"`
+	Group          string `json:"group"`
+	// Sort is the display order on a server (migration 018, ADR-023):
+	// the inbound list, the subscription order and the desired-config
+	// merge all follow (sort, id). New inbounds append at max(sort)+1;
+	// a drag reorder writes dense 0..n-1.
+	Sort      int       `json:"sort"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // Node — nodes table. The inbound is the single source of truth for

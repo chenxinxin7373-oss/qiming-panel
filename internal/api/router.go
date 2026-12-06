@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -378,6 +379,8 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("POST /inbounds", s.handleCreateInbound)
 	admin.HandleFunc("POST /inbounds/simple", s.handleCreateSimpleInbound)
 	admin.HandleFunc("GET /inbounds/port-check", s.handlePortCheck)
+	admin.HandleFunc("GET /inbounds/suggest-port", s.handleSuggestPort)
+	admin.HandleFunc("POST /inbounds/reorder", s.handleReorderInbounds)
 	admin.HandleFunc("GET /inbounds/{id}/link", s.handleInboundLink)
 	admin.HandleFunc("POST /inbounds/{id}/ping", s.handleInboundPing)
 	admin.HandleFunc("GET /probe", s.handleProbeSummary)
@@ -912,6 +915,9 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 		nameByInbound[n.InboundID] = n.Name
 	}
 	var out []sub.Node
+	// sortByInbound parallels out: the inbound sort of each node,
+	// for the display-order sort at the end (ADR-023).
+	var sortByInbound []int
 	for _, c := range clients {
 		if !c.Enabled {
 			continue
@@ -945,6 +951,9 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 				PublicKey   string   `json:"publicKey"`
 				ShortID     string   `json:"shortId"`
 				Fingerprint string   `json:"fingerprint"`
+				// SpiderX is the optional REALITY spider path
+				// (realitySettings.spiderX, ADR-023); "" = unset.
+				SpiderX string `json:"spiderX"`
 			} `json:"realitySettings"`
 			WS struct {
 				Path    string `json:"path"`
@@ -1011,6 +1020,7 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 			SNI:             sni,
 			PublicKey:       stream.Reality.PublicKey,
 			ShortID:         stream.Reality.ShortID,
+			SpiderX:         stream.Reality.SpiderX,
 			Fingerprint:     stream.Reality.Fingerprint,
 			WSPath:          stream.WS.Path,
 			WSHost:          wsHost,
@@ -1045,6 +1055,7 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 				}
 				node.PublicKey = ""
 				node.ShortID = ""
+				node.SpiderX = ""
 			}
 		case "vmess":
 			node.UUID = c.UUID
@@ -1071,6 +1082,7 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 				}
 				node.PublicKey = ""
 				node.ShortID = ""
+				node.SpiderX = ""
 			}
 		case "hysteria2":
 			password, err := s.ensureClientPassword(ctx, &c)
@@ -1134,6 +1146,13 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 			}
 		}
 		out = append(out, node)
+		sortByInbound = append(sortByInbound, in.Sort)
 	}
+	// Subscription order follows the inbound display order (sort,
+	// id) — ADR-023: the loop above walks the user's clients in
+	// grant order, which is not the order the admin arranged. A
+	// stable sort by the inbound's sort keeps equal-sort rows in
+	// grant order.
+	sort.SliceStable(out, func(i, j int) bool { return sortByInbound[i] < sortByInbound[j] })
 	return out, nil
 }

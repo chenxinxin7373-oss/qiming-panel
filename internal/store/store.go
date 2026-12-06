@@ -127,8 +127,19 @@ type InboundStore interface {
 	// is the node's single source of truth).
 	CreateInboundWithNode(ctx context.Context, in *core.Inbound, n *core.Node) error
 	GetInboundByID(ctx context.Context, id int64) (*core.Inbound, error)
+	// ListInboundsByServer returns a server's inbounds in display
+	// order (sort, id) — the list, the desired-config merge and the
+	// subscription order all follow it (migration 018, ADR-023).
 	ListInboundsByServer(ctx context.Context, serverID int64) ([]core.Inbound, error)
 	UpdateInbound(ctx context.Context, in *core.Inbound) error
+	// NextInboundSort is max(sort)+1 on a server (0 when it has no
+	// inbounds): the append position for a newly created inbound.
+	NextInboundSort(ctx context.Context, serverID int64) (int, error)
+	// UpdateInboundSorts rewrites the whole display order of a server
+	// in one transaction: ids is the new order (dense 0..n-1). It
+	// fails when the ids are not exactly the server's inbound set, so
+	// a partial reorder can never silently drop a row's position.
+	UpdateInboundSorts(ctx context.Context, serverID int64, ids []int64) error
 	// UpdateInboundSyncStatus writes sync_status/sync_detail only when the
 	// row still carries expectedVersion, and reports whether it matched.
 	// The auto-applier uses it so an apply that started at version N can

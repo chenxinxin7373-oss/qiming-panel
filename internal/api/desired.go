@@ -238,6 +238,7 @@ func (s *Server) buildDesiredConfigForInbound(ctx context.Context, inboundID int
 			Reality: xrayconf.RealityParams{
 				Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
 				PublicKey: r.PublicKey, ShortID: r.ShortID, Fingerprint: fingerprint,
+				SpiderX: r.SpiderX,
 			},
 		}
 		// The Vision flow only runs over TCP+REALITY (ADR-019):
@@ -318,6 +319,7 @@ func (s *Server) buildDesiredConfigForInbound(ctx context.Context, inboundID int
 			Reality: xrayconf.RealityParams{
 				Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
 				PublicKey: r.PublicKey, ShortID: r.ShortID, Fingerprint: fingerprint,
+				SpiderX: r.SpiderX,
 			},
 		})
 		if err != nil {

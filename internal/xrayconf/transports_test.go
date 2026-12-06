@@ -372,7 +372,7 @@ func TestBuildSimpleTransports(t *testing.T) {
 	_ = settings
 
 	// VLESS + gRPC + REALITY: default service name when blank.
-	_, stream, err = BuildSimpleVLESSGRPC("www.example.com", "chrome", keys, "a1b2c3d4", "")
+	_, stream, err = BuildSimpleVLESSGRPC("www.example.com", "chrome", keys, "a1b2c3d4", "", "")
 	if err != nil {
 		t.Fatalf("BuildSimpleVLESSGRPC: %v", err)
 	}
@@ -392,7 +392,7 @@ func TestBuildSimpleTransports(t *testing.T) {
 
 	// VLESS + XHTTP + REALITY and + TLS: defaults apply.
 	for _, security := range []string{"reality", "tls"} {
-		_, stream, err = BuildSimpleVLESSXHTTP(security, "www.example.com", "chrome", keys, "a1b2c3d4", "", "", "")
+		_, stream, err = BuildSimpleVLESSXHTTP(security, "www.example.com", "chrome", keys, "a1b2c3d4", "", "", "", "")
 		if err != nil {
 			t.Fatalf("BuildSimpleVLESSXHTTP(%s): %v", security, err)
 		}
@@ -413,7 +413,7 @@ func TestBuildSimpleTransports(t *testing.T) {
 	}
 
 	// Trojan + gRPC + REALITY.
-	_, stream, err = BuildSimpleTrojanGRPC("www.example.com", "chrome", keys, "a1b2c3d4", "trojan-grpc")
+	_, stream, err = BuildSimpleTrojanGRPC("www.example.com", "chrome", keys, "a1b2c3d4", "trojan-grpc", "")
 	if err != nil {
 		t.Fatalf("BuildSimpleTrojanGRPC: %v", err)
 	}

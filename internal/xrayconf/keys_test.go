@@ -118,7 +118,7 @@ func TestBuildSimpleInbound(t *testing.T) {
 		PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 		PublicKey:  "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg",
 	}
-	settings, stream, err := BuildSimpleInbound(443, "www.microsoft.com", "", keys, "a1b2c3d4")
+	settings, stream, err := BuildSimpleInbound(443, "www.microsoft.com", "", keys, "a1b2c3d4", "")
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestBuildSimpleInbound(t *testing.T) {
 		}
 	}
 	// A bare host dest gets :443; an explicit port is kept.
-	_, stream2, err := BuildSimpleInbound(8443, "dl.google.com:8443", "firefox", keys, "00112233")
+	_, stream2, err := BuildSimpleInbound(8443, "dl.google.com:8443", "firefox", keys, "00112233", "")
 	if err != nil {
 		t.Fatalf("build with explicit port: %v", err)
 	}
@@ -162,7 +162,7 @@ func TestBuildSimpleInbound(t *testing.T) {
 		{443, "www.microsoft.com", "", keys, ""},
 	}
 	for i, b := range bad {
-		if _, _, err := BuildSimpleInbound(b.port, b.dest, b.fp, b.keys, b.shortID); err == nil {
+		if _, _, err := BuildSimpleInbound(b.port, b.dest, b.fp, b.keys, b.shortID, ""); err == nil {
 			t.Errorf("case %d: expected error", i)
 		}
 	}

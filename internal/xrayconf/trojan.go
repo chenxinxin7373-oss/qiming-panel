@@ -68,9 +68,10 @@ func BuildSimpleTrojanTLS() (settings, stream json.RawMessage, err error) {
 // VLESS + REALITY template (same REALITY keypair, dest, fingerprint),
 // only the settings differ: Trojan has no "decryption" field, just an
 // empty clients list — membership is merged from the clients table at
-// apply time, exactly like VLESS.
-func BuildSimpleTrojan(port int, dest, fingerprint string, keys RealityKeypair, shortID string) (settings, stream json.RawMessage, err error) {
-	_, stream, err = BuildSimpleInbound(port, dest, fingerprint, keys, shortID)
+// apply time, exactly like VLESS. spiderX is the optional REALITY
+// spider path (ADR-023, "" = unset).
+func BuildSimpleTrojan(port int, dest, fingerprint string, keys RealityKeypair, shortID, spiderX string) (settings, stream json.RawMessage, err error) {
+	_, stream, err = BuildSimpleInbound(port, dest, fingerprint, keys, shortID, spiderX)
 	if err != nil {
 		return nil, nil, err
 	}

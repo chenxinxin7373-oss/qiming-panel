@@ -144,6 +144,9 @@ type inboundStreamJSON struct {
 		PublicKey   string   `json:"publicKey"`
 		ShortID     string   `json:"shortId"`
 		Fingerprint string   `json:"fingerprint"`
+		// SpiderX is the optional REALITY spider path
+		// (realitySettings.spiderX, ADR-023); "" = unset.
+		SpiderX string `json:"spiderX"`
 	} `json:"realitySettings"`
 	// WS is the WebSocket transport block (VMess + WS, ADR-014 §2;
 	// VLESS + WS + TLS, ADR-019). Host is the top-level wsSettings
@@ -537,6 +540,9 @@ func validateTrojanInbound(port int, settingsRaw, streamRaw json.RawMessage, tls
 	if r.ShortID == "" {
 		return fmt.Errorf("stream_settings.realitySettings.shortId is required (xray requires a non-empty shortIds list)")
 	}
+	if err := xrayconf.ValidateSpiderX(r.SpiderX); err != nil {
+		return fmt.Errorf("stream_settings.realitySettings.spiderX: %w", err)
+	}
 	fingerprint := r.Fingerprint
 	if fingerprint == "" {
 		fingerprint = "chrome"
@@ -548,6 +554,7 @@ func validateTrojanInbound(port int, settingsRaw, streamRaw json.RawMessage, tls
 		Reality: xrayconf.RealityParams{
 			Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
 			PublicKey: r.PublicKey, ShortID: r.ShortID, Fingerprint: fingerprint,
+			SpiderX: r.SpiderX,
 		},
 	})
 	if err != nil {
@@ -729,6 +736,9 @@ func validateVLESSInbound(port int, settingsRaw, streamRaw json.RawMessage, tlsD
 		if r.ShortID == "" {
 			return fmt.Errorf("stream_settings.realitySettings.shortId is required (xray requires a non-empty shortIds list)")
 		}
+		if err := xrayconf.ValidateSpiderX(r.SpiderX); err != nil {
+			return fmt.Errorf("stream_settings.realitySettings.spiderX: %w", err)
+		}
 		fingerprint := r.Fingerprint
 		if fingerprint == "" {
 			fingerprint = "chrome"
@@ -736,6 +746,7 @@ func validateVLESSInbound(port int, settingsRaw, streamRaw json.RawMessage, tlsD
 		spec.Reality = xrayconf.RealityParams{
 			Dest: r.Dest, ServerNames: r.ServerNames, PrivateKey: r.PrivateKey,
 			PublicKey: r.PublicKey, ShortID: r.ShortID, Fingerprint: fingerprint,
+			SpiderX: r.SpiderX,
 		}
 	}
 	cfg, err := xrayconf.GenerateVLESSStream(spec)
@@ -1152,10 +1163,22 @@ func (s *Server) createInboundPersist(r *http.Request, serverID int64, protocol 
 	if name == "" {
 		name = fmt.Sprintf("启明-%d", port)
 	}
+	// Sort <= 0 means "append at the end" (migration 018, ADR-023):
+	// the expert form's sort field defaults to 0, and simple /
+	// clone / move pass 0 — none of them means "first". An explicit
+	// positive sort is honoured as given.
+	if sort <= 0 {
+		next, err := s.Store.NextInboundSort(ctx, serverID)
+		if err != nil {
+			return nil, nil, http.StatusInternalServerError, fmt.Errorf("internal error")
+		}
+		sort = next
+	}
 	in := &core.Inbound{
 		ServerID: serverID, Protocol: protocol, Port: port,
 		Settings: string(settingsRaw), StreamSettings: string(streamRaw),
 		ConfigVersion: 1, SyncStatus: "pending", Enabled: true, Group: group,
+		Sort: sort,
 	}
 	// The inbound is the node's single source of truth (doc §4): the
 	// node is auto-synced at creation. There is no create-node API.

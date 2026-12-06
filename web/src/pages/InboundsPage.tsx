@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api, ApiError, AuthError } from '../api'
 import { fmtBytes } from '../lib'
-import type { Inbound, InboundLink, InboundPing, Node, PortCheckResult, ProbeResult, RealityKeypair, Server } from '../types'
+import type { Inbound, InboundLink, InboundPing, Node, PortCheckResult, ProbeResult, RealityKeypair, Server, SuggestPortResult } from '../types'
 import { ErrorBox, Loading, errText } from '../ui'
 
 const DEFAULT_SETTINGS = `{
@@ -64,6 +64,9 @@ interface SimpleForm {
   privateKey: string
   publicKey: string
   shortId: string
+  // spiderX (ADR-023): the optional REALITY spider path, e.g. "/".
+  // "" = unset. Only the REALITY combinations send it.
+  spiderX: string
   ssMethod: string
   ssPassword: string // SS2022 server key, preserved across edits (not shown)
   trojanSecurity: 'reality' | 'tls' // trojan only: REALITY (default) or TLS (panel-domain cert)
@@ -93,6 +96,7 @@ const emptySimpleForm: SimpleForm = {
   privateKey: '',
   publicKey: '',
   shortId: '',
+  spiderX: '',
   ssMethod: '2022-blake3-aes-256-gcm',
   ssPassword: '',
   trojanSecurity: 'reality',
@@ -248,6 +252,7 @@ function buildSimpleStream(f: SimpleForm): string {
       publicKey: string
       shortId: string
       fingerprint: string
+      spiderX?: string
     }
     grpcSettings?: { serviceName: string }
     xhttpSettings?: { path: string; mode: string; host?: string }
@@ -263,6 +268,10 @@ function buildSimpleStream(f: SimpleForm): string {
       fingerprint: f.fingerprint,
     },
   }
+  // spiderX (ADR-023): only when set — an empty value must not
+  // appear in the stored stream, so an unset spiderX keeps the
+  // inbound byte-identical to before.
+  if (f.spiderX.trim()) stream.realitySettings.spiderX = f.spiderX.trim()
   if (f.transport === 'grpc') {
     stream.grpcSettings = { serviceName: f.grpcServiceName.trim() || 'grpc' }
   }
@@ -323,6 +332,7 @@ function parseSimpleInbound(ib: Inbound, nodeName: string): SimpleForm | null {
         publicKey?: string
         shortId?: string
         fingerprint?: string
+        spiderX?: string
       }
       wsSettings?: {
         path?: string
@@ -435,6 +445,7 @@ function parseSimpleInbound(ib: Inbound, nodeName: string): SimpleForm | null {
         privateKey: r.privateKey,
         publicKey: r.publicKey,
         shortId: r.shortId,
+        spiderX: r.spiderX ?? '',
       }
     }
     if (stream?.network === 'xhttp' && ib.protocol === 'vless') {
@@ -474,6 +485,7 @@ function parseSimpleInbound(ib: Inbound, nodeName: string): SimpleForm | null {
         privateKey: r.privateKey,
         publicKey: r.publicKey,
         shortId: r.shortId,
+        spiderX: r.spiderX ?? '',
       }
     }
     if (stream?.network !== 'tcp') return null
@@ -494,6 +506,7 @@ function parseSimpleInbound(ib: Inbound, nodeName: string): SimpleForm | null {
       privateKey: r.privateKey,
       publicKey: r.publicKey,
       shortId: r.shortId,
+      spiderX: r.spiderX ?? '',
     }
   } catch {
     return null
@@ -603,6 +616,7 @@ function validateForm(f: InboundForm): string | null {
       privateKey?: string
       publicKey?: string
       shortId?: string
+      spiderX?: string
     }
     wsSettings?: {
       path?: string
@@ -712,6 +726,7 @@ function validateForm(f: InboundForm): string | null {
   if (!r.privateKey || r.privateKey.includes('请填入')) return 'realitySettings.privateKey 必填，请用 `xray x25519` 生成密钥对'
   if (!r.publicKey || r.publicKey.includes('请填入')) return 'realitySettings.publicKey 必填，请用 `xray x25519` 生成密钥对'
   if (!r.shortId) return 'realitySettings.shortId 必填（Xray 要求非空 shortIds，如 "a1b2c3d4"，8 位十六进制）'
+  if (r.spiderX && !r.spiderX.startsWith('/')) return 'realitySettings.spiderX 必须是 / 开头的路径（如 /），留空则不设置'
   return null
 }
 
@@ -742,6 +757,11 @@ function SimpleInboundFields(props: {
   portCheck: PortCheckResult | null
   onPortBlur: () => void
   onUseSuggestedPort: () => void
+  // randomPort is the auto-fetched random free port (ADR-023,
+  // create form only): when the field still shows it, the hint
+  // says so; any manual edit clears it (parent's onPortEdit).
+  randomPort?: number | null
+  onPortEdit?: () => void
   probeResults: Record<string, ProbeResult>
   probing: boolean
   onProbeDest: () => void
@@ -871,10 +891,16 @@ function SimpleInboundFields(props: {
           min={1}
           max={65535}
           value={f.port}
-          onChange={(e) => setF({ ...f, port: e.target.value })}
+          onChange={(e) => {
+            setF({ ...f, port: e.target.value })
+            props.onPortEdit?.()
+          }}
           onBlur={props.onPortBlur}
           required
         />
+        {props.randomPort !== null && props.randomPort !== undefined && Number(f.port) === props.randomPort && (
+          <small>随机空闲端口（新建默认），可改回 443 或任意端口。</small>
+        )}
         {props.portCheck && Number(f.port) === props.portCheck.port && props.portCheck.in_use && (
           <small style={{ color: '#b45309' }}>
             端口 {props.portCheck.port} {props.portCheck.reason || '已被该服务器上的另一个入站占用'}。
@@ -1040,6 +1066,14 @@ function SimpleInboundFields(props: {
         <span>Short ID</span>
         <input value={f.shortId} readOnly placeholder="正在生成…" />
       </label>
+      <label className="field">
+        <span>SpiderX 路径（可选）</span>
+        <input value={f.spiderX} onChange={(e) => setF({ ...f, spiderX: e.target.value })} placeholder="留空则不设置，如 /" />
+        <small>
+          REALITY 伪装路径：握手时假装爬取的路径。留空不设置；填了须以 / 开头。订阅里只有新版 Mihomo（Clash）和
+          vless:// / trojan:// 链接带这个值；SingBox 没有对应字段，会忽略它——节点照样能连，只是不发 spider 路径。
+        </small>
+      </label>
       <div className="row">
         <button type="button" className="btn btn-ghost btn-sm" onClick={props.onRegenKeys} disabled={props.keysLoading}>
           {props.keysLoading ? '生成中…' : '重新生成密钥'}
@@ -1096,6 +1130,17 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
   const [probing, setProbing] = useState(false)
   const [pings, setPings] = useState<Record<number, InboundPing>>({})
   const [copiedId, setCopiedId] = useState<number | null>(null)
+  // Random-port default (ADR-023): the port suggest-port returned
+  // when the simple create form opened; shown as a hint while the
+  // field still holds it, cleared by any manual edit or submit.
+  const [randomPort, setRandomPort] = useState<number | null>(null)
+  // Drag-to-reorder (ADR-023): the dragged row + the row it would
+  // land before (null = the end). Only with the "all groups"
+  // filter — a filtered list is a subset, and persisting a subset
+  // order would corrupt the rest.
+  const [dragId, setDragId] = useState<number | null>(null)
+  const [dropIndex, setDropIndex] = useState<number | null>(null)
+  const [reordering, setReordering] = useState(false)
   // Cross-server clone / move (ADR-017): the inbound + kind being
   // moved/copied, and the target server picked in the inline panel.
   // The panel only offers other servers — same-server clone is the
@@ -1221,6 +1266,12 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
     // First open in simple mode: generate a keypair so the form shows
     // the public key immediately; the user can regenerate before submit.
     if (!showCreate && mode === 'simple' && !simpleForm.privateKey) void genKeys('create')
+    // Same moment, same condition: fetch one random free port as the
+    // default (ADR-023). Only for a pristine form — a port the user
+    // already typed is never overwritten.
+    if (!showCreate && mode === 'simple' && !simpleForm.privateKey && simpleForm.port === '443') {
+      void fetchRandomPort(serverId)
+    }
   }
 
   function switchMode(m: 'simple' | 'expert') {
@@ -1228,6 +1279,27 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
     setFormErr('')
     setPortCheck(null)
     if (m === 'simple' && !simpleForm.privateKey) void genKeys('create')
+    if (m === 'simple' && !simpleForm.privateKey && simpleForm.port === '443') {
+      void fetchRandomPort(serverId)
+    }
+  }
+
+  // fetchRandomPort asks the server for one random free port
+  // (GET /inbounds/suggest-port) and puts it in the simple form —
+  // but only if the field is still the untouched 443 default, so a
+  // slow response can never clobber a port the user typed meanwhile.
+  // A failed fetch is silent: 443 stays, exactly as before.
+  async function fetchRandomPort(server: number | null) {
+    if (server === null) return
+    try {
+      const res = await api.get<SuggestPortResult>(`/api/v1/admin/inbounds/suggest-port?server_id=${server}`)
+      setSimpleForm((f) => (f.port === '443' ? { ...f, port: String(res.port) } : f))
+      // The hint only shows while the field still holds this port,
+      // so a value that lost the race to a manual edit is harmless.
+      setRandomPort(res.port)
+    } catch {
+      // Keep 443 — the port-check on blur still catches conflicts.
+    }
   }
 
   async function checkPort(port: string, server: number | null) {
@@ -1389,10 +1461,17 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         body.public_key = simpleForm.publicKey
         body.short_id = simpleForm.shortId
       }
+      // spiderX (ADR-023): only the REALITY combinations send it;
+      // the TLS / SS / VMess / Hysteria2 branches above never set
+      // it, and the server ignores it outside REALITY anyway.
+      if (simpleIsReality(simpleForm) && simpleForm.spiderX.trim()) {
+        body.spider_x = simpleForm.spiderX.trim()
+      }
       await api.post<{ inbound: Inbound }>('/api/v1/admin/inbounds/simple', body)
       setShowCreate(false)
       setSimpleForm(emptySimpleForm)
       setPortCheck(null)
+      setRandomPort(null)
       setNotice('入站已创建，正在自动下发（本机约 1 秒内，远端由 Agent 下发），状态会自动刷新，无需手动跑命令。')
       await load()
     } catch (err) {
@@ -1483,6 +1562,31 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
       setEditErr(errText(err))
     } finally {
       setSaving(false)
+    }
+  }
+
+  // Drag-to-reorder (ADR-023): persist the new order, then render
+  // the server's answer — the source of truth, not the optimistic
+  // local order. A failed persist reloads the list, so the rows can
+  // never show an order the server did not store.
+  async function reorderInbounds(newOrder: Inbound[]) {
+    if (serverId === null || reordering) return
+    setReordering(true)
+    setDragId(null)
+    setDropIndex(null)
+    try {
+      const res = await api.post<{ inbounds: Inbound[] }>('/api/v1/admin/inbounds/reorder', {
+        server_id: serverId,
+        ids: newOrder.map((ib) => ib.id),
+      })
+      setInbounds(res.inbounds)
+      setNotice('顺序已保存：列表、订阅和下发配置都按新顺序。')
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setErr(errText(e))
+      await load()
+    } finally {
+      setReordering(false)
     }
   }
 
@@ -1705,6 +1809,9 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         下发失败时状态显示「下发失败」并给出原因，可点「重试下发」手动再试一次。
         入站没有有效用户时下发空配置，状态显示「无有效用户，已停服」——这是正常停服，
         不是失败；重新开通用户后自动恢复服务。
+        {groupFilter === 'all'
+          ? '拖动每行左侧的 ⋮⋮ 可以调整顺序，松开即保存；顺序同时决定订阅里节点的排列和下发配置里入站的顺序。'
+          : '按分组筛选时不可拖动排序：切回「全部分组」再拖。'}
       </p>
 
       {crossOp && (
@@ -1798,6 +1905,8 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
                   setPortCheck(null)
                 }
               }}
+              randomPort={randomPort}
+              onPortEdit={() => setRandomPort(null)}
               probeResults={probeResults}
               probing={probing}
               onProbeDest={() => void probeHosts([simpleDestHost(simpleForm)], 'create')}
@@ -1867,6 +1976,7 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
         <table className="table">
           <thead>
             <tr>
+              <th title="拖动调整顺序">⋮⋮</th>
               <th>节点 / 端口</th>
               <th>协议</th>
               <th>分组</th>
@@ -1880,12 +1990,65 @@ export default function InboundsPage({ onAuthError }: { onAuthError: () => void 
             </tr>
           </thead>
           <tbody>
-            {visibleInbounds.map((ib) => {
+            {visibleInbounds.map((ib, index) => {
               const ns = nodes[ib.id] ?? []
               const n = ns[0]
               const ping = pings[ib.id]
+              // HTML5 drag-and-drop, no library (ADR-023): the grip
+              // cell is the handle — dragging a row by its buttons
+              // would fight with clicking them. Dragging is off
+              // while a group filter is on (a filtered list is a
+              // subset; persisting a subset order would corrupt the
+              // rest) and while a reorder is in flight.
+              const draggable = groupFilter === 'all' && !reordering
               return (
-                <tr key={ib.id}>
+                <tr
+                  key={ib.id}
+                  draggable={draggable}
+                  onDragStart={(e) => {
+                    if (!draggable) return
+                    e.dataTransfer.effectAllowed = 'move'
+                    e.dataTransfer.setData('text/plain', String(ib.id))
+                    setDragId(ib.id)
+                  }}
+                  onDragOver={(e) => {
+                    if (dragId === null || dragId === ib.id) return
+                    e.preventDefault()
+                    e.dataTransfer.dropEffect = 'move'
+                    if (dropIndex !== index) setDropIndex(index)
+                  }}
+                  onDragLeave={() => {
+                    if (dropIndex === index) setDropIndex(null)
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault()
+                    if (dragId === null || dragId === ib.id) return
+                    const next = visibleInbounds.filter((x) => x.id !== dragId)
+                    // Dropping on a row takes that row's place
+                    // (the row shifts by one); dropping past the
+                    // last row (dropIndex null after dragLeave)
+                    // appends at the end.
+                    const at = dropIndex === null ? next.length : Math.min(dropIndex, next.length)
+                    const dragged = visibleInbounds.find((x) => x.id === dragId)
+                    if (!dragged) return
+                    next.splice(at, 0, dragged)
+                    void reorderInbounds(next)
+                  }}
+                  onDragEnd={() => {
+                    setDragId(null)
+                    setDropIndex(null)
+                  }}
+                  style={
+                    dragId === ib.id
+                      ? { opacity: 0.5 }
+                      : dropIndex === index && dragId !== null
+                        ? { outline: '2px solid var(--hatch-widget-accent, #2563eb)', outlineOffset: -2 }
+                        : undefined
+                  }
+                >
+                  <td title={draggable ? '拖动调整顺序' : groupFilter === 'all' ? '' : '按分组筛选时不可拖动排序'} style={{ cursor: draggable ? 'grab' : undefined, userSelect: 'none' }}>
+                    ⋮⋮
+                  </td>
                   <td>
                     <strong>{n?.name ?? `启明-${ib.port}`}</strong>
                     <br />
