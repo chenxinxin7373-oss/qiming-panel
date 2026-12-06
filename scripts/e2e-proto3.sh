@@ -5,7 +5,7 @@
 #      VMess TCP+TLS / Trojan gRPC+REALITY / SOCKS5 入站 → 自动下发
 #      synced → 期望配置 xray -test → 面板生成的入站 JSON 原样拼成
 #      测试服务端 → 真实 Xray 客户端对每种组合握手（各取回一次真实页面）
-#      → 订阅五种格式都含新组合节点（SingBox 省略 XHTTP 节点，见下）
+#      → 订阅十种格式都含新组合节点（SingBox 省略 XHTTP 节点，见下）
 # 用法：./scripts/e2e-proto3.sh
 # 临时端口：面板 HTTPS :443（ACME 模式无明文监听）/ ACME http-01 :80 / Pebble :14000
 #          / 入站 24460 (vless ws+tls) + 24461 (vless grpc) + 24462 (vless xhttp+reality)
@@ -546,10 +546,10 @@ print("socks5 client config built (alice + granted password)")
 EOF
 handshake "SOCKS5" 11116 SOCKS5_CLI_PID "$E2E/socks5-client-xray.json" "$E2E/socks5-client.log"
 
-step "18. 订阅五种格式都含新组合节点（SingBox 省略 XHTTP，见文件头）"
+step "18. 订阅十种格式都含新组合节点（SingBox 省略 XHTTP，见文件头）"
 TOKEN=$(curl -kfsS -b "$E2E/cookies.txt" -X POST "$BASE/api/v1/admin/users/2/subscriptions" \
   -H 'Content-Type: application/json' -d '{}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
-for fmt in clash singbox links surge loon; do
+for fmt in clash singbox links surge loon shadowrocket stash qx surfboard egern; do
   curl -kfsS "$BASE/sub/$TOKEN?client=$fmt" -o "$E2E/sub-$fmt.txt"
 done
 grep -q "network: ws" "$E2E/sub-clash.txt" || fail "clash subscription lacks the vless ws node"
@@ -587,6 +587,41 @@ grep -q "transport=xhttp" "$E2E/sub-loon.txt" || fail "loon subscription lacks a
 grep -q 'grpc-service-name="trojan-grpc"' "$E2E/sub-loon.txt" || fail "loon subscription lacks the trojan grpc service name"
 grep -q "over-tls=true" "$E2E/sub-loon.txt" || fail "loon subscription lacks a tls node"
 grep -q "^启明-.* = socks5," "$E2E/sub-loon.txt" || fail "loon subscription lacks the socks5 node"
+# New formats (ADR-020): Shadowrocket is the base64 link list
+# (decode it first); Stash is full Mihomo YAML; QX renders only
+# the WS+TLS VLESS node and SOCKS5 (REALITY/gRPC/XHTTP omitted);
+# Surfboard renders all seven and omits Trojan+gRPC; Egern renders
+# WS+TLS/gRPC/TLS and omits both XHTTP nodes and Trojan+gRPC.
+python3 - "$E2E/sub-shadowrocket.txt" <<'EOF'
+import base64, sys
+links = base64.b64decode(open(sys.argv[1]).read()).decode()
+for needle in ("type=ws", "type=grpc", "type=xhttp", "serviceName=trojan-grpc", "socks://"):
+    assert needle in links, needle
+print("shadowrocket subscription decodes to ws + grpc + xhttp + trojan-grpc + socks links")
+EOF
+grep -q "network: ws" "$E2E/sub-stash.txt" || fail "stash subscription lacks the vless ws node"
+grep -q "network: grpc" "$E2E/sub-stash.txt" || fail "stash subscription lacks a grpc node"
+grep -q "network: xhttp" "$E2E/sub-stash.txt" || fail "stash subscription lacks an xhttp node"
+grep -q "grpc-service-name: trojan-grpc" "$E2E/sub-stash.txt" || fail "stash subscription lacks the trojan grpc service name"
+grep -q "type: socks5" "$E2E/sub-stash.txt" || fail "stash subscription lacks the socks5 node"
+grep -q "proxy-groups:" "$E2E/sub-stash.txt" || fail "stash subscription lacks proxy-groups"
+grep -q "^vless=" "$E2E/sub-qx.txt" || fail "qx subscription lacks the vless ws-tls node"
+grep -q "obfs=wss" "$E2E/sub-qx.txt" || fail "qx subscription lacks the wss transport"
+grep -q "^socks5=" "$E2E/sub-qx.txt" || fail "qx subscription lacks the socks5 node"
+grep -q "(vless): omitted" "$E2E/sub-qx.txt" || fail "qx subscription lacks the vless omission comment"
+grep -q "(trojan): omitted" "$E2E/sub-qx.txt" || fail "qx subscription lacks the trojan omission comment"
+grep -q "ws=true" "$E2E/sub-surfboard.txt" || fail "surfboard subscription lacks a ws node"
+grep -q "grpc=true" "$E2E/sub-surfboard.txt" || fail "surfboard subscription lacks a grpc node"
+grep -q "xhttp=true" "$E2E/sub-surfboard.txt" || fail "surfboard subscription lacks an xhttp node"
+grep -q "xhttp-mode=stream-one" "$E2E/sub-surfboard.txt" || fail "surfboard subscription lacks the xhttp mode"
+grep -q "socks5," "$E2E/sub-surfboard.txt" || fail "surfboard subscription lacks the socks5 node"
+grep -q "(trojan): omitted" "$E2E/sub-surfboard.txt" || fail "surfboard subscription lacks the trojan-grpc omission comment"
+grep -q "  - vless:" "$E2E/sub-egern.txt" || fail "egern subscription lacks vless nodes"
+grep -q "wss:" "$E2E/sub-egern.txt" || fail "egern subscription lacks the wss transport"
+grep -q "grpc:" "$E2E/sub-egern.txt" || fail "egern subscription lacks the grpc transport"
+grep -q "  - socks5:" "$E2E/sub-egern.txt" || fail "egern subscription lacks the socks5 node"
+grep -q "(vless): omitted" "$E2E/sub-egern.txt" || fail "egern subscription lacks the xhttp omission comment"
+grep -q "(trojan): omitted" "$E2E/sub-egern.txt" || fail "egern subscription lacks the trojan-grpc omission comment"
 # The vmess:// link must decode to the TLS shape (tls=tls, sni=panel domain).
 python3 - "$E2E/sub-links.txt" <<'EOF'
 import base64, json, sys
@@ -601,7 +636,7 @@ raw = base64.urlsafe_b64decode(socks[len("socks://"):].split("#")[0] + "==")
 assert raw.startswith(b"alice:") and raw.endswith(b":24466"), raw
 print("socks link decodes to alice + password @ <dial address>:24466")
 EOF
-echo "subscriptions ok: clash + singbox + links + surge + loon all render the new combinations; singbox omits xhttp (pinned), surge omits trojan-grpc with a comment"
+echo "subscriptions ok: clash + singbox + links + surge + loon + shadowrocket + stash + qx + surfboard + egern all render the new combinations; singbox omits xhttp (pinned), surge omits trojan-grpc with a comment, qx omits reality/grpc/xhttp, egern omits xhttp + trojan-grpc"
 
 step "19. 续期检查：新证书未到期，续期接口返回 not due（不真的重签）"
 curl -kfsS -b "$E2E/cookies.txt" -X POST "$BASE/api/v1/admin/cert/renew" \
@@ -614,4 +649,4 @@ print("renew check OK:", d["reason"])'
 echo "(live forced renewal is not possible on a fresh cert — the re-issue path itself is covered by TestHandleCertChangedMarksTLSInboundPending)"
 
 echo
-echo "E2E-PROTO3 OK: VLESS WS+TLS / gRPC+REALITY / XHTTP+REALITY / XHTTP+TLS、VMess TCP+TLS、Trojan gRPC+REALITY、SOCKS5 七种组合真实握手全部通过，订阅五种格式全通过"
+echo "E2E-PROTO3 OK: VLESS WS+TLS / gRPC+REALITY / XHTTP+REALITY / XHTTP+TLS、VMess TCP+TLS、Trojan gRPC+REALITY、SOCKS5 七种组合真实握手全部通过，订阅十种格式全通过"

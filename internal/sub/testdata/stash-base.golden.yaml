@@ -1,0 +1,44 @@
+# Qiming subscription — Stash format (see docs/adr/ADR-020.md)
+proxies:
+  - name: 启明-香港-01
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    udp: true
+    tls: true
+    servername: www.example.com
+    reality-opts:
+      public-key: AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd
+      short-id: a1b2c3d4
+      support-x25519mlkem768: true
+    client-fingerprint: chrome
+    flow: xtls-rprx-vision
+    network: tcp
+  - name: 启明-香港-02
+    type: trojan
+    server: example.com
+    port: 8443
+    password: TestTrojanPassword22
+    udp: true
+    sni: www.example.com
+    reality-opts:
+      public-key: AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd
+      short-id: a1b2c3d4
+      support-x25519mlkem768: true
+    client-fingerprint: chrome
+    network: tcp
+  - name: 启明-香港-03
+    type: ss
+    server: example.com
+    port: 8388
+    cipher: 2022-blake3-aes-256-gcm
+    password: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+    udp: true
+proxy-groups:
+  - name: Qiming
+    type: select
+    proxies:
+      - 启明-香港-01
+      - 启明-香港-02
+      - 启明-香港-03

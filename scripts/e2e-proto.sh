@@ -295,10 +295,10 @@ if fetch_via 11103 3 2>/dev/null; then fail "post-check: fetch succeeded after k
 echo "post-check ok: ss client killed, fetch fails"
 unset SS_CLI_PID
 
-step "13. 订阅三种格式都含 Trojan 与 SS 节点"
+step "13. 订阅八种格式都含 Trojan 与 SS 节点"
 TOKEN=$(curl -fsS -b "$E2E/cookies.txt" -X POST "$BASE/api/v1/admin/users/2/subscriptions" \
   -H 'Content-Type: application/json' -d '{}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
-for fmt in clash singbox links; do
+for fmt in clash singbox links shadowrocket stash qx surfboard egern; do
   curl -fsS "$BASE/sub/$TOKEN?client=$fmt" -o "$E2E/sub-$fmt.txt"
 done
 grep -q "support-x25519mlkem768" "$E2E/sub-clash.txt" || fail "clash subscription lacks support-x25519mlkem768"
@@ -308,6 +308,37 @@ grep -q '"type": "trojan"' "$E2E/sub-singbox.txt" || fail "singbox subscription 
 grep -q '"type": "shadowsocks"' "$E2E/sub-singbox.txt" || fail "singbox subscription lacks shadowsocks outbound"
 grep -q "^trojan://" "$E2E/sub-links.txt" || fail "links subscription lacks trojan:// link"
 grep -q "^ss://" "$E2E/sub-links.txt" || fail "links subscription lacks ss:// link"
+# New formats (ADR-020): Shadowrocket is the base64 link list
+# (decode it first); Stash is full Mihomo YAML; QX omits
+# Trojan+REALITY but renders SS; Surfboard omits Trojan+REALITY
+# but renders SS; Egern renders both in its native YAML.
+python3 - "$E2E/sub-shadowrocket.txt" <<'EOF'
+import base64, sys
+links = base64.b64decode(open(sys.argv[1]).read()).decode()
+assert "trojan://" in links, links
+assert "ss://" in links, links
+print("shadowrocket subscription decodes to trojan:// + ss:// links")
+EOF
+grep -q "type: trojan" "$E2E/sub-stash.txt" || fail "stash subscription lacks trojan node"
+grep -q "type: ss" "$E2E/sub-stash.txt" || fail "stash subscription lacks ss node"
+grep -q "proxy-groups:" "$E2E/sub-stash.txt" || fail "stash subscription lacks proxy-groups"
+grep -q "shadowsocks=" "$E2E/sub-qx.txt" || fail "qx subscription lacks the ss node"
+grep -q "(trojan): omitted" "$E2E/sub-qx.txt" || fail "qx subscription lacks the trojan omission comment"
+grep -q "static=Qiming," "$E2E/sub-qx.txt" || fail "qx subscription lacks the Qiming policy"
+grep -q " = ss," "$E2E/sub-surfboard.txt" || fail "surfboard subscription lacks the ss node"
+grep -q "(trojan): omitted" "$E2E/sub-surfboard.txt" || fail "surfboard subscription lacks the trojan omission comment"
+grep -q "  - trojan:" "$E2E/sub-egern.txt" || fail "egern subscription lacks the trojan node"
+grep -q "  - shadowsocks:" "$E2E/sub-egern.txt" || fail "egern subscription lacks the ss node"
+grep -q "type: trojan" "$E2E/sub-stash.txt" || fail "stash subscription lacks trojan node"
+grep -q "type: ss" "$E2E/sub-stash.txt" || fail "stash subscription lacks ss node"
+grep -q "proxy-groups:" "$E2E/sub-stash.txt" || fail "stash subscription lacks proxy-groups"
+grep -q "shadowsocks=" "$E2E/sub-qx.txt" || fail "qx subscription lacks the ss node"
+grep -q "(trojan): omitted" "$E2E/sub-qx.txt" || fail "qx subscription lacks the trojan omission comment"
+grep -q "static=Qiming," "$E2E/sub-qx.txt" || fail "qx subscription lacks the Qiming policy"
+grep -q " = ss," "$E2E/sub-surfboard.txt" || fail "surfboard subscription lacks the ss node"
+grep -q "(trojan): omitted" "$E2E/sub-surfboard.txt" || fail "surfboard subscription lacks the trojan omission comment"
+grep -q "  - trojan:" "$E2E/sub-egern.txt" || fail "egern subscription lacks the trojan node"
+grep -q "  - shadowsocks:" "$E2E/sub-egern.txt" || fail "egern subscription lacks the ss node"
 # The ss:// link must carry the combined serverKey:userKey the
 # handshake used — decode it and compare with the desired config.
 python3 - "$E2E/sub-links.txt" "$E2E/ss-desired-raw.json" <<'EOF'
@@ -321,7 +352,7 @@ want = "%s:%s:%s@127.0.0.1:24447" % (d["method"], d["password"], d["clients"][0]
 assert raw == want, (raw, want)
 print("ss link password is serverKey:userKey, matching desired config")
 EOF
-echo "subscriptions ok: clash + singbox + links all render trojan and ss"
+echo "subscriptions ok: clash + singbox + links + shadowrocket + stash + qx + surfboard + egern all render trojan and ss (qx/surfboard omit trojan+reality with a comment)"
 
 echo
 echo "E2E-PROTO OK: Trojan+REALITY 与 Shadowsocks 简易创建→下发→真实握手→订阅全通过"

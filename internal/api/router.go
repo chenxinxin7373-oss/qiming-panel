@@ -608,7 +608,7 @@ func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request) {
 
 // --- subscription ---
 
-// handleSubscription serves /sub/{token}?client=clash|singbox|links|surge|loon.
+// handleSubscription serves /sub/{token}?client=clash|singbox|links|surge|loon|shadowrocket|stash|qx|surfboard|egern.
 // Flow (doc §7): hash token -> load subscription -> load user, reject
 // expired/disabled -> enforce the token's own limits (ADR-013) ->
 // filter nodes by plan -> build intermediate model -> render. The
@@ -695,6 +695,46 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(out))
+	case "shadowrocket":
+		out, err := sub.RenderShadowrocket(nodes)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(out))
+	case "stash":
+		out, err := sub.RenderStash(nodes)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+		_, _ = w.Write([]byte(out))
+	case "qx":
+		out, err := sub.RenderQX(nodes)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(out))
+	case "surfboard":
+		out, err := sub.RenderSurfboard(nodes)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(out))
+	case "egern":
+		out, err := sub.RenderEgern(nodes)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
 		_, _ = w.Write([]byte(out))
 	default: // clash is the default
 		out, err := sub.RenderClash(nodes)

@@ -11,15 +11,20 @@ import "strings"
 // User-Agent (curl, a browser, an unknown app) gets the generic link
 // list, which every client can import one line at a time.
 //
-//   - Surge: "Surge" (Surge iOS/Mac send e.g. "Surge iOS/6.0.0").
-//   - Loon: "Loon" (e.g. "Loon/3.5.2").
-//   - Clash family: "Clash", "Mihomo", "ClashMeta", "Stash"
-//     (Stash is Clash-based; its subscription format is Clash YAML).
+//   - Shadowrocket: "Shadowrocket" (e.g. "Shadowrocket/2.0").
+//     Its subscription is the base64 URI list (ADR-020).
+//   - Stash: "Stash" (e.g. "Stash/2.0"). Stash used to map to
+//     Clash (ADR-013 §7: "its subscription format is Clash
+//     YAML"); it now has its own renderer (ADR-020) — a full
+//     Mihomo profile with proxy-groups — so it is detected
+//     separately, before the Clash family.
+//   - Quantumult X: "Quantumult" (e.g. "Quantumult X/1.0").
+//   - Surfboard: "Surfboard" (e.g. "Surfboard/1.0").
+//   - Egern: "Egern" (e.g. "Egern/2.0").
+//   - Clash family: "Clash", "Mihomo", "ClashMeta" (Stash is no
+//     longer in this row: it has its own format now).
 //   - sing-box: "sing-box", "singbox", "SFA" (sing-box for Android),
 //     "SFI" (sing-box for iOS).
-//   - Shadowrocket / Quantumult X send recognisable UAs but neither
-//     has a dedicated renderer yet; they get the generic link list,
-//     which both parse.
 func DetectClient(userAgent string) string {
 	ua := strings.ToLower(userAgent)
 	switch {
@@ -27,7 +32,17 @@ func DetectClient(userAgent string) string {
 		return "surge"
 	case strings.Contains(ua, "loon"):
 		return "loon"
-	case strings.Contains(ua, "clash"), strings.Contains(ua, "mihomo"), strings.Contains(ua, "stash"):
+	case strings.Contains(ua, "shadowrocket"):
+		return "shadowrocket"
+	case strings.Contains(ua, "stash"):
+		return "stash"
+	case strings.Contains(ua, "quantumult"):
+		return "qx"
+	case strings.Contains(ua, "surfboard"):
+		return "surfboard"
+	case strings.Contains(ua, "egern"):
+		return "egern"
+	case strings.Contains(ua, "clash"), strings.Contains(ua, "mihomo"):
 		return "clash"
 	case strings.Contains(ua, "sing-box"), strings.Contains(ua, "singbox"),
 		strings.Contains(ua, "sfa"), strings.Contains(ua, "sfi"):
@@ -43,7 +58,8 @@ func DetectClient(userAgent string) string {
 // an error); with no parameter the User-Agent decides.
 func ResolveClient(clientParam, userAgent string) string {
 	switch clientParam {
-	case "surge", "loon", "clash", "singbox", "links":
+	case "surge", "loon", "clash", "singbox", "links",
+		"shadowrocket", "stash", "qx", "surfboard", "egern":
 		return clientParam
 	case "":
 		return DetectClient(userAgent)

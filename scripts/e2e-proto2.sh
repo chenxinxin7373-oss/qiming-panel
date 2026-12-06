@@ -4,7 +4,7 @@
 #      Hysteria2 / Trojan+TLS 入站 → 自动下发 synced → 期望配置 xray -test
 #      → 面板生成的入站 JSON 原样拼成测试服务端 → 真实 Xray 客户端握手
 #      （VMess TCP、VMess WS、Trojan+TLS 各取回一次真实页面；Hysteria2 见下）
-#      → 订阅五种格式都含新协议节点
+#      → 订阅十种格式都含新协议节点
 # 用法：./scripts/e2e-proto2.sh
 # 临时端口：面板 HTTPS :443（ACME 模式无明文监听）/ ACME http-01 :80 / Pebble :14000
 #          / 入站 24450 (hysteria2) + 24451 (trojan-tls) + 24452 (vmess tcp) + 24453 (vmess ws)
@@ -469,10 +469,10 @@ fi
 kill $HY2_CLI_PID 2>/dev/null || true
 unset HY2_CLI_PID
 
-step "15. 订阅五种格式都含新协议节点"
+step "15. 订阅十种格式都含新协议节点"
 TOKEN=$(curl -kfsS -b "$E2E/cookies.txt" -X POST "$BASE/api/v1/admin/users/2/subscriptions" \
   -H 'Content-Type: application/json' -d '{}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
-for fmt in clash singbox links surge loon; do
+for fmt in clash singbox links surge loon shadowrocket stash qx surfboard egern; do
   curl -kfsS "$BASE/sub/$TOKEN?client=$fmt" -o "$E2E/sub-$fmt.txt"
 done
 grep -q "type: vmess" "$E2E/sub-clash.txt" || fail "clash subscription lacks vmess node"
@@ -492,6 +492,30 @@ grep -q "trojan," "$E2E/sub-surge.txt" || fail "surge subscription lacks trojan 
 grep -q "VMess," "$E2E/sub-loon.txt" || fail "loon subscription lacks VMess node"
 grep -q "Hysteria2," "$E2E/sub-loon.txt" || fail "loon subscription lacks Hysteria2 node"
 grep -q "Trojan," "$E2E/sub-loon.txt" || fail "loon subscription lacks Trojan node"
+# New formats (ADR-020): Shadowrocket is the base64 link list
+# (decode it first); Stash is full Mihomo YAML; QX renders VMess
+# + Trojan+TLS and omits Hysteria2; Surfboard renders all three;
+# Egern renders all three in its native YAML.
+python3 - "$E2E/sub-shadowrocket.txt" <<'EOF'
+import base64, sys
+links = base64.b64decode(open(sys.argv[1]).read()).decode()
+assert "vmess://" in links and "hysteria2://" in links and "trojan://" in links, links
+assert "tuic://" not in links, links
+print("shadowrocket subscription decodes to vmess:// + hysteria2:// + trojan:// links, no tuic")
+EOF
+grep -q "type: vmess" "$E2E/sub-stash.txt" || fail "stash subscription lacks vmess node"
+grep -q "type: hysteria2" "$E2E/sub-stash.txt" || fail "stash subscription lacks hysteria2 node"
+grep -q "type: trojan" "$E2E/sub-stash.txt" || fail "stash subscription lacks trojan node"
+grep -q "proxy-groups:" "$E2E/sub-stash.txt" || fail "stash subscription lacks proxy-groups"
+grep -q "^vmess=" "$E2E/sub-qx.txt" || fail "qx subscription lacks vmess node"
+grep -q "^trojan=" "$E2E/sub-qx.txt" || fail "qx subscription lacks trojan node"
+grep -q "(hysteria2): omitted" "$E2E/sub-qx.txt" || fail "qx subscription lacks the hysteria2 omission comment"
+grep -q "vmess," "$E2E/sub-surfboard.txt" || fail "surfboard subscription lacks vmess node"
+grep -q "hysteria2," "$E2E/sub-surfboard.txt" || fail "surfboard subscription lacks hysteria2 node"
+grep -q "trojan," "$E2E/sub-surfboard.txt" || fail "surfboard subscription lacks trojan node"
+grep -q "  - vmess:" "$E2E/sub-egern.txt" || fail "egern subscription lacks vmess node"
+grep -q "  - hysteria2:" "$E2E/sub-egern.txt" || fail "egern subscription lacks hysteria2 node"
+grep -q "  - trojan:" "$E2E/sub-egern.txt" || fail "egern subscription lacks trojan node"
 # The vmess:// link must decode to the documented JSON shape.
 python3 - "$E2E/sub-links.txt" <<'EOF'
 import base64, json, sys
@@ -504,9 +528,12 @@ assert isinstance(d["port"], str), d
 print("vmess link decodes to the documented shape (string port, aid 0, tls empty)")
 EOF
 # No TUIC node anywhere: no TUIC inbound exists, so no renderer may emit one.
+# (Shadowrocket is base64, checked decoded above; the other four new
+# formats are plain text and join this grep.)
 grep -qi "tuic" "$E2E/sub-clash.txt" "$E2E/sub-singbox.txt" "$E2E/sub-links.txt" "$E2E/sub-surge.txt" "$E2E/sub-loon.txt" \
+  "$E2E/sub-stash.txt" "$E2E/sub-qx.txt" "$E2E/sub-surfboard.txt" "$E2E/sub-egern.txt" \
   && fail "subscriptions must not contain a tuic node (no tuic inbound exists)" || true
-echo "subscriptions ok: clash + singbox + links + surge + loon all render vmess / hysteria2 / trojan-tls; no tuic node"
+echo "subscriptions ok: clash + singbox + links + surge + loon + shadowrocket + stash + qx + surfboard + egern all render vmess / hysteria2 / trojan-tls; no tuic node"
 
 step "16. 续期检查：新证书未到期，续期接口返回 not due（不真的重签）"
 curl -kfsS -b "$E2E/cookies.txt" -X POST "$BASE/api/v1/admin/cert/renew" \
@@ -519,4 +546,4 @@ print("renew check OK:", d["reason"])'
 echo "(live forced renewal is not possible on a fresh cert — the re-issue path itself is covered by TestHandleCertChangedMarksTLSInboundPending)"
 
 echo
-echo "E2E-PROTO2 OK: VMess TCP/WS + Trojan+TLS 真实握手通过，Hysteria2 配置验证到 dial 边界（沙箱 UDP 被禁，握手未验证，见步骤 14），订阅五种格式全通过"
+echo "E2E-PROTO2 OK: VMess TCP/WS + Trojan+TLS 真实握手通过，Hysteria2 配置验证到 dial 边界（沙箱 UDP 被禁，握手未验证，见步骤 14），订阅十种格式全通过"

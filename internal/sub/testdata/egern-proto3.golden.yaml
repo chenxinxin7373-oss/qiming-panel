@@ -1,0 +1,47 @@
+# Qiming subscription — Egern format (see docs/adr/ADR-020.md)
+proxies:
+  - vless:
+      name: 启明-香港-11
+      server: example.com
+      port: 24461
+      user_id: 11111111-2222-3333-4444-555555555555
+      udp_relay: true
+      transport:
+        wss:
+          path: /vless
+          headers:
+            Host: cdn.example.com
+          sni: panel.example.com
+  - vless:
+      name: 启明-香港-12
+      server: example.com
+      port: 24462
+      user_id: 11111111-2222-3333-4444-555555555555
+      udp_relay: true
+      transport:
+        grpc:
+          service_name: grpc
+          sni: www.example.com
+          reality:
+            public_key: AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd
+            short_id: a1b2c3d4
+# 启明-香港-13 (vless): omitted — Egern has no XHTTP transport (its transport docs list http1/http2/tls/wss/ws/grpc only).
+# 启明-香港-14 (vless): omitted — Egern has no XHTTP transport (its transport docs list http1/http2/tls/wss/ws/grpc only).
+  - vmess:
+      name: 启明-香港-15
+      server: example.com
+      port: 24465
+      user_id: 22222222-3333-4444-5555-666666666666
+      security: aes-128-gcm
+      udp_relay: true
+      transport:
+        tls:
+          sni: panel.example.com
+# 启明-香港-16 (trojan): omitted — Egern Trojan has no gRPC transport (only WebSocket).
+  - socks5:
+      name: 启明-香港-17
+      server: example.com
+      port: 24467
+      username: alice
+      password: TestSocksPassword22
+      udp_relay: true

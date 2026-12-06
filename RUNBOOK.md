@@ -353,8 +353,13 @@ curl -s "$BASE/sub/$TOKEN?client=clash"   # 应看到节点 启明-香港-01
 curl -s "$BASE/sub/$TOKEN?client=singbox" # SingBox JSON
 curl -s "$BASE/sub/$TOKEN?client=surge"   # Surge 配置（VLESS 各传输、VMess、Hysteria2、TUIC、Trojan+TLS、SOCKS5、SS；Trojan+REALITY 省略）
 curl -s "$BASE/sub/$TOKEN?client=loon"    # Loon 配置（VLESS 各传输、VMess、Hysteria2、Trojan、SOCKS5、SS；TUIC 省略）
+curl -s "$BASE/sub/$TOKEN?client=shadowrocket" # Shadowrocket：base64 编码的通用链接列表（全部协议与传输都出）
+curl -s "$BASE/sub/$TOKEN?client=stash"   # Stash：带 proxy-groups 的完整 Mihomo YAML（代理条目与 Clash 一致）
+curl -s "$BASE/sub/$TOKEN?client=qx"      # Quantumult X 配置（只出 VLESS WS+TLS、Trojan+TLS、VMess、SS、SOCKS5；REALITY/gRPC/XHTTP、Hysteria2、TUIC 省略）
+curl -s "$BASE/sub/$TOKEN?client=surfboard" # Surfboard 配置（VLESS 各传输、VMess、Hysteria2、TUIC、Trojan+TLS、SOCKS5、SS；Trojan+REALITY/gRPC 省略）
+curl -s "$BASE/sub/$TOKEN?client=egern"   # Egern YAML（VLESS 各传输除 XHTTP、VMess、Hysteria2、TUIC、Trojan、SOCKS5、SS；XHTTP 与 Trojan+gRPC 省略）
 curl -s "$BASE/sub/$TOKEN?client=links"   # 通用链接（vless://、vmess://、trojan://、hysteria2://、tuic://、ss://）
-curl -s -A "Loon/3.5.2" "$BASE/sub/$TOKEN" # 不带 client：按 UA 自动识别
+curl -s -A "Loon/3.5.2" "$BASE/sub/$TOKEN" # 不带 client：按 UA 自动识别（Surge/Loon/Shadowrocket/Stash/Quantumult X/Surfboard/Egern/Clash/SingBox，认不出返回通用链接）
 # 临时订阅（示例：限 5 次）：用完 5 次后拉订阅返回 410，过期同样 410：
 # curl -s -b cookies.txt -X POST $BASE/api/v1/admin/users/2/subscriptions \
 #   -H 'Content-Type: application/json' -d '{"max_uses":5}'
@@ -592,7 +597,7 @@ cd .. && make build-go                    # Go embed 嵌进新产物
 | Telegram 机器人 | `GET /api/v1/admin/telegram/status`、`POST /api/v1/admin/telegram/settings`、`POST /api/v1/admin/telegram/test`、`POST /api/v1/admin/telegram/notify`（见下节） |
 | 备份 / 恢复 | `POST /api/v1/admin/backup`（流式下载 SQLite）、`POST /api/v1/admin/restore`（multipart 字段 `file`，恢复后需重启 Master 生效） |
 
-管理页使用流程与上面 curl 流程完全一致：登录 → 建套餐 → 建用户 → 建入站 → 开通 → 签发订阅 → 在详情页看到 Clash / SingBox / Surge / Loon / 通用链接地址 → 吊销。订阅 token 明文只在签发当次的页面上显示一次，关闭或离开后无法再找回，只能吊销重签。详情页还能签发临时订阅（最大次数 / 过期时间，至少填一个），列表里看剩余次数与状态；临时订阅用完或过期后地址返回 410。
+管理页使用流程与上面 curl 流程完全一致：登录 → 建套餐 → 建用户 → 建入站 → 开通 → 签发订阅 → 在详情页看到 Clash / SingBox / Surge / Loon / Shadowrocket / Stash / Quantumult X / Surfboard / Egern / 通用链接地址 → 吊销。订阅 token 明文只在签发当次的页面上显示一次，关闭或离开后无法再找回，只能吊销重签。详情页还能签发临时订阅（最大次数 / 过期时间，至少填一个），列表里看剩余次数与状态；临时订阅用完或过期后地址返回 410。
 
 ## 数据与备份
 

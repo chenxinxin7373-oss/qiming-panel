@@ -1,0 +1,61 @@
+# Qiming subscription — Stash format (see docs/adr/ADR-020.md)
+proxies:
+  - name: 启明-香港-04
+    type: vmess
+    server: example.com
+    port: 8444
+    uuid: 22222222-3333-4444-5555-666666666666
+    udp: true
+    cipher: aes-128-gcm
+    alterId: 0
+    network: tcp
+  - name: 启明-香港-05
+    type: vmess
+    server: example.com
+    port: 8445
+    uuid: 22222222-3333-4444-5555-666666666666
+    udp: true
+    cipher: aes-128-gcm
+    alterId: 0
+    network: ws
+    ws-opts:
+      path: /vmess
+      headers:
+        Host: cdn.example.com
+  - name: 启明-香港-06
+    type: hysteria2
+    server: example.com
+    port: 8446
+    password: test-hysteria2-password
+    udp: true
+    sni: panel.example.com
+    alpn:
+      - h3
+  - name: 启明-香港-08
+    type: tuic
+    server: example.com
+    port: 8448
+    uuid: 33333333-4444-5555-6666-777777777777
+    password: test-tuic-password
+    udp: true
+    sni: panel.example.com
+    alpn:
+      - h3
+    congestion-controller: bbr
+  - name: 启明-香港-07
+    type: trojan
+    server: example.com
+    port: 8447
+    password: test-trojan-tls-password
+    udp: true
+    sni: panel.example.com
+    network: tcp
+proxy-groups:
+  - name: Qiming
+    type: select
+    proxies:
+      - 启明-香港-04
+      - 启明-香港-05
+      - 启明-香港-06
+      - 启明-香港-08
+      - 启明-香港-07

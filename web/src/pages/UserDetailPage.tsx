@@ -194,6 +194,11 @@ export default function UserDetailPage({
         ['SingBox', `${origin}/sub/${onceToken.token}?client=singbox`],
         ['Surge', `${origin}/sub/${onceToken.token}?client=surge`],
         ['Loon', `${origin}/sub/${onceToken.token}?client=loon`],
+        ['Shadowrocket', `${origin}/sub/${onceToken.token}?client=shadowrocket`],
+        ['Stash', `${origin}/sub/${onceToken.token}?client=stash`],
+        ['Quantumult X', `${origin}/sub/${onceToken.token}?client=qx`],
+        ['Surfboard', `${origin}/sub/${onceToken.token}?client=surfboard`],
+        ['Egern', `${origin}/sub/${onceToken.token}?client=egern`],
         ['通用链接', `${origin}/sub/${onceToken.token}?client=links`],
       ] as const)
     : []

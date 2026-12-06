@@ -1,0 +1,44 @@
+# Qiming subscription — Egern format (see docs/adr/ADR-020.md)
+proxies:
+  - vmess:
+      name: 启明-香港-04
+      server: example.com
+      port: 8444
+      user_id: 22222222-3333-4444-5555-666666666666
+      security: aes-128-gcm
+      udp_relay: true
+  - vmess:
+      name: 启明-香港-05
+      server: example.com
+      port: 8445
+      user_id: 22222222-3333-4444-5555-666666666666
+      security: aes-128-gcm
+      udp_relay: true
+      transport:
+        ws:
+          path: /vmess
+          headers:
+            Host: cdn.example.com
+  - hysteria2:
+      name: 启明-香港-06
+      server: example.com
+      port: 8446
+      auth: test-hysteria2-password
+      sni: panel.example.com
+  - tuic:
+      name: 启明-香港-08
+      server: example.com
+      port: 8448
+      uuid: 33333333-4444-5555-6666-777777777777
+      password: test-tuic-password
+      udp_relay_mode: native
+      alpn:
+        - h3
+      sni: panel.example.com
+  - trojan:
+      name: 启明-香港-07
+      server: example.com
+      port: 8447
+      sni: panel.example.com
+      password: test-trojan-tls-password
+      udp_relay: true

@@ -650,12 +650,14 @@ func TestDetectClient(t *testing.T) {
 		{"ClashX/1.0", "clash"},
 		{"ClashMeta/1.0", "clash"},
 		{"Mihomo/1.0", "clash"},
-		{"Stash/1.0", "clash"},
 		{"sing-box/1.11.0", "singbox"},
 		{"SFA/1.0", "singbox"},
 		{"SFI/1.0", "singbox"},
-		{"Shadowrocket/1.0", "links"},
-		{"Quantumult X/1.0", "links"},
+		{"Shadowrocket/2.0", "shadowrocket"},
+		{"Stash/2.0", "stash"},
+		{"Quantumult X/1.0", "qx"},
+		{"Surfboard/1.0", "surfboard"},
+		{"Egern/2.0", "egern"},
 		{"curl/8.0", "links"},
 		{"", "links"},
 		{"Mozilla/5.0", "links"},
@@ -674,11 +676,19 @@ func TestResolveClient(t *testing.T) {
 	if got := ResolveClient("surge", "ClashX/1.0"); got != "surge" {
 		t.Fatalf("explicit param must win over UA, got %q", got)
 	}
+	for _, f := range []string{"shadowrocket", "stash", "qx", "surfboard", "egern"} {
+		if got := ResolveClient(f, "curl/8.0"); got != f {
+			t.Fatalf("explicit param %q must win over UA, got %q", f, got)
+		}
+	}
 	if got := ResolveClient("bogus", ""); got != "clash" {
 		t.Fatalf("unknown param must default to clash, got %q", got)
 	}
 	if got := ResolveClient("", "Loon/3.5.2"); got != "loon" {
 		t.Fatalf("empty param must use UA detection, got %q", got)
+	}
+	if got := ResolveClient("", "Stash/2.0"); got != "stash" {
+		t.Fatalf("empty param must detect Stash, got %q", got)
 	}
 	if got := ResolveClient("", "curl/8.0"); got != "links" {
 		t.Fatalf("undetected UA must fall back to links, got %q", got)

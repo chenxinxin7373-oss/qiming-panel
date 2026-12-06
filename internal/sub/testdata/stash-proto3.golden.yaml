@@ -1,0 +1,103 @@
+# Qiming subscription — Stash format (see docs/adr/ADR-020.md)
+proxies:
+  - name: 启明-香港-11
+    type: vless
+    server: example.com
+    port: 24461
+    uuid: 11111111-2222-3333-4444-555555555555
+    udp: true
+    tls: true
+    servername: panel.example.com
+    network: ws
+    ws-opts:
+      path: /vless
+      headers:
+        Host: cdn.example.com
+  - name: 启明-香港-12
+    type: vless
+    server: example.com
+    port: 24462
+    uuid: 11111111-2222-3333-4444-555555555555
+    udp: true
+    tls: true
+    servername: www.example.com
+    reality-opts:
+      public-key: AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd
+      short-id: a1b2c3d4
+      support-x25519mlkem768: true
+    client-fingerprint: chrome
+    network: grpc
+    grpc-opts:
+      grpc-service-name: grpc
+  - name: 启明-香港-13
+    type: vless
+    server: example.com
+    port: 24463
+    uuid: 11111111-2222-3333-4444-555555555555
+    udp: true
+    tls: true
+    servername: www.example.com
+    reality-opts:
+      public-key: AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd
+      short-id: a1b2c3d4
+      support-x25519mlkem768: true
+    client-fingerprint: chrome
+    network: xhttp
+    xhttp-opts:
+      path: /xhttp
+      mode: stream-one
+  - name: 启明-香港-14
+    type: vless
+    server: example.com
+    port: 24464
+    uuid: 11111111-2222-3333-4444-555555555555
+    udp: true
+    tls: true
+    servername: panel.example.com
+    network: xhttp
+    xhttp-opts:
+      path: /xhttp
+  - name: 启明-香港-15
+    type: vmess
+    server: example.com
+    port: 24465
+    uuid: 22222222-3333-4444-5555-666666666666
+    udp: true
+    cipher: aes-128-gcm
+    alterId: 0
+    network: tcp
+    tls: true
+    servername: panel.example.com
+  - name: 启明-香港-16
+    type: trojan
+    server: example.com
+    port: 24466
+    password: TestTrojanPassword22
+    udp: true
+    sni: www.example.com
+    reality-opts:
+      public-key: AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd
+      short-id: a1b2c3d4
+      support-x25519mlkem768: true
+    client-fingerprint: chrome
+    network: grpc
+    grpc-opts:
+      grpc-service-name: trojan-grpc
+  - name: 启明-香港-17
+    type: socks5
+    server: example.com
+    port: 24467
+    username: alice
+    password: TestSocksPassword22
+    udp: true
+proxy-groups:
+  - name: Qiming
+    type: select
+    proxies:
+      - 启明-香港-11
+      - 启明-香港-12
+      - 启明-香港-13
+      - 启明-香港-14
+      - 启明-香港-15
+      - 启明-香港-16
+      - 启明-香港-17

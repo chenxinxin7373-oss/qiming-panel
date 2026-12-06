@@ -1,0 +1,32 @@
+# Qiming subscription — Egern format (see docs/adr/ADR-020.md)
+proxies:
+  - vless:
+      name: 启明-香港-01
+      server: example.com
+      port: 443
+      user_id: 11111111-2222-3333-4444-555555555555
+      flow: xtls-rprx-vision
+      udp_relay: true
+      transport:
+        tls:
+          sni: www.example.com
+          reality:
+            public_key: AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd
+            short_id: a1b2c3d4
+  - trojan:
+      name: 启明-香港-02
+      server: example.com
+      port: 8443
+      sni: www.example.com
+      password: TestTrojanPassword22
+      udp_relay: true
+      reality:
+        public_key: AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd
+        short_id: a1b2c3d4
+  - shadowsocks:
+      name: 启明-香港-03
+      server: example.com
+      port: 8388
+      method: 2022-blake3-aes-256-gcm
+      password: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+      udp_relay: true
