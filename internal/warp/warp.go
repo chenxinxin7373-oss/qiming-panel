@@ -243,14 +243,20 @@ func (e peerEndpoint) resolve() (string, error) {
 }
 
 // ensurePort adds the standard WARP port 2408 when the value
-// carries none. SplitHostPort already accepts host:port and
-// [ipv6]:port; a bare IP gets JoinHostPort (which brackets IPv6);
-// a hostname:port SplitHostPort rejected is kept as-is. Note an
-// unbracketed IPv6 with a port appended ("…::…:2408") parses as a
-// bare IPv6 address, so it is treated as one — that shape is
-// ambiguous and does not occur in the real API responses.
+// carries none — including port 0, which the real API emits
+// ("engage.cloudflareclient.com:0"): port 0 is not a port, it is
+// the API's way of saying "use the default". SplitHostPort
+// already accepts host:port and [ipv6]:port; a bare IP gets
+// JoinHostPort (which brackets IPv6); a hostname:port
+// SplitHostPort rejected is kept as-is. Note an unbracketed IPv6
+// with a port appended ("…::…:2408") parses as a bare IPv6
+// address, so it is treated as one — that shape is ambiguous and
+// does not occur in the real API responses.
 func ensurePort(s string) string {
-	if _, _, err := net.SplitHostPort(s); err == nil {
+	if host, port, err := net.SplitHostPort(s); err == nil {
+		if port == "0" {
+			return net.JoinHostPort(host, "2408")
+		}
 		return s
 	}
 	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
@@ -263,6 +269,9 @@ func ensurePort(s string) string {
 		if port := s[i+1:]; port != "" {
 			if _, err := strconv.Atoi(port); err == nil {
 				if ip := net.ParseIP(s[:i]); ip != nil {
+					if port == "0" {
+						port = "2408"
+					}
 					return net.JoinHostPort(s[:i], port)
 				}
 				return s // hostname:port in an unusual shape; keep it
@@ -275,13 +284,20 @@ func ensurePort(s string) string {
 // registrationResponse is the POST /reg response. The API returns
 // the account object directly; some deployments wrap it in a
 // "result" envelope, which Register unwraps (see parseResponse).
+//
+// Two fields sit somewhere other than the first guess: the
+// endpoint is a string or an object (see peerEndpoint), and
+// client_id lives under config in the real response
+// (config.client_id) — older responses carried it top-level, so
+// both are read and config wins.
 type registrationResponse struct {
 	ID     string `json:"id"`
 	Type   string `json:"type"`
 	Name   string `json:"name"`
 	Key    string `json:"key"`
 	Config struct {
-		Peers []struct {
+		ClientID string `json:"client_id"`
+		Peers    []struct {
 			PublicKey string       `json:"public_key"`
 			Endpoint  peerEndpoint `json:"endpoint"`
 		} `json:"peers"`
@@ -409,7 +425,14 @@ func accountFromResponse(r registrationResponse, installID string, kp Keypair) (
 	if err != nil {
 		return Account{}, err
 	}
-	if _, err := ReservedBytes(r.ClientID); err != nil {
+	// client_id lives under config in the real response; older
+	// responses carried it top-level — config wins, top-level is
+	// the fallback.
+	clientID := r.Config.ClientID
+	if clientID == "" {
+		clientID = r.ClientID
+	}
+	if _, err := ReservedBytes(clientID); err != nil {
 		return Account{}, fmt.Errorf("warp: invalid client_id: %w", err)
 	}
 	// Interface addresses are bare IPs in the responses seen so
@@ -432,7 +455,7 @@ func accountFromResponse(r registrationResponse, installID string, kp Keypair) (
 		AccountID:     r.Account.ID,
 		DeviceID:      installID,
 		LicenseKey:    r.Account.License,
-		ClientID:      r.ClientID,
+		ClientID:      clientID,
 		PrivateKey:    kp.PrivateKey,
 		PublicKey:     kp.PublicKey,
 		IPv4:          v4,

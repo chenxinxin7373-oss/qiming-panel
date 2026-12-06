@@ -190,8 +190,10 @@ func TestRegisterStringEndpoint(t *testing.T) {
 	}{
 		{"string ipv4 with port", "162.159.192.1:2408", "162.159.192.1:2408"},
 		{"string ipv4 without port", "162.159.192.1", "162.159.192.1:2408"},
+		{"string ipv4 port zero", "162.159.192.1:0", "162.159.192.1:2408"},
 		{"string dns host", "engage.cloudflareclient.com:2408", "engage.cloudflareclient.com:2408"},
 		{"string dns host without port", "engage.cloudflareclient.com", "engage.cloudflareclient.com:2408"},
+		{"string dns host port zero", "engage.cloudflareclient.com:0", "engage.cloudflareclient.com:2408"},
 		{"string ipv6 bracketed", "[2606:4700:d0::a29f:c007]:2408", "[2606:4700:d0::a29f:c007]:2408"},
 		{"string ipv6 bracketed without port", "[2606:4700:d0::a29f:c007]", "[2606:4700:d0::a29f:c007]:2408"},
 		{"string ipv6 bare", "2606:4700:d0::a29f:c007", "[2606:4700:d0::a29f:c007]:2408"},
@@ -229,6 +231,43 @@ func TestRegisterStringEndpoint(t *testing.T) {
 				t.Fatalf("endpoint = %q, want %q", acct.Endpoint, tc.want)
 			}
 		})
+	}
+}
+
+func TestRegisterRealResponseShape(t *testing.T) {
+	// The exact shape the real Cloudflare API returned on
+	// 2026-12-06 (probed from the server): client_id lives under
+	// config, not top-level; the endpoint is a string with port 0;
+	// type is "a" and the free account still carries a license
+	// string. Before the fix this failed twice: first on the
+	// string endpoint (502), then on the empty top-level
+	// client_id ("decodes to 0 bytes").
+	fix := registrationFixture()
+	delete(fix, "client_id")
+	fix["type"] = "a"
+	cfg := fix["config"].(map[string]any)
+	cfg["client_id"] = base64.StdEncoding.EncodeToString([]byte{39, 118, 105, 9})
+	cfg["services"] = map[string]any{"http_proxy": "172.16.0.1:2480"}
+	peers := cfg["peers"].([]any)
+	peers[0].(map[string]any)["endpoint"] = "engage.cloudflareclient.com:0"
+	fix["account"].(map[string]any)["license"] = "8i36sS5R-0194RUeT-k0q2o4V9"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(fix)
+	}))
+	defer srv.Close()
+	acct, err := NewClient(srv.URL).Register(context.Background(), fixtureKeypair(t))
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if acct.Endpoint != "engage.cloudflareclient.com:2408" {
+		t.Fatalf("endpoint = %q, want engage.cloudflareclient.com:2408", acct.Endpoint)
+	}
+	if acct.ClientID != base64.StdEncoding.EncodeToString([]byte{39, 118, 105, 9}) {
+		t.Fatalf("client_id = %q, want the config-nested value", acct.ClientID)
+	}
+	if _, err := acct.OutboundSettings(); err != nil {
+		t.Fatalf("OutboundSettings: %v", err)
 	}
 }
 
