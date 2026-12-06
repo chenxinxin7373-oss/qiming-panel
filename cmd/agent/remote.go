@@ -43,6 +43,7 @@ import (
 
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/agentproto"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/certdist"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/hostmetrics"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xraystats"
 )
@@ -119,6 +120,18 @@ type remoteAgent struct {
 	trafficMu      sync.Mutex
 	trafficPoller  *xraystats.Poller
 	trafficLastErr string
+	// hostSampler collects this Agent host's CPU / memory / disk
+	// for the heartbeat (ADR-022). Nil only when a test builds a
+	// remoteAgent by hand instead of newRemoteAgent — collectHost
+	// treats that as "unmeasurable".
+	hostSampler *hostmetrics.Sampler
+	// rttMu guards lastRTTMs / pingSentAt: the Agent -> Master
+	// round-trip in ms, 0 when nothing has answered yet. The WS
+	// path measures it from ping/pong, the HTTP path from the
+	// heartbeat POST; both write here, heartbeat() reads it.
+	rttMu      sync.Mutex
+	lastRTTMs  int64
+	pingSentAt time.Time
 }
 
 func newRemoteAgent(cfg remoteConfig) *remoteAgent {
@@ -142,6 +155,7 @@ func newRemoteAgent(cfg remoteConfig) *remoteAgent {
 		wsDialer:      wsDialer,
 		entries:       map[int64]stateEntry{},
 		trafficPoller: newTrafficPoller(cfg),
+		hostSampler:   hostmetrics.NewSampler(),
 	}
 }
 
@@ -160,13 +174,50 @@ func newTrafficPoller(cfg remoteConfig) *xraystats.Poller {
 // — the Master records them — so no separate traffic endpoint is
 // needed, on either channel. The first poll after an Agent restart
 // only seeds the poller's baselines and returns empty samples.
+// The host snapshot (ADR-022) and the last measured Agent -> Master
+// round-trip ride the same way: a heartbeat with no Host means the
+// Agent could not measure its host, and RTTMs 0 means no ping /
+// POST has answered yet — the Master leaves the stored values alone
+// in both cases.
 func (a *remoteAgent) heartbeat() agentproto.Heartbeat {
 	traffic, inbound := a.collectTraffic()
 	return agentproto.Heartbeat{
 		AgentVersion: version, Platform: agentPlatform(), XrayRunning: a.pm.IsRunning(),
 		Applied: a.appliedVersions(), Traffic: traffic, InboundTraffic: inbound,
+		Host: a.collectHost(), RTTMs: a.lastRTT(),
 		ReportedAt: time.Now().UTC(),
 	}
+}
+
+// collectHost snapshots this Agent host's CPU / memory / disk.
+// Nil when nothing was measurable (non-Linux, /proc unreadable, or
+// no sampler): the heartbeat then omits the field instead of
+// reporting faked zeroes.
+func (a *remoteAgent) collectHost() *agentproto.HostMetrics {
+	if a.hostSampler == nil {
+		return nil
+	}
+	m := a.hostSampler.Collect()
+	if m.CPUPercent == nil && m.MemPercent == nil && m.DiskPercent == nil {
+		return nil
+	}
+	return &agentproto.HostMetrics{CPUPercent: m.CPUPercent, MemPercent: m.MemPercent, DiskPercent: m.DiskPercent}
+}
+
+// lastRTT returns the last measured Agent -> Master round-trip in
+// ms, 0 when nothing has answered yet.
+func (a *remoteAgent) lastRTT() int64 {
+	a.rttMu.Lock()
+	defer a.rttMu.Unlock()
+	return a.lastRTTMs
+}
+
+// recordRTT stores a fresh round-trip measurement. Only completed
+// round trips are recorded (a failed dial has no latency to report).
+func (a *remoteAgent) recordRTT(ms int64) {
+	a.rttMu.Lock()
+	a.lastRTTMs = ms
+	a.rttMu.Unlock()
 }
 
 // collectTraffic polls the local Xray's stats API once and shapes
@@ -762,11 +813,16 @@ func (a *remoteAgent) sendHeartbeatHTTP(ctx context.Context) {
 		log.Printf("agent: heartbeat: %v", err)
 		return
 	}
+	start := time.Now()
 	resp, err := a.client.Do(req)
 	if err != nil {
 		log.Printf("agent: heartbeat: %v", err)
 		return
 	}
+	// The completed POST is itself the round-trip measurement on
+	// this channel (ADR-022): the next heartbeat carries it. A
+	// failed request has no latency to report.
+	a.recordRTT(time.Since(start).Milliseconds())
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		log.Printf("agent: heartbeat: master returned %s", resp.Status)
@@ -828,23 +884,54 @@ func (a *remoteAgent) runWS(ctx context.Context) error {
 		<-ctx.Done()
 		conn.Close()
 	}()
+	// Pong handler (ADR-022): the Master answers this Agent's pings
+	// with a pong, and the time between the ping and its pong is the
+	// Agent -> Master round-trip the heartbeat reports. The send
+	// time is reset per connection (a stale value from a dead
+	// socket must never time a pong on the new one).
+	a.rttMu.Lock()
+	a.pingSentAt = time.Time{}
+	a.rttMu.Unlock()
+	conn.SetPongHandler(func(string) error {
+		a.rttMu.Lock()
+		sent := a.pingSentAt
+		a.rttMu.Unlock()
+		if !sent.IsZero() {
+			a.recordRTT(time.Since(sent).Milliseconds())
+		}
+		return nil
+	})
 
 	hostname, _ := os.Hostname()
 	hello := agentproto.Hello{
 		ProtocolVersion: agentproto.ProtocolVersion,
 		AgentVersion:    version, Hostname: hostname,
 		Platform:    agentPlatform(),
+		Host:        a.collectHost(),
 		XrayRunning: a.pm.IsRunning(), Applied: a.appliedVersions(),
 	}
 	if err := a.wsSend(conn, "hello", hello); err != nil {
 		return fmt.Errorf("send hello: %w", err)
 	}
 
-	// Writer: one goroutine owns the socket's writes.
+	// Writer: one goroutine owns the socket's writes. It also sends
+	// a ping every heartbeat interval (ADR-022): the Master answers
+	// with a pong, and the pong handler times the Agent -> Master
+	// round-trip the heartbeat reports. The ping doubles as the
+	// Agent side's keepalive — the Master already pings the Agent
+	// on the same interval, so the two directions stay symmetric.
+	// A ping is a control frame, not a protocol message: no new
+	// envelope type, and an old Master just answers it.
 	sendCh := make(chan []byte, 16)
 	writeDone := make(chan struct{})
 	go func() {
 		defer close(writeDone)
+		pingInterval := a.cfg.HeartbeatInterval
+		if pingInterval <= 0 {
+			pingInterval = agentproto.HeartbeatInterval
+		}
+		ping := time.NewTicker(pingInterval)
+		defer ping.Stop()
 		for {
 			select {
 			case <-ctx.Done():
@@ -855,6 +942,16 @@ func (a *remoteAgent) runWS(ctx context.Context) error {
 				}
 				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 				if err := conn.WriteMessage(websocket.TextMessage, frame); err != nil {
+					return
+				}
+			case <-ping.C:
+				// Record the send time before the write: the
+				// pong handler times the round-trip from it.
+				a.rttMu.Lock()
+				a.pingSentAt = time.Now()
+				a.rttMu.Unlock()
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 					return
 				}
 			}

@@ -87,11 +87,14 @@ type Plan struct {
 // Agent, is served by the same-machine auto-applier, and the offline
 // sweeper never touches it. XrayRunning is the Agent's last reported
 // Xray process state, refreshed by every heartbeat.
-// AgentPlatform (migration 014, ADR-017) is the GOOS/GOARCH the Agent
-// last reported (e.g. linux/amd64). UpgradeStatus /
-// UpgradeTargetVersion / UpgradeError are the Master-side state
-// machine for a one-click Agent upgrade (ADR-017): idle | pending |
-// upgrading | failed | done.
+// Host metrics (migration 017, ADR-022): CPUPercent / MemPercent /
+// DiskPercent are the Agent's last reported host snapshot for a
+// remote server (MetricsAt is the heartbeat that carried them); the
+// local row is overlaid live at read time and its stored values stay
+// NULL. RTTMs is the Agent -> Master round-trip in ms from the same
+// heartbeat (local row: the loopback dial, also live). A nil field
+// means "never measured" — an old Agent predates the fields, and a
+// first sample has no CPU baseline yet — never a zero.
 type Server struct {
 	ID                   int64      `json:"id"`
 	Name                 string     `json:"name"`
@@ -102,6 +105,11 @@ type Server struct {
 	Status               string     `json:"status"`
 	IsLocal              bool       `json:"is_local"`
 	XrayRunning          bool       `json:"xray_running"`
+	CPUPercent           *float64   `json:"cpu_percent,omitempty"`
+	MemPercent           *float64   `json:"mem_percent,omitempty"`
+	DiskPercent          *float64   `json:"disk_percent,omitempty"`
+	MetricsAt            *time.Time `json:"metrics_at,omitempty"`
+	RTTMs                *int64     `json:"rtt_ms,omitempty"`
 	AgentPlatform        string     `json:"agent_platform,omitempty"`
 	UpgradeStatus        string     `json:"upgrade_status,omitempty"`
 	UpgradeTargetVersion string     `json:"upgrade_target_version,omitempty"`
@@ -382,15 +390,22 @@ type AuditLog struct {
 // ProbeRecord — probe_history table (v0.2 P1, ADR-015): one probe
 // sample. TargetType is "inbound" (a port probe: TCP dial, or a UDP
 // bind check for Hysteria2 — LatencyMs is the dial time in ms) or
-// "server" (a heartbeat-derived online snapshot — LatencyMs is -1,
-// there is no dial to time). OK=false rows carry the reason in
-// Error. The prober is the only writer; the probe page reads.
+// "server" (an online snapshot — LatencyMs is the round-trip to the
+// Master: the loopback dial for the local server, the Agent
+// heartbeat's RTT for a remote one; -1 only when the Agent had not
+// measured yet, ADR-022). OK=false rows carry the reason in
+// Error. CPUPercent / MemPercent / DiskPercent are the host snapshot
+// recorded with a server row (migration 017, ADR-022); inbound rows
+// leave them nil. The prober is the only writer; the probe page reads.
 type ProbeRecord struct {
-	ID         int64     `json:"id"`
-	TargetType string    `json:"target_type"` // inbound | server
-	TargetID   int64     `json:"target_id"`
-	OK         bool      `json:"ok"`
-	LatencyMs  int64     `json:"latency_ms"` // -1 = not applicable (server snapshot)
-	Error      string    `json:"error,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID          int64     `json:"id"`
+	TargetType  string    `json:"target_type"` // inbound | server
+	TargetID    int64     `json:"target_id"`
+	OK          bool      `json:"ok"`
+	LatencyMs   int64     `json:"latency_ms"` // -1 = not measured yet (remote server whose Agent never reported an RTT)
+	Error       string    `json:"error,omitempty"`
+	CPUPercent  *float64  `json:"cpu_percent,omitempty"`
+	MemPercent  *float64  `json:"mem_percent,omitempty"`
+	DiskPercent *float64  `json:"disk_percent,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
 }

@@ -64,6 +64,65 @@ func isLocalServer(sv *core.Server) bool {
 	return sv == nil || sv.IsLocal || sv.AgentTokenHash == ""
 }
 
+// liveServerValues is the read-time overlay for one server row: the
+// values GET /servers and GET /probe actually show. It is the one
+// place that decides "live or stored", so the two endpoints can
+// never disagree about what a server's Xray state, metrics or
+// latency are (ADR-022 — the probe page used to read the stored
+// xray_running while the servers page overlaid the live one).
+type liveServerValues struct {
+	XrayRunning bool
+	CPUPercent  *float64
+	MemPercent  *float64
+	DiskPercent *float64
+	MetricsAt   *time.Time
+	RTTMs       *int64
+}
+
+// liveServerState returns the live values for a server row. A remote
+// row keeps its last heartbeat values from the database (the Agent
+// is the only source for them); the local row is read from this
+// Master process — the same-machine applier's pid file for Xray,
+// the host sampler for CPU/memory/disk, the loopback dial for
+// latency. A nil syncer means auto-apply was never configured, so
+// the stored Xray value stands; a missing loopback target or an
+// unmeasurable host leaves those fields nil, never zero.
+func (s *Server) liveServerState(sv *core.Server) liveServerValues {
+	if !isLocalServer(sv) {
+		return liveServerValues{
+			XrayRunning: sv.XrayRunning,
+			CPUPercent:  sv.CPUPercent, MemPercent: sv.MemPercent, DiskPercent: sv.DiskPercent,
+			MetricsAt: sv.MetricsAt, RTTMs: sv.RTTMs,
+		}
+	}
+	live := liveServerValues{XrayRunning: sv.XrayRunning}
+	if s.syncer != nil {
+		live.XrayRunning = s.syncer.XrayRunning()
+	}
+	if s.hostSampler != nil {
+		m := s.hostSampler.Collect()
+		if m.CPUPercent != nil || m.MemPercent != nil || m.DiskPercent != nil {
+			now := time.Now()
+			live.CPUPercent, live.MemPercent, live.DiskPercent = m.CPUPercent, m.MemPercent, m.DiskPercent
+			live.MetricsAt = &now
+		}
+	}
+	if ms, ok := s.loopbackLatency(); ok {
+		live.RTTMs = &ms
+	}
+	return live
+}
+
+// rttPtr converts a heartbeat RTT into the pointer touchAgent takes:
+// 0 means "not measured yet" and stays nil so the stored value is
+// left alone.
+func rttPtr(ms int64) *int64 {
+	if ms <= 0 {
+		return nil
+	}
+	return &ms
+}
+
 // --- hub state on Server (router.go) ---
 //
 // agentMu guards agentConns; agentSweeperStop stops the offline
@@ -164,8 +223,13 @@ func (s *Server) authenticateAgent(r *http.Request) (*core.Server, bool) {
 // state" (results and pulls) and the stored value is left alone.
 // platform is the GOOS/GOARCH the Agent reported (ADR-017); empty
 // means "this message carries no platform" and the stored value is
-// left alone. A version change is also the upgrade reconciliation
-// point: see maybeMarkUpgradeDone.
+// left alone. host is the Agent's host snapshot (ADR-022); nil means
+// "this message carries no metrics" and the stored snapshot is left
+// alone — a partial sample (first CPU sample has no baseline) only
+// overwrites the fields it actually measured. rttMs is the
+// Agent -> Master round-trip from the heartbeat (ADR-022); nil
+// leaves the stored RTT alone. A version change is also the upgrade
+// reconciliation point: see maybeMarkUpgradeDone.
 //
 // The row is re-read before writing: the WebSocket read loop holds
 // one server struct for the whole connection, and a whole-row write
@@ -173,7 +237,7 @@ func (s *Server) authenticateAgent(r *http.Request) (*core.Server, bool) {
 // e.g. an upgrade request's pending state, set after the Agent
 // connected (ADR-017). The reload also refreshes the caller's struct,
 // so maybeMarkUpgradeDone sees the current target.
-func (s *Server) touchAgent(ctx context.Context, sv *core.Server, agentVersion string, xrayRunning *bool, platform string) {
+func (s *Server) touchAgent(ctx context.Context, sv *core.Server, agentVersion string, xrayRunning *bool, platform string, host *agentproto.HostMetrics, rttMs *int64) {
 	if fresh, err := s.Store.GetServerByID(ctx, sv.ID); err == nil && fresh != nil {
 		*sv = *fresh
 	}
@@ -188,6 +252,21 @@ func (s *Server) touchAgent(ctx context.Context, sv *core.Server, agentVersion s
 	}
 	if xrayRunning != nil {
 		sv.XrayRunning = *xrayRunning
+	}
+	if host != nil {
+		if host.CPUPercent != nil {
+			sv.CPUPercent = host.CPUPercent
+		}
+		if host.MemPercent != nil {
+			sv.MemPercent = host.MemPercent
+		}
+		if host.DiskPercent != nil {
+			sv.DiskPercent = host.DiskPercent
+		}
+		sv.MetricsAt = &now
+	}
+	if rttMs != nil {
+		sv.RTTMs = rttMs
 	}
 	if err := s.Store.UpdateServer(ctx, sv); err != nil {
 		log.Printf("agent: touch server %d: %v", sv.ID, err)
@@ -493,7 +572,7 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 					websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "protocol version mismatch"))
 				return
 			}
-			s.touchAgent(r.Context(), sv, hello.AgentVersion, &hello.XrayRunning, hello.Platform)
+			s.touchAgent(r.Context(), sv, hello.AgentVersion, &hello.XrayRunning, hello.Platform, hello.Host, nil)
 			s.maybeMarkUpgradeDone(r.Context(), sv)
 			if err := s.agentSendMissing(r.Context(), sv.ID, hello.Applied, hello.Platform, hello.AgentVersion); err != nil {
 				log.Printf("agent: server %d hello diff: %v", sv.ID, err)
@@ -504,7 +583,7 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 				log.Printf("agent: server %d sent a bad result: %v", sv.ID, err)
 				continue
 			}
-			s.touchAgent(r.Context(), sv, res.AgentVersion, nil, res.Platform)
+			s.touchAgent(r.Context(), sv, res.AgentVersion, nil, res.Platform, nil, nil)
 			s.maybeMarkUpgradeDone(r.Context(), sv)
 			if err := s.applyAgentResult(r.Context(), sv.ID, res); err != nil {
 				log.Printf("agent: server %d result: %v", sv.ID, err)
@@ -520,7 +599,7 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if ures.AgentVersion != "" {
-				s.touchAgent(r.Context(), sv, ures.AgentVersion, nil, "")
+				s.touchAgent(r.Context(), sv, ures.AgentVersion, nil, "", nil, nil)
 				s.maybeMarkUpgradeDone(r.Context(), sv)
 			}
 			if err := s.applyUpgradeResult(r.Context(), sv.ID, ures); err != nil {
@@ -543,7 +622,7 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 				log.Printf("agent: server %d sent a bad heartbeat: %v", sv.ID, err)
 				continue
 			}
-			s.touchAgent(r.Context(), sv, hb.AgentVersion, &hb.XrayRunning, hb.Platform)
+			s.touchAgent(r.Context(), sv, hb.AgentVersion, &hb.XrayRunning, hb.Platform, hb.Host, rttPtr(hb.RTTMs))
 			s.maybeMarkUpgradeDone(r.Context(), sv)
 			// Traffic rides on the heartbeat (ADR-012): the Agent
 			// collected its local Xray's deltas just before
@@ -618,7 +697,7 @@ func (s *Server) handleAgentPull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	platform := strings.TrimSpace(r.URL.Query().Get("platform"))
-	s.touchAgent(r.Context(), sv, "", nil, platform)
+	s.touchAgent(r.Context(), sv, "", nil, platform, nil, nil)
 	inbounds, err := s.Store.ListInboundsByServer(r.Context(), sv.ID)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -670,7 +749,7 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &hb) {
 		return
 	}
-	s.touchAgent(r.Context(), sv, hb.AgentVersion, &hb.XrayRunning, hb.Platform)
+	s.touchAgent(r.Context(), sv, hb.AgentVersion, &hb.XrayRunning, hb.Platform, hb.Host, rttPtr(hb.RTTMs))
 	s.maybeMarkUpgradeDone(r.Context(), sv)
 	s.recordTrafficSamples(r.Context(), sv.ID, hb.Traffic)
 	s.recordInboundSamples(r.Context(), sv.ID, hb.InboundTraffic)
@@ -698,7 +777,7 @@ func (s *Server) handleAgentResult(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &res) {
 		return
 	}
-	s.touchAgent(r.Context(), sv, res.AgentVersion, nil, res.Platform)
+	s.touchAgent(r.Context(), sv, res.AgentVersion, nil, res.Platform, nil, nil)
 	s.maybeMarkUpgradeDone(r.Context(), sv)
 	if err := s.applyAgentResult(r.Context(), sv.ID, res); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -718,8 +797,11 @@ type ServerView struct {
 }
 
 // GET /api/v1/admin/servers — every server, local first. The local
-// server's Xray state comes from the same-machine applier, not from
-// a heartbeat (it has no Agent), so it is overlaid live here.
+// server's Xray state, host metrics and latency come from this
+// Master process (liveServerState), not from a heartbeat (it has no
+// Agent); a remote row keeps its last heartbeat values. The probe
+// summary (GET /probe) reads the same helper, so the two pages can
+// never disagree about one server (ADR-022).
 func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 	servers, err := s.Store.ListServers(r.Context())
 	if err != nil {
@@ -736,9 +818,10 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 				v.PendingCount++
 			}
 		}
-		if isLocalServer(&sv) && s.syncer != nil {
-			v.XrayRunning = s.syncer.XrayRunning()
-		}
+		live := s.liveServerState(&sv)
+		v.XrayRunning = live.XrayRunning
+		v.CPUPercent, v.MemPercent, v.DiskPercent = live.CPUPercent, live.MemPercent, live.DiskPercent
+		v.MetricsAt, v.RTTMs = live.MetricsAt, live.RTTMs
 		views = append(views, v)
 	}
 	writeJSON(w, http.StatusOK, views)

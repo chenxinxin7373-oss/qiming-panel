@@ -391,3 +391,150 @@ func TestAgentSweeper(t *testing.T) {
 		t.Fatalf("local server status = %q, want online (never swept)", local.Status)
 	}
 }
+
+// TestAgentHeartbeatHostMetrics (ADR-022): a heartbeat carrying the
+// host snapshot + RTT stores them on the server row; a later
+// heartbeat without them (an old Agent) leaves the stored values
+// alone instead of wiping them; GET /servers and GET /probe show
+// the same stored values. The WS hello carries the snapshot the
+// same way, so a freshly connected Agent's metrics show without
+// waiting for the first heartbeat.
+func TestAgentHeartbeatHostMetrics(t *testing.T) {
+	st, h, _ := newWriteTestServer(t)
+	admin := login(t, h, "admin", "AdminPass123")
+	ctx := context.Background()
+	serverID, token := registerRemoteServer(t, h, admin)
+
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+	postHeartbeat := func(hb agentproto.Heartbeat) int {
+		t.Helper()
+		body, _ := json.Marshal(hb)
+		req, _ := http.NewRequest("POST", ts.URL+"/api/v1/agent/heartbeat", strings.NewReader(string(body)))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("post heartbeat: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	getServer := func() *core.Server {
+		t.Helper()
+		sv, err := st.GetServerByID(ctx, serverID)
+		if err != nil {
+			t.Fatalf("GetServerByID: %v", err)
+		}
+		return sv
+	}
+
+	// Heartbeat with host + RTT: stored on the row.
+	cpu, mem, disk := 11.0, 22.0, 33.0
+	if code := postHeartbeat(agentproto.Heartbeat{
+		AgentVersion: "v0.2.0-dev", XrayRunning: true, RTTMs: 42,
+		Host: &agentproto.HostMetrics{CPUPercent: &cpu, MemPercent: &mem, DiskPercent: &disk},
+	}); code != http.StatusOK {
+		t.Fatalf("post heartbeat: got %d, want 200", code)
+	}
+	sv := getServer()
+	if sv.CPUPercent == nil || *sv.CPUPercent != 11 || sv.MemPercent == nil || *sv.MemPercent != 22 ||
+		sv.DiskPercent == nil || *sv.DiskPercent != 33 {
+		t.Fatalf("stored host metrics: cpu=%v mem=%v disk=%v", sv.CPUPercent, sv.MemPercent, sv.DiskPercent)
+	}
+	if sv.RTTMs == nil || *sv.RTTMs != 42 {
+		t.Fatalf("stored rtt_ms = %v, want 42", sv.RTTMs)
+	}
+	if sv.MetricsAt == nil || sv.LastSeenAt == nil || sv.Status != "online" {
+		t.Fatalf("heartbeat must stamp metrics_at/last_seen and online: %+v", sv)
+	}
+
+	// A heartbeat without host / RTT (old Agent) leaves the stored
+	// values alone — it must not wipe them with nils.
+	if code := postHeartbeat(agentproto.Heartbeat{AgentVersion: "v0.2.0-dev", XrayRunning: true}); code != http.StatusOK {
+		t.Fatalf("post bare heartbeat: got %d, want 200", code)
+	}
+	sv = getServer()
+	if sv.CPUPercent == nil || *sv.CPUPercent != 11 || sv.RTTMs == nil || *sv.RTTMs != 42 {
+		t.Fatalf("bare heartbeat wiped stored metrics: cpu=%v rtt=%v", sv.CPUPercent, sv.RTTMs)
+	}
+
+	// A partial snapshot (no CPU — first sample has no baseline)
+	// updates only the fields it measured.
+	mem2, disk2 := 23.0, 34.0
+	if code := postHeartbeat(agentproto.Heartbeat{
+		AgentVersion: "v0.2.0-dev", XrayRunning: true,
+		Host: &agentproto.HostMetrics{MemPercent: &mem2, DiskPercent: &disk2},
+	}); code != http.StatusOK {
+		t.Fatalf("post partial heartbeat: got %d, want 200", code)
+	}
+	sv = getServer()
+	if sv.CPUPercent == nil || *sv.CPUPercent != 11 {
+		t.Fatalf("partial heartbeat must keep CPU 11: %v", sv.CPUPercent)
+	}
+	if sv.MemPercent == nil || *sv.MemPercent != 23 || sv.DiskPercent == nil || *sv.DiskPercent != 34 {
+		t.Fatalf("partial heartbeat must update mem/disk: mem=%v disk=%v", sv.MemPercent, sv.DiskPercent)
+	}
+
+	// GET /servers and GET /probe show the same stored values.
+	code, body, _ := doReq(t, h, "GET", "/api/v1/admin/servers", "", admin)
+	expectCode(t, "list servers", code, http.StatusOK, body)
+	servers := mustDecode[[]core.Server](t, body)
+	var listed *core.Server
+	for i := range servers {
+		if servers[i].ID == serverID {
+			listed = &servers[i]
+		}
+	}
+	if listed == nil || listed.CPUPercent == nil || *listed.CPUPercent != 11 ||
+		listed.RTTMs == nil || *listed.RTTMs != 42 {
+		t.Fatalf("servers list remote metrics: %+v", listed)
+	}
+	code, body, _ = doReq(t, h, "GET", "/api/v1/admin/probe", "", admin)
+	expectCode(t, "probe summary", code, http.StatusOK, body)
+	summary := mustDecode[struct {
+		Servers []probeServerItem `json:"servers"`
+	}](t, body)
+	var item *probeServerItem
+	for i := range summary.Servers {
+		if summary.Servers[i].ID == serverID {
+			item = &summary.Servers[i]
+		}
+	}
+	if item == nil || item.CPUPercent == nil || *item.CPUPercent != 11 ||
+		item.RTTMs == nil || *item.RTTMs != 42 {
+		t.Fatalf("probe summary remote metrics: %+v", item)
+	}
+
+	// WS hello with a host snapshot: the row is populated without
+	// waiting for a heartbeat. Poll — the read loop handles the
+	// hello asynchronously.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/agent/ws"
+	header := http.Header{}
+	header.Set("Authorization", "Bearer "+token)
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, header)
+	if err != nil {
+		t.Fatalf("WS dial: %v", err)
+	}
+	defer conn.Close()
+	cpu2 := 55.0
+	hello, _ := agentproto.MarshalEnvelope("hello", agentproto.Hello{
+		ProtocolVersion: agentproto.ProtocolVersion,
+		AgentVersion:    "v0.2.0-dev",
+		Host:            &agentproto.HostMetrics{CPUPercent: &cpu2},
+	})
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := conn.WriteMessage(websocket.TextMessage, hello); err != nil {
+		t.Fatalf("send hello: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if sv := getServer(); sv.CPUPercent != nil && *sv.CPUPercent == 55 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("hello host snapshot never landed: %+v", getServer())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

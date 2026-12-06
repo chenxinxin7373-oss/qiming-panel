@@ -15,10 +15,10 @@
 - SQLite（默认）/ PostgreSQL（可选），Docker 一键部署
 
 v0.2 已交付：多服务器 Agent 传输（WebSocket 主通道 + HTTP 拉取兜底、Agent token 鉴权、心跳与离线判定，见 `docs/adr/ADR-005.md`）；ACME 证书管理（见 `docs/adr/ADR-006.md`）；简易模式（见 `docs/adr/ADR-007.md`）；本地多入站合并下发（见 `docs/adr/ADR-008.md`）；**协议扩展 Trojan + Shadowsocks（见 `docs/adr/ADR-009.md`）**：入站协议新增 trojan（仅 + REALITY，不做 + TLS）与 shadowsocks（SS2022 默认 2022-blake3-aes-256-gcm，另支持 2022-blake3-aes-128-gcm 与 aes-128/256-gcm、chacha20-poly1305、xchacha20-poly1305）；简易模式可先选协议再建入站；订阅三种格式都出 trojan / ss 节点（SS2022 订阅密码是 `服务端密钥:用户密钥`，见 ADR-009 §3）。**订阅格式扩展 Surge / Loon 与临时订阅（见 `docs/adr/ADR-013.md`）**：订阅新增 `?client=surge|loon`（Surge 出 VLESS+REALITY 与 SS，Trojan+REALITY 因 Surge 不支持而省略并注释；Loon 三种协议都出），不带 `client` 参数时按 User-Agent 自动识别（认不出返回通用链接）；临时订阅支持 `max_uses` / `expires_at`，用完或过期返回 410，计数原子防超用。**协议扩展 VMess / Hysteria2 / Trojan+TLS（见 `docs/adr/ADR-014.md`）**：入站协议新增 vmess（TCP / WS，alterId 0，默认 aes-128-gcm）与 hysteria2（UDP + TLS，密码凭据），Trojan 新增 + TLS（面板域名 ACME 证书，证书分发见 ADR-014 §4：本地落盘 `<config-dir>/certs/<域名>.crt/.key`，远程随 Agent 命令下发，续期自动重下发）；TUIC 服务端被 Xray-core 阻塞（无 TUIC 入站），订阅渲染已就绪、待 sidecar。**传输扩展（见 `docs/adr/ADR-019.md`）**：VLESS 新增 WS+TLS / gRPC+REALITY / XHTTP+REALITY / XHTTP+TLS，VMess 新增 TCP+TLS（WS+TLS 不提供），Trojan 新增 gRPC+REALITY，入站协议新增 socks5（TCP，无加密、无 TLS，用户名 = 面板用户名、密码 = 每用户密码）；TLS 类组合只支持面板域名证书；SingBox 订阅省略 XHTTP 节点（上游 sing-box 无 XHTTP 传输），Surge 省略 Trojan+REALITY（REALITY 只支持 VLESS）。**订阅格式扩展 Shadowrocket / Stash / QX / Surfboard / Egern（见 `docs/adr/ADR-020.md`）**：订阅格式从 5 种扩到 10 种（`?client=shadowrocket|stash|qx|surfboard|egern`，无参数时按 User-Agent 自动识别，Stash 从 Clash 的 UA 映射中独立出来）；Shadowrocket 是 base64 编码的通用链接列表、Stash 是带 proxy-groups 的完整 Mihomo YAML（代理条目与 Clash 逐字节一致），QX 只出 WS+TLS 的 VLESS / +TLS 的 Trojan / VMess / SS / SOCKS5（REALITY、gRPC、XHTTP、Hysteria2、TUIC 省略并注释），Surfboard 按官方手册参数表出全部组合（Trojan+REALITY/gRPC 省略），Egern 按官方文档出原生 YAML（XHTTP 与 Trojan+gRPC 省略）；SS2022 组合密码在 QX / Surfboard / Egern 均未在真实客户端上验证。
-**探针页与节点分组（见 `docs/adr/ADR-015.md`）**：前端「探针监控」页展示每台服务器的在线状态（Agent 心跳）与每个入站的最近延迟（Master 拨测端口；Hysteria2 本机看 UDP 绑定表，远端暂不支持探测）；后台探测器默认每 5 分钟跑一轮（`QIMING_PROBE_INTERVAL` 可配），结果写进 `probe_history`（保留最近 24 小时、每目标最多 100 条），探测只观测、永不触发下发；入站加自由文本分组（`group`），列表可按分组筛选，改分组不 bump 版本。
+**探针页与节点分组（见 `docs/adr/ADR-015.md`，探针修复与主机指标见 `docs/adr/ADR-022.md`）**：前端「探针监控」页展示每台服务器的在线状态（Agent 心跳）与每个入站的最近延迟（Master 拨测端口；Hysteria2 本机看 UDP 绑定表，远端暂不支持探测）；服务器行带真实延迟（本机回环拨测面板端口，远端取 Agent 心跳上报的往返）与主机指标（CPU / 内存 / 磁盘，Agent 心跳上报、本机由 Master 直接采集），本机 `xray_running` 取 live 值；后台探测器默认每 5 分钟跑一轮（`QIMING_PROBE_INTERVAL` 可配），结果写进 `probe_history`（保留最近 24 小时、每目标最多 100 条，指标历史同表同策略），探测只观测、永不触发下发；入站加自由文本分组（`group`），列表可按分组筛选，改分组不 bump 版本。
 **路由/出站可视化与中转组（见 `docs/adr/ADR-016.md`）**：路由规则、出站、DNS、嗅探的可视化编辑与转发链编排。
 **跨节点克隆/移动与 Agent 一键升级（见 `docs/adr/ADR-017.md`）**：入站可克隆/移动到另一台服务器（REALITY 密钥对与 SS2022 服务端密钥在目标服务器重新生成、私钥不跨服务器传输；移动时客户端跟随、订阅自动指向新节点，源入站停用）；Master 托管 Agent 发布二进制（管理员上传），一键触发 Agent 升级（SHA-256 校验 + 预检，失败旧版本继续运行、配置不动）。
-v0.2 待做：见 `docs/comparison-3x-ui-mmw.md`（P1 剩余：TUIC 服务端被 Xray-core 阻塞、主机指标未做）。见 `docs/adr/ADR-001.md` 与架构文档。
+v0.2 待做：见 `docs/comparison-3x-ui-mmw.md`（P1 剩余：TUIC 服务端被 Xray-core 阻塞）。见 `docs/adr/ADR-001.md` 与架构文档。
 
 ## 快速开始
 
@@ -158,8 +158,8 @@ server_id / port / dest / fingerprint，密钥对与 shortId 省略即自动生�
 `POST /api/v1/admin/reality/probe`（拨测候选域名延迟）、
 `GET /api/v1/admin/inbounds/{id}/link`（第一个启用 client 的 vless:// 链接，无有效
 client 时 404）、`POST /api/v1/admin/inbounds/{id}/ping`（拨入站端口测延迟）。
-探针页接口（v0.2 P1，ADR-015）：`GET /api/v1/admin/probe`（服务器在线快照 + 入站最近延迟汇总）、
-`POST /api/v1/admin/probe/run`（手动立即探测）、`GET /api/v1/admin/probe/history?target=inbound:<id>|server:<id>&limit=100`（探测历史）。
+探针页接口（v0.2 P1，ADR-015；修复与主机指标 ADR-022）：`GET /api/v1/admin/probe`（服务器在线快照 + 入站最近延迟汇总；服务器行含 live 的 `xray_running`、`rtt_ms` 与 CPU/内存/磁盘）、
+`POST /api/v1/admin/probe/run`（手动立即探测）、`GET /api/v1/admin/probe/history?target=inbound:<id>|server:<id>&limit=100`（探测历史；服务器行含指标快照）。
 路由 / 出站 / 转发链（v0.2 P2，ADR-016）：出站 `GET /api/v1/admin/servers/{id}/outbounds`、
 `POST /api/v1/admin/servers/{id}/outbounds`（settings 写时经 BuildOutbound 校验）、
 `PATCH /api/v1/admin/outbounds/{id}`、`DELETE /api/v1/admin/outbounds/{id}`（被引用时 409）；
@@ -516,7 +516,8 @@ This project is a self-hosted server-management tool for learning and personal u
 - `internal/agentproto` — Master-Agent 协议（信封、hello/command/commands/result/heartbeat、AppliedVersion、版本守卫、心跳与离线常量）
 - `internal/store` — 仓储接口 + SQLite 实现 + 版本化 migration（10 张核心表；迁移 005 给 servers 表加 `is_local` / `xray_running`；迁移 006 新增 settings 键值表，供 ACME 配置用）
 - `internal/cert` — ACME 自动证书（autocert 实现，见 ADR-006；v0.1 曾是占位）
-- `internal/api/probe.go` — 探针页后端：后台探测器（默认 5 分钟一轮）、`probe_history` 读写、探针汇总/手动触发/历史接口（见 ADR-015）；`internal/probe` 仍是主机指标（CPU/内存/磁盘）的 v0.2 占位（接口 + TODO），探针页目前只用 Agent 心跳已有的在线状态
+- `internal/api/probe.go` — 探针页后端：后台探测器（默认 5 分钟一轮）、`probe_history` 读写、探针汇总/手动触发/历史接口（见 ADR-015）；探针修复与主机指标见 ADR-022（`liveServerState` 共享 live 判定、本机回环延迟、心跳 `host`/`rtt_ms`、`internal/hostmetrics` 标准库采集）。`internal/probe` 占位已随 ADR-022 删除（零引用、形状与真实设计不符）。
+- `internal/hostmetrics` — 主机指标采集（CPU `/proc/stat` 增量、内存 `/proc/meminfo` MemAvailable、磁盘 `Statfs`），只用标准库、无外部依赖；Agent 与 Master 共用。
 - `web/` — React + Vite + TypeScript，构建产物由 Go embed 嵌入
 
 ## 安全要点

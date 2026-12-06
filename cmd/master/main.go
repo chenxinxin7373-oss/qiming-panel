@@ -374,6 +374,15 @@ func main() {
 	// machine, and its own stats port is the Agent's -stats-api-port.
 	reserved[statsAPIPort] = "Xray 流量统计 API 端口"
 	apiSrv.SetReservedPorts(reserved)
+	// Loopback latency probe (ADR-022): the local server row's
+	// latency is a TCP connect to the Master's own listen address.
+	// In ACME mode the plain listener is not started, so the TLS
+	// address is the target — a connect needs no TLS handshake.
+	if certHolder != nil {
+		apiSrv.SetLoopbackProbeAddr(tlsAddr)
+	} else {
+		apiSrv.SetLoopbackProbeAddr(*addr)
+	}
 	if !autoApply {
 		// ADR-004: with automatic triggers off, a restart does NOT
 		// bring Xray back — say so at startup, not only in docs.

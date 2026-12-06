@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/agentproto"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
@@ -334,5 +335,51 @@ func TestRestampRouting(t *testing.T) {
 	// entries are untouched by the empty command path.
 	if _, err := mergeConfigs(stale, 0); err != nil {
 		t.Fatalf("merge of untouched stale entry: %v", err)
+	}
+}
+
+// TestHeartbeatHostAndRTT (ADR-022): heartbeat() carries this host's
+// snapshot and the last measured Agent -> Master round-trip. The
+// first heartbeat has no RTT yet (no ping answered, no POST timed)
+// so RTTMs is 0 and omitted on the wire; recordRTT feeds the next
+// one. On a Linux host mem/disk are always measurable; CPU needs
+// two samples, so it may be nil on the first heartbeat and must be
+// present on the second.
+func TestHeartbeatHostAndRTT(t *testing.T) {
+	a := newRemoteAgent(remoteConfig{ConfigDir: t.TempDir()})
+	hb := a.heartbeat()
+	if hb.RTTMs != 0 {
+		t.Fatalf("first heartbeat RTTMs = %d, want 0 (nothing measured yet)", hb.RTTMs)
+	}
+	if hb.Host == nil || hb.Host.MemPercent == nil || hb.Host.DiskPercent == nil {
+		t.Fatalf("first heartbeat host = %+v, want mem+disk on Linux", hb.Host)
+	}
+	a.recordRTT(37)
+	hb = a.heartbeat()
+	if hb.RTTMs != 37 {
+		t.Fatalf("heartbeat RTTMs = %d, want 37 after recordRTT", hb.RTTMs)
+	}
+	// Second sample: the CPU delta exists once the counters move.
+	// Two heartbeats in the same kernel jiffy see identical
+	// counters (nil is the correct answer there), so retry briefly.
+	var hb2 agentproto.Heartbeat
+	for i := 0; i < 10; i++ {
+		hb2 = a.heartbeat()
+		if hb2.Host != nil && hb2.Host.CPUPercent != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hb2.Host == nil || hb2.Host.CPUPercent == nil {
+		t.Fatalf("second heartbeat host = %+v, want CPU after two samples", hb2.Host)
+	}
+	if *hb2.Host.CPUPercent < 0 || *hb2.Host.CPUPercent > 100 {
+		t.Fatalf("heartbeat CPU out of range: %v", *hb2.Host.CPUPercent)
+	}
+	// RTTMs 0 is omitted on the wire: an old Master sees a plain
+	// heartbeat, and a new Master reads "not measured yet".
+	raw, _ := json.Marshal(agentproto.Heartbeat{AgentVersion: "v0.2.0-dev"})
+	if strings.Contains(string(raw), "rtt_ms") {
+		t.Fatalf("heartbeat with RTTMs 0 must omit rtt_ms: %s", raw)
 	}
 }

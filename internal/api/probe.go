@@ -15,13 +15,20 @@
 //     opens a connection to an Agent (ADR-005) and Agents do not
 //     report port state — so it is skipped with no row, and the
 //     probe page says so instead of showing a permanent failure.
-//   - How a server is probed: no dial at all. A server row is a
-//     snapshot of the heartbeat state (status / last_seen_at /
-//     xray_running): online when the Agent has heartbeated within
-//     the staleness window (the sweeper's verdict), offline
-//     otherwise. The local server is always online — its liveness
-//     is the Master's own process, and the sweeper never touches
-//     it. Latency is -1 for server rows: there is no dial to time.
+//   - How a server is probed: no dial to the Agent — the Master
+//     never opens a connection to an Agent (ADR-005). A server row
+//     is a snapshot of the live state (liveServerState, ADR-022):
+//     online when the Agent has heartbeated within the staleness
+//     window (the sweeper's verdict), offline otherwise. The local
+//     server is always online — its liveness is the Master's own
+//     process, and the sweeper never touches it. Latency is real
+//     now, not -1: the local row carries a loopback dial to the
+//     Master's own listen address, a remote row the Agent -> Master
+//     round-trip its heartbeat reported (-1 only when the Agent
+//     never measured, e.g. an old Agent). The row also carries the
+//     host snapshot (CPU / memory / disk): live-collected for the
+//     local server, the last heartbeat's values for a remote one.
+//   - The prober is observation only: it writes probe_history and
 //   - The prober is observation only: it writes probe_history and
 //     nothing else. It never touches sync_status, config_version,
 //     or the desired config, and a failed probe never triggers an
@@ -220,6 +227,17 @@ func (s *Server) ProbeOnce(ctx context.Context) probeRunSummary {
 		rec := core.ProbeRecord{TargetType: "server", TargetID: sv.ID, LatencyMs: -1}
 		if sv.Status == "online" {
 			rec.OK = true
+			// Online rows carry the live state (ADR-022): the
+			// round-trip (loopback dial for the local server, the
+			// heartbeat RTT for a remote one) and the host
+			// snapshot. An offline row carries neither — its last
+			// known values stay on the servers row, and a failed
+			// snapshot must not dress stale numbers up as current.
+			live := s.liveServerState(sv)
+			if live.RTTMs != nil {
+				rec.LatencyMs = *live.RTTMs
+			}
+			rec.CPUPercent, rec.MemPercent, rec.DiskPercent = live.CPUPercent, live.MemPercent, live.DiskPercent
 		} else {
 			rec.OK = false
 			if sv.LastSeenAt == nil {
@@ -301,18 +319,54 @@ func (s *Server) ProbeOnce(ctx context.Context) probeRunSummary {
 	return sum
 }
 
+// loopbackLatency times a TCP connect to the Master's own listen
+// address (SetLoopbackProbeAddr, ADR-022): the local server's
+// latency, the local equivalent of a remote Agent's heartbeat RTT.
+// ok=false when no loopback target is configured or the dial fails:
+// the caller records -1 instead of a number measured against the
+// wrong host. The dial is a plain TCP connect — in ACME mode the
+// target is the :443 TLS listener, and no TLS handshake is needed
+// to time the connect.
+func (s *Server) loopbackLatency() (int64, bool) {
+	if s.loopbackAddr == "" {
+		return -1, false
+	}
+	s.probeMu.Lock()
+	timeout := s.probeCfg.Timeout
+	s.probeMu.Unlock()
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	start := time.Now()
+	conn, err := net.DialTimeout("tcp", s.loopbackAddr, timeout)
+	if err != nil {
+		return -1, false
+	}
+	_ = conn.Close()
+	return time.Since(start).Milliseconds(), true
+}
+
 // --- HTTP handlers ---
 
 // probeServerItem is one server row of GET /probe: the server plus
-// its newest probe snapshot (nil when never probed).
+// its newest probe snapshot (nil when never probed). XrayRunning /
+// RTTMs / the host snapshot are the live values (liveServerState):
+// the local row is read from this Master process, a remote row
+// keeps its last heartbeat values — the same values GET /servers
+// shows (ADR-022).
 type probeServerItem struct {
-	ID          int64            `json:"id"`
-	Name        string           `json:"name"`
-	Address     string           `json:"address"`
-	Status      string           `json:"status"`
-	IsLocal     bool             `json:"is_local"`
-	XrayRunning bool             `json:"xray_running"`
-	LastSeenAt  *time.Time       `json:"last_seen_at,omitempty"`
+	ID          int64             `json:"id"`
+	Name        string            `json:"name"`
+	Address     string            `json:"address"`
+	Status      string            `json:"status"`
+	IsLocal     bool              `json:"is_local"`
+	XrayRunning bool              `json:"xray_running"`
+	RTTMs       *int64            `json:"rtt_ms,omitempty"`
+	CPUPercent  *float64          `json:"cpu_percent,omitempty"`
+	MemPercent  *float64          `json:"mem_percent,omitempty"`
+	DiskPercent *float64          `json:"disk_percent,omitempty"`
+	MetricsAt   *time.Time        `json:"metrics_at,omitempty"`
+	LastSeenAt  *time.Time        `json:"last_seen_at,omitempty"`
 	Latest      *core.ProbeRecord `json:"latest,omitempty"`
 }
 
@@ -356,10 +410,13 @@ func (s *Server) handleProbeSummary(w http.ResponseWriter, r *http.Request) {
 	serverItems := make([]probeServerItem, 0, len(servers))
 	for i := range servers {
 		sv := &servers[i]
+		live := s.liveServerState(sv)
 		item := probeServerItem{
 			ID: sv.ID, Name: sv.Name, Address: sv.Address,
 			Status: sv.Status, IsLocal: sv.IsLocal,
-			XrayRunning: sv.XrayRunning, LastSeenAt: sv.LastSeenAt,
+			XrayRunning: live.XrayRunning, RTTMs: live.RTTMs,
+			CPUPercent: live.CPUPercent, MemPercent: live.MemPercent, DiskPercent: live.DiskPercent,
+			MetricsAt: live.MetricsAt, LastSeenAt: sv.LastSeenAt,
 		}
 		if rec, ok := serverLatest[sv.ID]; ok {
 			c := rec

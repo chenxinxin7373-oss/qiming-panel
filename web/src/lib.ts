@@ -26,6 +26,23 @@ export function fmtDate(iso?: string | null): string {
   return d.toLocaleString('zh-CN', { hour12: false })
 }
 
+/** One-line host snapshot (ADR-022): "CPU 12% · 内存 45% · 磁盘 60%".
+ * A missing value is skipped, not faked as 0; all missing reads "—"
+ * (old Agent, non-Linux host, or not yet collected). One decimal at
+ * most, so the cell stays readable in a wide table. */
+export function fmtHostMetrics(
+  cpu?: number | null,
+  mem?: number | null,
+  disk?: number | null,
+): string {
+  const parts: string[] = []
+  const pct = (v: number) => (Number.isInteger(v) ? `${v}%` : `${v.toFixed(1)}%`)
+  if (cpu != null) parts.push(`CPU ${pct(cpu)}`)
+  if (mem != null) parts.push(`内存 ${pct(mem)}`)
+  if (disk != null) parts.push(`磁盘 ${pct(disk)}`)
+  return parts.length > 0 ? parts.join(' · ') : '—'
+}
+
 /** "2030-01-01T00:00:00Z" -> "2030-01-01T00:00" for datetime-local inputs. */
 export function toDatetimeLocal(iso?: string | null): string {
   if (!iso) return ''

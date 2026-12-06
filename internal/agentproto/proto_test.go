@@ -107,3 +107,58 @@ func TestIsStale(t *testing.T) {
 		t.Fatal("just-seen server is not stale")
 	}
 }
+
+// TestHeartbeatHostMetricsRoundTrip (ADR-022): a heartbeat carrying
+// the host snapshot + RTT survives the envelope, and an old
+// heartbeat without them still decodes (nil Host, RTTMs 0) — the
+// fields are backward compatible by construction.
+func TestHeartbeatHostMetricsRoundTrip(t *testing.T) {
+	cpu, mem, disk := 12.5, 45.0, 60.0
+	hb := Heartbeat{
+		AgentVersion: "v0.2.0-dev", XrayRunning: true, RTTMs: 42,
+		Host:       &HostMetrics{CPUPercent: &cpu, MemPercent: &mem, DiskPercent: &disk},
+		ReportedAt: time.Now().UTC().Truncate(time.Second),
+	}
+	frame, err := MarshalEnvelope("heartbeat", hb)
+	if err != nil {
+		t.Fatalf("MarshalEnvelope: %v", err)
+	}
+	msgType, payload, err := UnmarshalEnvelope(frame)
+	if err != nil || msgType != "heartbeat" {
+		t.Fatalf("unmarshal: type=%q err=%v", msgType, err)
+	}
+	var back Heartbeat
+	if err := json.Unmarshal(payload, &back); err != nil {
+		t.Fatalf("decode heartbeat: %v", err)
+	}
+	if back.RTTMs != 42 || back.Host == nil ||
+		*back.Host.CPUPercent != 12.5 || *back.Host.MemPercent != 45 || *back.Host.DiskPercent != 60 {
+		t.Fatalf("heartbeat round-trip mismatch: %+v", back)
+	}
+	// Old heartbeat JSON (no host / rtt_ms): decodes, fields absent.
+	var old Heartbeat
+	if err := json.Unmarshal([]byte(`{"agent_version":"v0.1.0","xray_running":true}`), &old); err != nil {
+		t.Fatalf("decode old heartbeat: %v", err)
+	}
+	if old.Host != nil || old.RTTMs != 0 {
+		t.Fatalf("old heartbeat must have nil Host and 0 RTTMs: %+v", old)
+	}
+	// A partial host snapshot (first sample: no CPU baseline) keeps
+	// the measured fields and omits CPU on the wire.
+	partial := Heartbeat{Host: &HostMetrics{MemPercent: &mem}}
+	raw, _ := json.Marshal(partial)
+	var wire map[string]any
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatalf("decode partial heartbeat: %v", err)
+	}
+	host, ok := wire["host"].(map[string]any)
+	if !ok {
+		t.Fatalf("partial heartbeat has no host object: %s", raw)
+	}
+	if _, ok := host["cpu_percent"]; ok {
+		t.Fatalf("partial host must omit cpu_percent: %s", raw)
+	}
+	if host["mem_percent"] != float64(45) {
+		t.Fatalf("partial host mem_percent: %v", host["mem_percent"])
+	}
+}

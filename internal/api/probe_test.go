@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -324,5 +327,211 @@ func TestInboundGroupCRUD(t *testing.T) {
 	}](t, body)
 	if simple.Inbound.Group != "hk" {
 		t.Fatalf("simple create group: %q", simple.Inbound.Group)
+	}
+}
+
+func probeSummary(t *testing.T, h http.Handler, admin string) struct {
+	Servers  []probeServerItem  `json:"servers"`
+	Inbounds []probeInboundItem `json:"inbounds"`
+	Prober   map[string]any     `json:"prober"`
+} {
+	t.Helper()
+	code, body, _ := doReq(t, h, "GET", "/api/v1/admin/probe", "", admin)
+	expectCode(t, "probe summary", code, http.StatusOK, body)
+	return mustDecode[struct {
+		Servers  []probeServerItem  `json:"servers"`
+		Inbounds []probeInboundItem `json:"inbounds"`
+		Prober   map[string]any     `json:"prober"`
+	}](t, body)
+}
+
+func serversList(t *testing.T, h http.Handler, admin string) []core.Server {
+	t.Helper()
+	code, body, _ := doReq(t, h, "GET", "/api/v1/admin/servers", "", admin)
+	expectCode(t, "servers list", code, http.StatusOK, body)
+	return mustDecode[[]core.Server](t, body)
+}
+
+// TestProbeLocalXrayRunningLiveOverlay (ADR-022): the probe summary's
+// local xray_running comes from the same-machine applier's pid file
+// (liveServerState), not from the servers row — the bug was that the
+// probe page read the stored value, which is always false for the
+// local server (no Agent ever heartbeats it), while the servers page
+// overlaid the live one. Both endpoints must agree in both states.
+func TestProbeLocalXrayRunningLiveOverlay(t *testing.T) {
+	_, srv, h, admin := newSimpleTestServer(t, "fake")
+	cfgDir := t.TempDir()
+	srv.ConfigureAutoApply(AutoApplyConfig{Enabled: true, XrayBin: "xray", ConfigDir: cfgDir})
+	pidPath := filepath.Join(cfgDir, "xray.pid")
+
+	// No pid file: Xray is not running, on both pages.
+	if got := probeSummary(t, h, admin).Servers[0].XrayRunning; got {
+		t.Fatal("probe summary xray_running=true with no pid file")
+	}
+	if got := serversList(t, h, admin)[0].XrayRunning; got {
+		t.Fatal("servers list xray_running=true with no pid file")
+	}
+	// A pid file pointing at this live test process: running.
+	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		t.Fatalf("write pid file: %v", err)
+	}
+	if got := probeSummary(t, h, admin).Servers[0].XrayRunning; !got {
+		t.Fatal("probe summary xray_running=false with a live pid file")
+	}
+	if got := serversList(t, h, admin)[0].XrayRunning; !got {
+		t.Fatal("servers list xray_running=false with a live pid file")
+	}
+	// A stale pid file (dead pid): not running again, on both pages.
+	if err := os.WriteFile(pidPath, []byte("999999999"), 0o600); err != nil {
+		t.Fatalf("write stale pid file: %v", err)
+	}
+	if got := probeSummary(t, h, admin).Servers[0].XrayRunning; got {
+		t.Fatal("probe summary xray_running=true with a stale pid file")
+	}
+	if got := serversList(t, h, admin)[0].XrayRunning; got {
+		t.Fatal("servers list xray_running=true with a stale pid file")
+	}
+}
+
+// TestProbeLocalLatencyAndMetrics (ADR-022): the local server row
+// carries a real loopback latency (a TCP dial to the Master's own
+// listen address) and the live host snapshot — not -1 and not
+// empty. CPU needs two samples (a delta), so the second run is
+// what proves it.
+func TestProbeLocalLatencyAndMetrics(t *testing.T) {
+	st, srv, h, admin := newSimpleTestServer(t, "fake")
+	ctx := context.Background()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	srv.SetLoopbackProbeAddr(ln.Addr().String())
+
+	srv.ProbeOnce(ctx)
+	rows, err := st.ListProbeHistory(ctx, "server", 1, 10)
+	if err != nil {
+		t.Fatalf("ListProbeHistory: %v", err)
+	}
+	if len(rows) != 1 || !rows[0].OK {
+		t.Fatalf("local server snapshot: %+v", rows)
+	}
+	if rows[0].LatencyMs < 0 {
+		t.Fatalf("local server latency = %d, want >= 0 (loopback dial)", rows[0].LatencyMs)
+	}
+	if rows[0].MemPercent == nil || rows[0].DiskPercent == nil {
+		t.Fatalf("local server snapshot has no host metrics: %+v", rows[0])
+	}
+	if *rows[0].MemPercent < 0 || *rows[0].MemPercent > 100 || *rows[0].DiskPercent < 0 || *rows[0].DiskPercent > 100 {
+		t.Fatalf("local server metrics out of range: mem=%v disk=%v", *rows[0].MemPercent, *rows[0].DiskPercent)
+	}
+	// Second run, after a kernel tick: the CPU delta exists now.
+	time.Sleep(20 * time.Millisecond)
+	srv.ProbeOnce(ctx)
+	rows, err = st.ListProbeHistory(ctx, "server", 1, 10)
+	if err != nil {
+		t.Fatalf("ListProbeHistory: %v", err)
+	}
+	if rows[0].CPUPercent == nil {
+		t.Fatalf("second local snapshot has no CPU: %+v", rows[0])
+	}
+	if *rows[0].CPUPercent < 0 || *rows[0].CPUPercent > 100 {
+		t.Fatalf("local CPU out of range: %v", *rows[0].CPUPercent)
+	}
+	// GET /probe shows the same live values on the item itself.
+	// CPU is a delta: if the summary's Collect lands in the same
+	// kernel jiffy as the prober's last one, it is legitimately nil
+	// — retry briefly until the counters move.
+	summary := probeSummary(t, h, admin)
+	item := summary.Servers[0]
+	if item.RTTMs == nil || *item.RTTMs < 0 {
+		t.Fatalf("probe summary local rtt_ms = %v, want >= 0", item.RTTMs)
+	}
+	if item.MemPercent == nil || item.DiskPercent == nil {
+		t.Fatalf("probe summary local metrics missing: %+v", item)
+	}
+	for i := 0; i < 10 && item.CPUPercent == nil; i++ {
+		time.Sleep(10 * time.Millisecond)
+		summary = probeSummary(t, h, admin)
+		item = summary.Servers[0]
+	}
+	if item.CPUPercent == nil {
+		t.Fatalf("probe summary local CPU missing after retries: %+v", item)
+	}
+	// The servers list agrees (same helper).
+	sv := serversList(t, h, admin)[0]
+	if sv.RTTMs == nil || *sv.RTTMs < 0 {
+		t.Fatalf("servers list local rtt_ms = %v, want >= 0", sv.RTTMs)
+	}
+	if sv.MemPercent == nil || sv.DiskPercent == nil {
+		t.Fatalf("servers list local metrics missing: %+v", sv)
+	}
+}
+
+// TestProbeRemoteServerLatencyFromHeartbeat (ADR-022): a remote
+// server row carries the RTT + host snapshot its last heartbeat
+// stored — and an offline row carries neither (stale numbers must
+// not dress up as a current reading).
+func TestProbeRemoteServerLatencyFromHeartbeat(t *testing.T) {
+	st, h, _ := newWriteTestServer(t)
+	admin := login(t, h, "admin", "AdminPass123")
+	ctx := context.Background()
+	serverID, _ := registerRemoteServer(t, h, admin)
+
+	sv, _ := st.GetServerByID(ctx, serverID)
+	now := time.Now()
+	sv.Status = "online"
+	sv.LastSeenAt = &now
+	rtt := int64(42)
+	sv.RTTMs = &rtt
+	cpu, mem, disk := 12.5, 45.0, 60.0
+	sv.CPUPercent, sv.MemPercent, sv.DiskPercent = &cpu, &mem, &disk
+	sv.MetricsAt = &now
+	if err := st.UpdateServer(ctx, sv); err != nil {
+		t.Fatalf("UpdateServer: %v", err)
+	}
+	srv := NewServer(st, "test")
+	srv.ProbeOnce(ctx)
+	rows, err := st.ListProbeHistory(ctx, "server", serverID, 10)
+	if err != nil {
+		t.Fatalf("ListProbeHistory: %v", err)
+	}
+	if len(rows) != 1 || !rows[0].OK || rows[0].LatencyMs != 42 {
+		t.Fatalf("remote server snapshot: %+v", rows)
+	}
+	if rows[0].CPUPercent == nil || *rows[0].CPUPercent != 12.5 ||
+		rows[0].MemPercent == nil || *rows[0].MemPercent != 45 ||
+		rows[0].DiskPercent == nil || *rows[0].DiskPercent != 60 {
+		t.Fatalf("remote snapshot metrics: %+v", rows[0])
+	}
+	summary := probeSummary(t, h, admin)
+	var item *probeServerItem
+	for i := range summary.Servers {
+		if summary.Servers[i].ID == serverID {
+			item = &summary.Servers[i]
+		}
+	}
+	if item == nil || item.RTTMs == nil || *item.RTTMs != 42 {
+		t.Fatalf("probe summary remote rtt: %+v", item)
+	}
+	if item.CPUPercent == nil || *item.CPUPercent != 12.5 {
+		t.Fatalf("probe summary remote metrics: %+v", item)
+	}
+
+	// Offline: the snapshot is a failure with no latency and no
+	// metrics — the last known values stay on the servers row.
+	sv, _ = st.GetServerByID(ctx, serverID)
+	sv.Status = "offline"
+	if err := st.UpdateServer(ctx, sv); err != nil {
+		t.Fatalf("UpdateServer: %v", err)
+	}
+	srv.ProbeOnce(ctx)
+	rows, err = st.ListProbeHistory(ctx, "server", serverID, 10)
+	if err != nil {
+		t.Fatalf("ListProbeHistory: %v", err)
+	}
+	if rows[0].OK || rows[0].LatencyMs != -1 ||
+		rows[0].CPUPercent != nil || rows[0].MemPercent != nil || rows[0].DiskPercent != nil {
+		t.Fatalf("offline snapshot must carry no latency/metrics: %+v", rows[0])
 	}
 }

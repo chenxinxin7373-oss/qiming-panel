@@ -263,6 +263,24 @@ func ptrInt64(n sql.NullInt64) *int64 {
 	return &n.Int64
 }
 
+// nullFloat64 / ptrFloat64 are the *float64 versions of nullInt64 /
+// ptrInt64, for the servers + probe_history host-metric columns
+// (migration 017, ADR-022): a NULL metric means "never measured",
+// never zero.
+func nullFloat64(v *float64) sql.NullFloat64 {
+	if v == nil {
+		return sql.NullFloat64{}
+	}
+	return sql.NullFloat64{Float64: *v, Valid: true}
+}
+
+func ptrFloat64(n sql.NullFloat64) *float64 {
+	if !n.Valid {
+		return nil
+	}
+	return &n.Float64
+}
+
 // nullInt / ptrInt are the *int versions of nullInt64 / ptrInt64,
 // for subscriptions.max_uses (ADR-013).
 func nullInt(v *int) sql.NullInt64 {
@@ -545,8 +563,9 @@ func (s *SQLiteStore) DeletePlan(ctx context.Context, id int64) error {
 
 func (s *SQLiteStore) CreateServer(ctx context.Context, sv *core.Server) error {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO servers (name,address,agent_token_hash,agent_version,status,is_local,xray_running,agent_platform,upgrade_status,upgrade_target_version,upgrade_error) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO servers (name,address,agent_token_hash,agent_version,status,is_local,xray_running,cpu_percent,mem_percent,disk_percent,metrics_at,rtt_ms,agent_platform,upgrade_status,upgrade_target_version,upgrade_error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		sv.Name, sv.Address, sv.AgentTokenHash, sv.AgentVersion, sv.Status, boolToInt(sv.IsLocal), boolToInt(sv.XrayRunning),
+		nullFloat64(sv.CPUPercent), nullFloat64(sv.MemPercent), nullFloat64(sv.DiskPercent), nullTime(sv.MetricsAt), nullInt64(sv.RTTMs),
 		sv.AgentPlatform, sv.UpgradeStatus, sv.UpgradeTargetVersion, sv.UpgradeError)
 	if err != nil {
 		return err
@@ -576,10 +595,13 @@ func (s *SQLiteStore) GetServerByTokenHash(ctx context.Context, tokenHash string
 
 func scanServer(row *sql.Row) (*core.Server, error) {
 	var sv core.Server
-	var lastSeen sql.NullTime
+	var lastSeen, metricsAt sql.NullTime
 	var address sql.NullString
+	var cpu, mem, disk sql.NullFloat64
+	var rtt sql.NullInt64
 	var isLocal, xrayRunning int
 	err := row.Scan(&sv.ID, &sv.Name, &address, &sv.AgentTokenHash, &sv.AgentVersion, &lastSeen, &sv.Status, &isLocal, &xrayRunning,
+		&cpu, &mem, &disk, &metricsAt, &rtt,
 		&sv.AgentPlatform, &sv.UpgradeStatus, &sv.UpgradeTargetVersion, &sv.UpgradeError, &sv.CreatedAt, &sv.UpdatedAt)
 	if err != nil {
 		return nil, err
@@ -590,17 +612,22 @@ func scanServer(row *sql.Row) (*core.Server, error) {
 	sv.LastSeenAt = ptrTime(lastSeen)
 	sv.IsLocal = isLocal != 0
 	sv.XrayRunning = xrayRunning != 0
+	sv.CPUPercent = ptrFloat64(cpu)
+	sv.MemPercent = ptrFloat64(mem)
+	sv.DiskPercent = ptrFloat64(disk)
+	sv.MetricsAt = ptrTime(metricsAt)
+	sv.RTTMs = ptrInt64(rtt)
 	return &sv, nil
 }
 
 func (s *SQLiteStore) GetServerByID(ctx context.Context, id int64) (*core.Server, error) {
 	return scanServer(s.db.QueryRowContext(ctx,
-		`SELECT id,name,address,agent_token_hash,agent_version,last_seen_at,status,is_local,xray_running,agent_platform,upgrade_status,upgrade_target_version,upgrade_error,created_at,updated_at FROM servers WHERE id=?`, id))
+		`SELECT id,name,address,agent_token_hash,agent_version,last_seen_at,status,is_local,xray_running,cpu_percent,mem_percent,disk_percent,metrics_at,rtt_ms,agent_platform,upgrade_status,upgrade_target_version,upgrade_error,created_at,updated_at FROM servers WHERE id=?`, id))
 }
 
 func (s *SQLiteStore) ListServers(ctx context.Context) ([]core.Server, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,name,address,agent_token_hash,agent_version,last_seen_at,status,is_local,xray_running,agent_platform,upgrade_status,upgrade_target_version,upgrade_error,created_at,updated_at FROM servers ORDER BY id`)
+		`SELECT id,name,address,agent_token_hash,agent_version,last_seen_at,status,is_local,xray_running,cpu_percent,mem_percent,disk_percent,metrics_at,rtt_ms,agent_platform,upgrade_status,upgrade_target_version,upgrade_error,created_at,updated_at FROM servers ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -608,10 +635,13 @@ func (s *SQLiteStore) ListServers(ctx context.Context) ([]core.Server, error) {
 	out := []core.Server{}
 	for rows.Next() {
 		var sv core.Server
-		var lastSeen sql.NullTime
+		var lastSeen, metricsAt sql.NullTime
 		var address sql.NullString
+		var cpu, mem, disk sql.NullFloat64
+		var rtt sql.NullInt64
 		var isLocal, xrayRunning int
 		if err := rows.Scan(&sv.ID, &sv.Name, &address, &sv.AgentTokenHash, &sv.AgentVersion, &lastSeen, &sv.Status, &isLocal, &xrayRunning,
+			&cpu, &mem, &disk, &metricsAt, &rtt,
 			&sv.AgentPlatform, &sv.UpgradeStatus, &sv.UpgradeTargetVersion, &sv.UpgradeError, &sv.CreatedAt, &sv.UpdatedAt); err != nil {
 			return nil, err
 		}
@@ -621,6 +651,11 @@ func (s *SQLiteStore) ListServers(ctx context.Context) ([]core.Server, error) {
 		sv.LastSeenAt = ptrTime(lastSeen)
 		sv.IsLocal = isLocal != 0
 		sv.XrayRunning = xrayRunning != 0
+		sv.CPUPercent = ptrFloat64(cpu)
+		sv.MemPercent = ptrFloat64(mem)
+		sv.DiskPercent = ptrFloat64(disk)
+		sv.MetricsAt = ptrTime(metricsAt)
+		sv.RTTMs = ptrInt64(rtt)
 		out = append(out, sv)
 	}
 	return out, rows.Err()
@@ -628,8 +663,9 @@ func (s *SQLiteStore) ListServers(ctx context.Context) ([]core.Server, error) {
 
 func (s *SQLiteStore) UpdateServer(ctx context.Context, sv *core.Server) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE servers SET name=?,address=?,agent_token_hash=?,agent_version=?,last_seen_at=?,status=?,is_local=?,xray_running=?,agent_platform=?,upgrade_status=?,upgrade_target_version=?,upgrade_error=?,updated_at=datetime('now') WHERE id=?`,
+		`UPDATE servers SET name=?,address=?,agent_token_hash=?,agent_version=?,last_seen_at=?,status=?,is_local=?,xray_running=?,cpu_percent=?,mem_percent=?,disk_percent=?,metrics_at=?,rtt_ms=?,agent_platform=?,upgrade_status=?,upgrade_target_version=?,upgrade_error=?,updated_at=datetime('now') WHERE id=?`,
 		sv.Name, sv.Address, sv.AgentTokenHash, sv.AgentVersion, nullTime(sv.LastSeenAt), sv.Status, boolToInt(sv.IsLocal), boolToInt(sv.XrayRunning),
+		nullFloat64(sv.CPUPercent), nullFloat64(sv.MemPercent), nullFloat64(sv.DiskPercent), nullTime(sv.MetricsAt), nullInt64(sv.RTTMs),
 		sv.AgentPlatform, sv.UpgradeStatus, sv.UpgradeTargetVersion, sv.UpgradeError, sv.ID)
 	return err
 }
@@ -1153,18 +1189,23 @@ func (s *SQLiteStore) PruneTrafficBefore(ctx context.Context, before time.Time) 
 func scanProbeRecord(rows *sql.Rows) (core.ProbeRecord, error) {
 	var p core.ProbeRecord
 	var ok int
-	err := rows.Scan(&p.ID, &p.TargetType, &p.TargetID, &ok, &p.LatencyMs, &p.Error, &p.CreatedAt)
+	var cpu, mem, disk sql.NullFloat64
+	err := rows.Scan(&p.ID, &p.TargetType, &p.TargetID, &ok, &p.LatencyMs, &p.Error, &cpu, &mem, &disk, &p.CreatedAt)
 	if err != nil {
 		return p, err
 	}
 	p.OK = ok != 0
+	p.CPUPercent = ptrFloat64(cpu)
+	p.MemPercent = ptrFloat64(mem)
+	p.DiskPercent = ptrFloat64(disk)
 	return p, nil
 }
 
 func (s *SQLiteStore) RecordProbe(ctx context.Context, p *core.ProbeRecord) error {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO probe_history (target_type,target_id,ok,latency_ms,error) VALUES (?,?,?,?,?)`,
-		p.TargetType, p.TargetID, boolToInt(p.OK), p.LatencyMs, p.Error)
+		`INSERT INTO probe_history (target_type,target_id,ok,latency_ms,error,cpu_percent,mem_percent,disk_percent) VALUES (?,?,?,?,?,?,?,?)`,
+		p.TargetType, p.TargetID, boolToInt(p.OK), p.LatencyMs, p.Error,
+		nullFloat64(p.CPUPercent), nullFloat64(p.MemPercent), nullFloat64(p.DiskPercent))
 	if err != nil {
 		return err
 	}
@@ -1178,7 +1219,7 @@ func (s *SQLiteStore) ListProbeHistory(ctx context.Context, targetType string, t
 		limit = 100
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,target_type,target_id,ok,latency_ms,error,created_at FROM probe_history WHERE target_type=? AND target_id=? ORDER BY created_at DESC, id DESC LIMIT ?`,
+		`SELECT id,target_type,target_id,ok,latency_ms,error,cpu_percent,mem_percent,disk_percent,created_at FROM probe_history WHERE target_type=? AND target_id=? ORDER BY created_at DESC, id DESC LIMIT ?`,
 		targetType, targetID, limit)
 	if err != nil {
 		return nil, err
@@ -1198,7 +1239,7 @@ func (s *SQLiteStore) ListProbeHistory(ctx context.Context, targetType string, t
 func (s *SQLiteStore) LatestProbes(ctx context.Context, targetType string) (map[int64]core.ProbeRecord, error) {
 	// id is monotonic, so MAX(id) per target is its newest sample.
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,target_type,target_id,ok,latency_ms,error,created_at FROM probe_history WHERE target_type=? AND id IN (SELECT MAX(id) FROM probe_history WHERE target_type=? GROUP BY target_id)`,
+		`SELECT id,target_type,target_id,ok,latency_ms,error,cpu_percent,mem_percent,disk_percent,created_at FROM probe_history WHERE target_type=? AND id IN (SELECT MAX(id) FROM probe_history WHERE target_type=? GROUP BY target_id)`,
 		targetType, targetType)
 	if err != nil {
 		return nil, err

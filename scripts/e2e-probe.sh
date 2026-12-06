@@ -4,6 +4,9 @@
 #      自动下发 synced（Xray 监听入站端口）→ 探针页接口露出延迟与
 #      在线状态 → 手动立即探测 → 探测历史 → 分组筛选 / 改分组
 #      （改分组不 bump 版本、不触发下发）→ 停用入站后探针跳过它。
+# ADR-022 覆盖：本机服务器行 xray_running 取 live 值（Xray 运行中
+#      为 true）、服务器延迟是真实回环拨测（不再是 -1）、主机指标
+#      （CPU/内存/磁盘）随心跳快照进历史。
 # 用法：./scripts/e2e-probe.sh
 # 临时端口：面板 12998 / 入站 24454。
 # 临时数据目录 /tmp/qiming-e2e-probe。
@@ -118,10 +121,29 @@ lat = ib["latest"]
 assert lat["ok"] and lat["latency_ms"] >= 0, lat
 assert lat["target_type"] == "inbound" and lat["target_id"] == 1, lat
 sv = d["servers"][0]
-assert sv["is_local"] and sv["latest"]["ok"] and sv["latest"]["latency_ms"] == -1, sv
+# ADR-022: the local server row carries the LIVE xray state (not the
+# stored false), a real loopback latency (not -1), and the live host
+# snapshot. CPU is a delta: it may still be None on the very first
+# sample (no baseline yet) — the poll below waits for it.
+assert sv["is_local"] and sv["latest"]["ok"] and sv["latest"]["latency_ms"] >= 0, sv
+assert sv["xray_running"] is True, sv
+assert sv["rtt_ms"] is not None and sv["rtt_ms"] >= 0, sv
+assert sv["mem_percent"] is not None and sv["disk_percent"] is not None, sv
+assert 0 <= sv["mem_percent"] <= 100 and 0 <= sv["disk_percent"] <= 100, sv
 assert d["prober"]["interval"] == "5s" and d["prober"]["retention_hours"] == 24 and d["prober"]["max_per_target"] == 100, d["prober"]
-print(f"probe summary: inbound latency {lat['latency_ms']}ms, local server online, prober 5s/24h/100")
+print(f"probe summary: inbound latency {lat['latency_ms']}ms, local server online, xray running, loopback {sv['rtt_ms']}ms, mem {sv['mem_percent']:.1f}% disk {sv['disk_percent']:.1f}%, prober 5s/24h/100")
 EOF
+# CPU needs two samples (a delta between /proc/stat reads): poll the
+# summary until it appears (each GET advances the sampler, and the
+# counters move every kernel tick, so this converges in ~2 polls).
+for i in $(seq 1 10); do
+  curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/probe" -o "$E2E/probe.json" 2>/dev/null || true
+  CPU=$(python3 -c 'import json;d=json.load(open("'$E2E'/probe.json"));print(d["servers"][0].get("cpu_percent"))' 2>/dev/null || echo None)
+  [ "$CPU" != "None" ] && break
+  sleep 1
+done
+[ "$CPU" != "None" ] || fail "local server cpu_percent never appeared after 10s"
+python3 -c 'import sys;v=float("'$CPU'");assert 0 <= v <= 100, v;print(f"local cpu {v:.1f}%")'
 
 step "7. 手动立即探测：POST /probe/run，历史行数增长"
 BEFORE=$(curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/probe/history?target=inbound:1" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)["rows"]))')
@@ -142,8 +164,10 @@ print("history newest-first, limit=1:", rows[0]["latency_ms"], "ms")'
 curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/probe/history?target=server:1" | python3 -c '
 import sys, json
 rows = json.load(sys.stdin)["rows"]
-assert len(rows) >= 1 and rows[0]["ok"] and rows[0]["latency_ms"] == -1, rows
-print("server history: online snapshot, latency -1 (no dial to time)")'
+assert len(rows) >= 1 and rows[0]["ok"] and rows[0]["latency_ms"] >= 0, rows
+assert rows[0]["mem_percent"] is not None and rows[0]["disk_percent"] is not None, rows[0]
+r = rows[0]
+print("server history: online snapshot, loopback latency", r["latency_ms"], "ms, mem", round(r["mem_percent"], 1), "% disk", round(r["disk_percent"], 1), "%")'
 
 step "8. 分组：筛选、改分组不 bump 版本、不触发下发"
 curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/inbounds?group=hk" | python3 -c '

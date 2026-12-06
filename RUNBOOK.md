@@ -41,7 +41,7 @@ CGO_ENABLED=1 go test ./...
 #   QIMING_TRAFFIC_RETENTION_DAYS=90     流量保留天数（默认 90）
 #   QIMING_STATS_ENABLED=false           关闭采集（同时关闭剪枝）
 #   QIMING_SCAN_INTERVAL=5m              扫描器间隔（默认 5m；超限判定用 30 天窗口的已采流量）
-# Master 的探针（ADR-015）默认开启：每 5 分钟拨测已启用的入站端口、快照服务器在线状态，记进 probe_history。常用环境变量：
+# Master 的探针（ADR-015，修复与主机指标 ADR-022）默认开启：每 5 分钟拨测已启用的入站端口、快照服务器在线状态，记进 probe_history。服务器快照带真实延迟（本机回环拨测面板端口，远端取 Agent 心跳上报的往返）与主机指标（CPU/内存/磁盘，Agent 心跳上报、本机由 Master 直接采集）；指标历史与探测记录同表、保留策略一致（24 小时 / 每目标 100 条）。常用环境变量：
 #   QIMING_PROBE_ENABLED=false           关闭探测（同时关闭历史清理）
 #   QIMING_PROBE_INTERVAL=5m             探测间隔（默认 5m）
 #   QIMING_PROBE_RETENTION_HOURS=24      历史保留小时数（默认 24）
@@ -548,6 +548,7 @@ python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1', 24501)); inpu
 - `address already in use`：入站端口被别的进程占用，换端口或先释放。
 - `probe timed out`：Xray 进程已启动但端口未监听，看 `data/xray/xray.log`。
 - 探针页某入站一直失败：先确认它不是停用（停用的入站不探测）或远端 Hysteria2（UDP 远端暂不支持从 Master 探测，页面会注明）；再看该入站是否 synced 且有有效 client（零 client 时下发空配置、端口本来就不监听，探针失败是正确的读数）；最后看 Master 日志里的 `probe: N/M inbounds unreachable` 与 `probe_history` 表里该入站的 `error` 列。
+- 探针页某服务器的主机指标一直是 —：远端行看 Agent 版本——旧版 Agent 不上报 `host`/`rtt_ms`，升级 Agent 后才有；刚连上的 Agent 第一批心跳里 CPU 可能为空（CPU 是增量，需要两次采样）；本机行看 Master 进程——非 Linux 主机没有 `/proc`，指标不可用是预期行为。`servers` 表的 `metrics_at` / `rtt_ms` 列能确认最后一次上报是什么时候。
 - 入站状态 `failed`：先看入站页该行的失败原因（`sync_detail`），再看 Master
   启动日志里的 `auto-apply: inbound <id> ... failed ...` 与审计表
   `audit_logs`（`action` 为 `inbound.auto_apply` / `inbound.apply` 的行）。

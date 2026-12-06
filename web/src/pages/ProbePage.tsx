@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { api, AuthError } from '../api'
-import { fmtDate } from '../lib'
+import { fmtDate, fmtHostMetrics } from '../lib'
 import type { ProbeInboundItem, ProbeRecord, ProbeRunResult, ProbeServerItem, ProbeSummary } from '../types'
 import { ErrorBox, Loading, errText } from '../ui'
 
 type Target = { kind: 'inbound' | 'server'; id: number; label: string }
+
+function pct(v?: number | null): string {
+  if (v == null) return '—'
+  return Number.isInteger(v) ? `${v}%` : `${v.toFixed(1)}%`
+}
 
 function latestCell(latest?: ProbeRecord | null, fallback?: string): ReactNode {
   if (!latest) return <span className="muted">{fallback ?? '暂无探测记录'}</span>
@@ -152,7 +157,10 @@ export default function ProbePage({ onAuthError }: { onAuthError: () => void }) 
         失败只记一条历史，不改入站的同步状态、不触发下发。入站延迟是 Master 拨测端口得到的
         （本机拨 127.0.0.1，远端拨服务器地址）；Hysteria2 是 UDP，本机看内核绑定表，
         远端因 Agent 不上报端口状态而无法从 Master 探测。服务器在线状态来自 Agent 心跳，
-        不是拨测。历史只保留最近 {prober?.retention_hours ?? 24} 小时、每目标最多 {prober?.max_per_target ?? 100} 条。
+        不是拨测；服务器延迟是到 Master 的往返——本机回环拨测面板端口，远端是 Agent 心跳里带的上报
+        （旧版 Agent 没有该字段时显示 —）。主机指标（CPU / 内存 / 磁盘）同样来自 Agent 心跳，
+        本机由 Master 直接采集；指标历史与探测记录一样，只保留最近 {prober?.retention_hours ?? 24} 小时、
+        每目标最多 {prober?.max_per_target ?? 100} 条。
       </p>
 
       <h3>服务器</h3>
@@ -165,6 +173,8 @@ export default function ProbePage({ onAuthError }: { onAuthError: () => void }) 
               <th>服务器</th>
               <th>状态</th>
               <th>Xray</th>
+              <th>延迟</th>
+              <th>主机</th>
               <th>最后心跳</th>
               <th>最近探测</th>
               <th>探测时间</th>
@@ -188,7 +198,19 @@ export default function ProbePage({ onAuthError }: { onAuthError: () => void }) 
                     <span className="badge badge-bad">离线</span>
                   )}
                 </td>
-                <td>{sv.is_local ? '—' : sv.xray_running ? '运行中' : '已停止'}</td>
+                <td>{sv.xray_running ? '运行中' : '已停止'}</td>
+                <td>
+                  {sv.rtt_ms != null ? (
+                    <>
+                      {sv.rtt_ms}ms{sv.is_local ? <span className="muted">（本地回环）</span> : null}
+                    </>
+                  ) : (
+                    '—'
+                  )}
+                </td>
+                <td title={sv.metrics_at ? `采集于 ${fmtDate(sv.metrics_at)}` : undefined}>
+                  {fmtHostMetrics(sv.cpu_percent, sv.mem_percent, sv.disk_percent)}
+                </td>
                 <td>{sv.is_local ? '—' : sv.last_seen_at ? fmtDate(sv.last_seen_at) : '从未上报'}</td>
                 <td>
                   {latestCell(sv.latest, '暂无快照')}
@@ -295,6 +317,13 @@ export default function ProbePage({ onAuthError }: { onAuthError: () => void }) 
                     <th>时间</th>
                     <th>结果</th>
                     <th>延迟</th>
+                    {selected.kind === 'server' && (
+                      <>
+                        <th>CPU</th>
+                        <th>内存</th>
+                        <th>磁盘</th>
+                      </>
+                    )}
                     <th>原因</th>
                   </tr>
                 </thead>
@@ -304,6 +333,13 @@ export default function ProbePage({ onAuthError }: { onAuthError: () => void }) 
                       <td>{fmtDate(r.created_at)}</td>
                       <td>{r.ok ? <span className="badge badge-ok">成功</span> : <span className="badge badge-bad">失败</span>}</td>
                       <td>{r.latency_ms >= 0 ? `${r.latency_ms}ms` : '—'}</td>
+                      {selected.kind === 'server' && (
+                        <>
+                          <td>{pct(r.cpu_percent)}</td>
+                          <td>{pct(r.mem_percent)}</td>
+                          <td>{pct(r.disk_percent)}</td>
+                        </>
+                      )}
                       <td>{r.error ? <small className="muted">{r.error}</small> : '—'}</td>
                     </tr>
                   ))}

@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/agentproto"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/cert"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/hostmetrics"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/store"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/sub"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/telegram"
@@ -128,6 +130,22 @@ type Server struct {
 	probeStop  chan struct{}
 	probeCfg   ProbeConfig
 	probeRunMu sync.Mutex
+	// hostSampler is this Master's own host-metrics sampler
+	// (internal/hostmetrics, ADR-022): the local server row's
+	// metrics are collected live at read time, like its Xray state,
+	// never from the database. One sampler for the whole Server:
+	// CPU% is a delta between Collect calls, so the sampler must
+	// be shared by the probe summary, the servers list and the
+	// prober instead of re-created per read.
+	hostSampler *hostmetrics.Sampler
+	// loopbackAddr is the Master's own listen address as a dial
+	// target ("127.0.0.1:<panel-port>", ADR-022): the prober times
+	// a TCP connect to it as the local server's loopback latency —
+	// the local equivalent of a remote Agent's heartbeat RTT. ""
+	// means "not configured" (tests, or an unparseable addr): the
+	// local latency stays -1 and the page says 本地 without a
+	// number. Set by main from the actual listen address.
+	loopbackAddr string
 	// warpClient is the WARP registration client (internal/api/warp.go,
 	// v0.2 P2). Nil means "default client against Cloudflare's client
 	// API"; main installs one from QIMING_WARP_API_BASE, tests inject
@@ -177,6 +195,26 @@ func (s *Server) SetAgentReleasesDir(dir string) { s.agentReleasesDir = dir }
 // addresses. Call once at startup from main; a nil/empty map means
 // no reservations. See internal/api/ports.go (ADR-011).
 func (s *Server) SetReservedPorts(ports map[int]string) { s.reservedPorts = ports }
+
+// SetLoopbackProbeAddr records the Master's own listen address as
+// the loopback probe target (ADR-022): the prober times a TCP
+// connect to it as the local server's latency. addr is a listen
+// address (":12889", "127.0.0.1:8443", "[::1]:443", or a bare
+// port); it is normalised to 127.0.0.1:<port> — the dial is a
+// loopback measurement, the configured host part is irrelevant.
+// An unparseable addr leaves the target unset: the local latency
+// stays -1 instead of probing a wrong address.
+func (s *Server) SetLoopbackProbeAddr(addr string) {
+	if _, portStr, err := net.SplitHostPort(strings.TrimSpace(addr)); err == nil {
+		if p, err := strconv.Atoi(portStr); err == nil && p >= 1 && p <= 65535 {
+			s.loopbackAddr = fmt.Sprintf("127.0.0.1:%d", p)
+		}
+		return
+	}
+	if p, err := strconv.Atoi(strings.TrimSpace(addr)); err == nil && p >= 1 && p <= 65535 {
+		s.loopbackAddr = fmt.Sprintf("127.0.0.1:%d", p)
+	}
+}
 
 // SetSecureCookies makes the session cookie Secure (HTTPS only).
 func (s *Server) SetSecureCookies(v bool) { s.secureCookies = v }
@@ -232,6 +270,11 @@ func NewServer(st store.Store, version string) *Server {
 		// overrides them at boot; a test server that never configures
 		// the prober still probes and reports with these.
 		probeCfg: DefaultProbeConfig(),
+		// The local host-metrics sampler (ADR-022): shared by the
+		// probe summary, the servers list and the prober, so the
+		// CPU delta always advances from the last read, whoever
+		// made it.
+		hostSampler: hostmetrics.NewSampler(),
 	}
 }
 

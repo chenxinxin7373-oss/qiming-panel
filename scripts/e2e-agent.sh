@@ -152,6 +152,46 @@ grep -q "websocket connected" "$E2E/agent.log" || fail "agent log shows no webso
 grep -q "applied inbound 1" "$E2E/agent.log" || fail "agent log shows no apply"
 echo "WS SYNC OK: agent online, inbound synced, xray listening on 24443"
 
+step "8b. 远端服务器主机指标 + 往返延迟（ADR-022）：心跳上报进 servers 行与探针汇总"
+# The Agent's hello carries mem/disk at once; CPU needs two samples
+# and RTT needs one answered ping — heartbeats run every 2s here,
+# so poll until all four are present (30s cap).
+for i in $(seq 1 30); do
+  curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/servers" -o "$E2E/servers.json" 2>/dev/null || true
+  READY=$(python3 -c '
+import json
+ss = json.load(open("'$E2E'/servers.json"))
+sv = [s for s in ss if s["id"] == 2][0]
+ok = all(sv.get(k) is not None for k in ("cpu_percent", "mem_percent", "disk_percent", "rtt_ms"))
+print("True" if ok else "False")' 2>/dev/null || echo False)
+  [ "$READY" = "True" ] && break
+  sleep 1
+done
+[ "$READY" = "True" ] || fail "remote server metrics/rtt never appeared after 30s"
+python3 - "$E2E/servers.json" <<'EOF'
+import json, sys
+ss = json.load(open(sys.argv[1]))
+sv = [s for s in ss if s["id"] == 2][0]
+assert sv["status"] == "online" and sv["xray_running"] is True, sv
+assert sv["rtt_ms"] >= 0, sv
+for k in ("cpu_percent", "mem_percent", "disk_percent"):
+    assert 0 <= sv[k] <= 100, (k, sv[k])
+assert sv["metrics_at"], sv
+print(f"remote metrics: cpu {sv['cpu_percent']:.1f}% mem {sv['mem_percent']:.1f}% disk {sv['disk_percent']:.1f}% rtt {sv['rtt_ms']}ms")
+EOF
+# The probe summary shows the same stored heartbeat values.
+curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/probe" -o "$E2E/probe-agent.json"
+python3 - "$E2E/probe-agent.json" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+sv = [s for s in d["servers"] if s["id"] == 2][0]
+assert sv["rtt_ms"] is not None and sv["rtt_ms"] >= 0, sv
+assert sv["cpu_percent"] is not None and sv["mem_percent"] is not None and sv["disk_percent"] is not None, sv
+assert sv["xray_running"] is True, sv
+print(f"probe summary remote: rtt {sv['rtt_ms']}ms, cpu {sv['cpu_percent']:.1f}% mem {sv['mem_percent']:.1f}% disk {sv['disk_percent']:.1f}%")
+EOF
+echo "REMOTE METRICS OK: heartbeat host snapshot + RTT visible on servers list and probe summary"
+
 step "9. Agent 的 live 配置与期望配置一致"
 curl -fsS -b "$E2E/cookies.txt" "$BASE/api/v1/admin/inbounds/1/desired-config" -o "$E2E/desired.json"
 python3 - "$E2E/desired.json" "$E2E/desired-raw.json" <<'EOF'

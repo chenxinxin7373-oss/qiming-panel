@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, AuthError } from '../api'
 import type { AgentRelease, RegisteredServer, Server } from '../types'
 import { ErrorBox, Loading, errText } from '../ui'
-import { copyText, fmtDate } from '../lib'
+import { copyText, fmtDate, fmtHostMetrics } from '../lib'
 
 function statusBadge(sv: Server) {
   if (sv.is_local) return <span className="badge badge-ok">本机</span>
@@ -386,6 +386,7 @@ export default function ServersPage({ onAuthError }: { onAuthError: () => void }
               <th>Agent 版本</th>
               <th>平台</th>
               <th>Xray</th>
+              <th>主机</th>
               <th>最后心跳</th>
               <th>入站 / 待同步</th>
               <th>升级状态</th>
@@ -410,6 +411,9 @@ export default function ServersPage({ onAuthError }: { onAuthError: () => void }
                 <td>{sv.is_local ? '—' : sv.agent_version || '—'}</td>
                 <td>{sv.is_local ? '—' : sv.agent_platform || '—'}</td>
                 <td>{sv.xray_running ? '运行中' : '未运行'}</td>
+                <td title={sv.metrics_at ? `采集于 ${fmtDate(sv.metrics_at)}` : undefined}>
+                  {fmtHostMetrics(sv.cpu_percent, sv.mem_percent, sv.disk_percent)}
+                </td>
                 <td>{sv.is_local ? '—' : sv.last_seen_at ? fmtDate(sv.last_seen_at) : '从未上报'}</td>
                 <td>
                   {sv.inbound_count} / {sv.pending_count}

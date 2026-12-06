@@ -538,7 +538,7 @@ func (s *Server) handleAgentUpgradeResult(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if res.AgentVersion != "" {
-		s.touchAgent(r.Context(), sv, res.AgentVersion, nil, "")
+		s.touchAgent(r.Context(), sv, res.AgentVersion, nil, "", nil, nil)
 	}
 	if err := s.applyUpgradeResult(r.Context(), sv.ID, res); err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)

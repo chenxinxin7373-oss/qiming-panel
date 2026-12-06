@@ -115,6 +115,15 @@ export interface Server {
   upgrade_status?: string
   upgrade_target_version?: string
   upgrade_error?: string
+  // Host snapshot + round-trip (ADR-022): the Agent's last reported
+  // CPU / memory / disk (remote) or live-collected values (local);
+  // null when never measured. rtt_ms is the Agent -> Master
+  // round-trip (remote) or the loopback dial (local).
+  cpu_percent?: number | null
+  mem_percent?: number | null
+  disk_percent?: number | null
+  metrics_at?: string | null
+  rtt_ms?: number | null
   inbound_count: number
   pending_count: number
   created_at: string
@@ -262,8 +271,9 @@ export interface AuditListResponse {
 }
 
 // ProbeRecord mirrors internal/core/types.go ProbeRecord (ADR-015):
-// one probe sample. latency_ms is -1 when not applicable (a server
-// online snapshot has no dial to time).
+// one probe sample. latency_ms is -1 when not measured yet (a server
+// snapshot whose Agent never reported an RTT). cpu/mem/disk ride on
+// server rows only (ADR-022); inbound rows leave them null.
 export interface ProbeRecord {
   id: number
   target_type: 'inbound' | 'server'
@@ -271,6 +281,9 @@ export interface ProbeRecord {
   ok: boolean
   latency_ms: number
   error?: string
+  cpu_percent?: number | null
+  mem_percent?: number | null
+  disk_percent?: number | null
   created_at: string
 }
 
@@ -281,6 +294,14 @@ export interface ProbeServerItem {
   status: 'online' | 'offline'
   is_local: boolean
   xray_running: boolean
+  // Live values (ADR-022): rtt_ms is the loopback dial for the
+  // local server, the heartbeat RTT for a remote one (null when
+  // never measured); cpu/mem/disk are the host snapshot.
+  rtt_ms?: number | null
+  cpu_percent?: number | null
+  mem_percent?: number | null
+  disk_percent?: number | null
+  metrics_at?: string | null
   last_seen_at?: string | null
   latest?: ProbeRecord | null
 }

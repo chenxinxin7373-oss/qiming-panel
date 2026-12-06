@@ -130,6 +130,21 @@ type Result struct {
 	Platform string `json:"platform,omitempty"`
 }
 
+// HostMetrics is one host's CPU / memory / disk usage snapshot, as
+// reported by an Agent (v0.2, ADR-022). Every field is a pointer:
+// nil means "not measured at this sample" — the first sample has no
+// CPU baseline yet (CPU% is a delta), and an Agent on a host without
+// /proc reports nothing at all — never a faked zero. The Master
+// stores the last reported values on the server row (migration
+// 017) and records them on the probe_history server rows. Old
+// Agents simply omit the field: the heartbeat stays readable, and
+// the Master keeps showing "—" for their metrics.
+type HostMetrics struct {
+	CPUPercent  *float64 `json:"cpu_percent,omitempty"`
+	MemPercent  *float64 `json:"mem_percent,omitempty"`
+	DiskPercent *float64 `json:"disk_percent,omitempty"`
+}
+
 // Report is the Agent's periodic status + traffic push.
 type Report struct {
 	ServerID     int64  `json:"server_id"`
@@ -191,9 +206,10 @@ type Registration struct {
 //   - "command":   Master -> Agent. Wraps a Command.
 //   - "result":    Agent -> Master. Wraps a Result.
 //   - "heartbeat": Agent -> Master. Liveness + Xray state + applied
-//     versions. The Master answers with a "commands" envelope listing
-//     any desired state the Agent is behind on, so a heartbeat also
-//     works as a lightweight pull.
+//     versions + host metrics + Agent->Master RTT (ADR-022). The
+//     Master answers with a "commands" envelope listing any desired
+//     state the Agent is behind on, so a heartbeat also works as a
+//     lightweight pull.
 //   - "commands":  Master -> Agent. A batch of Commands (reply to a
 //     hello or a heartbeat).
 //   - "upgrade_result": Agent -> Master. Wraps an UpgradeResult
@@ -256,7 +272,11 @@ type Hello struct {
 	AgentVersion    string `json:"agent_version"`
 	Hostname        string `json:"hostname,omitempty"`
 	// Platform is the GOOS/GOARCH this Agent runs on (ADR-017).
-	Platform    string           `json:"platform,omitempty"`
+	Platform string `json:"platform,omitempty"`
+	// Host is this Agent's host snapshot at connect time (ADR-022):
+	// the Master populates the server row without waiting for the
+	// first heartbeat. Nil when the Agent cannot measure its host.
+	Host        *HostMetrics     `json:"host,omitempty"`
 	XrayRunning bool             `json:"xray_running"`
 	Applied     []AppliedVersion `json:"applied,omitempty"`
 }
@@ -276,7 +296,20 @@ type Heartbeat struct {
 	Applied        []AppliedVersion       `json:"applied,omitempty"`
 	Traffic        []TrafficSample        `json:"traffic,omitempty"`
 	InboundTraffic []InboundTrafficSample `json:"inbound_traffic,omitempty"`
-	ReportedAt     time.Time              `json:"reported_at"`
+	// Host is this Agent's host snapshot at heartbeat time
+	// (ADR-022): CPU / memory / disk usage, collected just before
+	// sending, like the traffic deltas. Nil when the Agent cannot
+	// measure its host; an old Agent omits it entirely and the
+	// Master leaves the stored snapshot alone.
+	Host *HostMetrics `json:"host,omitempty"`
+	// RTTMs is the Agent -> Master round-trip in ms, measured by
+	// the Agent (ADR-022): the WebSocket ping/pong time on the WS
+	// path, the heartbeat POST time on the HTTP path. 0 means "not
+	// measured yet" (no ping answered since connect) and is
+	// omitted on the wire; the Master then leaves the stored RTT
+	// alone. Old Agents omit it; their server rows keep latency -1.
+	RTTMs      int64     `json:"rtt_ms,omitempty"`
+	ReportedAt time.Time `json:"reported_at"`
 }
 
 // Commands is the Master's reply to a hello or heartbeat: every
