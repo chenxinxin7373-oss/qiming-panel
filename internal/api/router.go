@@ -5,6 +5,7 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/agentproto"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/cert"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/store"
@@ -31,6 +33,26 @@ type Server struct {
 	// loginLimiter throttles /api/v1/login; subLimiter throttles /sub/.
 	loginLimiter *limiter
 	subLimiter   *limiter
+	// totpLimiter throttles the TOTP verify endpoints (enable /
+	// disable / regenerate): a 6-digit code has only 10^6 values,
+	// so guessing must stay slow (ADR-021).
+	totpLimiter *limiter
+	// sessionTTL is the login session lifetime (default
+	// DefaultSessionTTL, 7 days); main sets it from
+	// QIMING_SESSION_TTL. 0 means "default".
+	sessionTTL time.Duration
+	// totpKey seals TOTP secrets at rest (AES-256-GCM, ADR-021).
+	// main sets the persistent key from <data-dir>/totp.key or
+	// QIMING_TOTP_KEY; NewServer generates an ephemeral one so
+	// tests (which never call the setter) still work — an
+	// ephemeral key means enrolled authenticators break on
+	// restart, so production must always set the persistent key.
+	totpKey []byte
+	// logMu guards logPending: in-flight remote log requests, by
+	// request id, waiting for the Agent's "log_response" frame
+	// (internal/api/logs.go, ADR-021).
+	logMu      sync.Mutex
+	logPending map[string]chan agentproto.LogResponse
 	// syncer is the same-machine auto-applier (internal/api/sync.go).
 	// Nil means auto-apply was never configured: Notify is a no-op and
 	// only the manual /apply endpoint (which needs a syncer too) is
@@ -56,9 +78,9 @@ type Server struct {
 	// v0.2). Nil when ACME is off. certFactory builds a Manager from a
 	// config (set by main, which owns the store recorder); the admin API
 	// uses it to swap the domain at runtime.
-	certHolder      *cert.Holder
-	certFactory     func(cert.Config) (*cert.Manager, error)
-	certCacheDir    string
+	certHolder   *cert.Holder
+	certFactory  func(cert.Config) (*cert.Manager, error)
+	certCacheDir string
 	// xrayBin is the Master's configured xray-core binary (set by main
 	// from -xray-bin / QIMING_XRAY_BIN). The simple-mode keypair
 	// endpoint shells out to it for `xray x25519`; "" means "xray" on
@@ -159,13 +181,41 @@ func (s *Server) SetReservedPorts(ports map[int]string) { s.reservedPorts = port
 // SetSecureCookies makes the session cookie Secure (HTTPS only).
 func (s *Server) SetSecureCookies(v bool) { s.secureCookies = v }
 
+// SetSessionTTL sets the login session lifetime (0 = default 7d).
+func (s *Server) SetSessionTTL(d time.Duration) { s.sessionTTL = d }
+
+// sessionTTLOrDefault is the effective session lifetime.
+func (s *Server) sessionTTLOrDefault() time.Duration {
+	if s.sessionTTL > 0 {
+		return s.sessionTTL
+	}
+	return DefaultSessionTTL
+}
+
+// SetTOTPKey installs the persistent TOTP encryption key (32 bytes).
+// main loads it from <data-dir>/totp.key or QIMING_TOTP_KEY; a
+// server that never gets one keeps the ephemeral key NewServer made.
+func (s *Server) SetTOTPKey(key []byte) {
+	if len(key) == 32 {
+		s.totpKey = key
+	}
+}
+
 // NewServer builds the API server. Version is the build version string.
 func NewServer(st store.Store, version string) *Server {
+	// Ephemeral TOTP key (see the totpKey field doc): replaced by
+	// main with the persistent key. crypto/rand cannot fail in
+	// practice; a nil key would fail closed in the handlers.
+	ephemeralKey := make([]byte, 32)
+	_, _ = rand.Read(ephemeralKey)
 	return &Server{
 		Store:         st,
 		Version:       version,
 		loginLimiter:  newLimiter(10, time.Minute),
 		subLimiter:    newLimiter(60, time.Minute),
+		totpLimiter:   newLimiter(10, time.Minute),
+		totpKey:       ephemeralKey,
+		logPending:    map[string]chan agentproto.LogResponse{},
 		autoApplyNote: "disabled",
 		agentConns:    map[int64]*agentConn{},
 		overLimitCut:  map[int64]bool{},
@@ -321,6 +371,20 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("POST /telegram/settings", s.handleTelegramSettings)
 	admin.HandleFunc("POST /telegram/test", s.handleTelegramTest)
 	admin.HandleFunc("POST /telegram/notify", s.handleTelegramNotify)
+	// TOTP two-factor auth + persistent sessions (v0.2, ADR-021).
+	// The verify endpoints are rate-limited like login: a 6-digit
+	// code must not be brute-forceable.
+	admin.HandleFunc("GET /totp/status", s.handleTOTPStatus)
+	admin.HandleFunc("POST /totp/setup", s.handleTOTPSetup)
+	admin.Handle("POST /totp/enable", s.totpLimiter.middleware(http.HandlerFunc(s.handleTOTPEnable)))
+	admin.Handle("POST /totp/disable", s.totpLimiter.middleware(http.HandlerFunc(s.handleTOTPDisable)))
+	admin.Handle("POST /totp/recovery-codes", s.totpLimiter.middleware(http.HandlerFunc(s.handleTOTPRegenerateCodes)))
+	admin.HandleFunc("GET /sessions", s.handleListSessions)
+	admin.HandleFunc("DELETE /sessions/{id}", s.handleDeleteSession)
+	admin.HandleFunc("POST /sessions/revoke-all", s.handleRevokeAllSessions)
+	// Xray log viewer (v0.2, ADR-021): local logs from the Master's
+	// own xray.log, remote logs over the Agent's WebSocket.
+	admin.HandleFunc("GET /logs", s.handleXrayLogs)
 	admin.HandleFunc("GET /servers/{id}/routing/rules", s.handleListRoutingRules)
 	admin.HandleFunc("POST /servers/{id}/routing/rules", s.handleCreateRoutingRule)
 	admin.HandleFunc("PATCH /routing/rules/{id}", s.handlePatchRoutingRule)
@@ -436,10 +500,25 @@ func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- login ---
+//
+// Two-step login (v0.2, ADR-021): password first, then — when the
+// account has TOTP enabled — the 6-digit authenticator code (or a
+// one-time recovery code, in the same field). Every failure answers
+// the same 401 "invalid credentials", whether the password was
+// wrong, the TOTP code was wrong, or no code was given at all: the
+// response never says which step failed. The frontend therefore
+// always shows the (optional) TOTP field and lets the admin fill it
+// when their account needs it, instead of the server signalling
+// "password correct, now the code".
+//
+// A successful login writes a persistent session row (SQLite, not
+// process memory) that survives a Master restart, and sets the
+// HttpOnly session cookie for the configured lifetime (default 7d).
 
 type loginRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
+	TOTPCode string `json:"totp_code"`
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -448,24 +527,51 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	invalid := func() {
+		http.Error(w, "invalid credentials", http.StatusUnauthorized)
+	}
 	u, err := s.Store.GetUserByUsername(r.Context(), req.Username)
 	if err != nil || u == nil || !CheckPassword(u.PasswordHash, req.Password) {
 		// Same response whether the user exists or the password is wrong.
-		http.Error(w, "invalid credentials", http.StatusUnauthorized)
+		invalid()
 		return
 	}
 	if u.Status != core.StatusActive {
 		http.Error(w, "account disabled", http.StatusForbidden)
 		return
 	}
+	if u.TOTPEnabled {
+		usedRecovery, ok := s.verifySecondFactor(r.Context(), u, req.TOTPCode)
+		if !ok {
+			invalid()
+			return
+		}
+		if usedRecovery {
+			s.audit(r, "login.recovery_code", u.Username, "logged in with a one-time recovery code")
+		}
+	}
 	token, err := NewSessionToken()
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	sessionsMu.Lock()
-	sessions[token] = Session{UserID: u.ID, ExpiresAt: time.Now().Add(24 * time.Hour)}
-	sessionsMu.Unlock()
+	ttl := s.sessionTTLOrDefault()
+	ua := r.UserAgent()
+	if len(ua) > 255 {
+		ua = ua[:255]
+	}
+	sess := &core.Session{
+		TokenHash: HashToken(token), UserID: u.ID, UserAgent: ua,
+		ExpiresAt: time.Now().Add(ttl),
+	}
+	if err := s.Store.CreateSession(r.Context(), sess); err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	// Expired rows are garbage: prune them opportunistically on
+	// login so the sessions table does not grow forever. A prune
+	// failure is not a login failure.
+	_, _ = s.Store.DeleteExpiredSessions(r.Context(), time.Now())
 	http.SetCookie(w, &http.Cookie{
 		Name:     "qiming_session",
 		Value:    token,
@@ -473,7 +579,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: true,
 		Secure:   s.secureCookies, // true only when the Master serves HTTPS (ACME on).
 		SameSite: http.SameSiteLaxMode,
-		MaxAge:   86400,
+		MaxAge:   int(ttl.Seconds()),
 	})
 	_ = s.Store.AppendAudit(r.Context(), &core.AuditLog{
 		ActorUserID: &u.ID, Action: "login", Target: u.Username,
@@ -853,18 +959,18 @@ func (s *Server) buildSubNodes(ctx context.Context, u *core.User) ([]sub.Node, e
 			xhttpHost = stream.XHTTP.Headers.Host
 		}
 		node := sub.Node{
-			Name:        name,
-			Address:     address,
-			Port:        in.Port,
-			Protocol:    in.Protocol,
-			Network:     network,
-			Security:    stream.Security,
-			SNI:         sni,
-			PublicKey:   stream.Reality.PublicKey,
-			ShortID:     stream.Reality.ShortID,
-			Fingerprint: stream.Reality.Fingerprint,
-			WSPath:      stream.WS.Path,
-			WSHost:      wsHost,
+			Name:            name,
+			Address:         address,
+			Port:            in.Port,
+			Protocol:        in.Protocol,
+			Network:         network,
+			Security:        stream.Security,
+			SNI:             sni,
+			PublicKey:       stream.Reality.PublicKey,
+			ShortID:         stream.Reality.ShortID,
+			Fingerprint:     stream.Reality.Fingerprint,
+			WSPath:          stream.WS.Path,
+			WSHost:          wsHost,
 			GRPCServiceName: stream.GRPC.ServiceName,
 			XHTTPPath:       stream.XHTTP.Path,
 			XHTTPMode:       stream.XHTTP.Mode,

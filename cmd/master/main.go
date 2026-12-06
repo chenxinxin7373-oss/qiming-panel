@@ -23,6 +23,7 @@ import (
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/cert"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/core"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/store"
+	"github.com/chenxinxin7373-oss/qiming-panel/internal/totp"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/warp"
 	"github.com/chenxinxin7373-oss/qiming-panel/internal/xrayconf"
 	webassets "github.com/chenxinxin7373-oss/qiming-panel/web"
@@ -113,6 +114,34 @@ func main() {
 
 	apiSrv := api.NewServer(st, version)
 	apiSrv.SetXrayBin(*xrayBin)
+	// Session lifetime (v0.2, ADR-021): QIMING_SESSION_TTL is a Go
+	// duration (default 7 days / 168h, the MMW X default). Sessions
+	// are SQLite rows now, so the value only decides expiry — a
+	// restart no longer logs anyone out.
+	sessionTTL := api.DefaultSessionTTL
+	if v := os.Getenv("QIMING_SESSION_TTL"); v != "" {
+		if d, err := time.ParseDuration(strings.TrimSpace(v)); err != nil || d <= 0 {
+			log.Printf("warning: invalid QIMING_SESSION_TTL %q, using %s", v, sessionTTL)
+		} else {
+			sessionTTL = d
+		}
+	}
+	apiSrv.SetSessionTTL(sessionTTL)
+	// TOTP encryption key (v0.2, ADR-021): QIMING_TOTP_KEY (base64,
+	// 32 bytes) wins; otherwise <data-dir>/totp.key, auto-generated
+	// 0600 on first boot. The key seals enrolled TOTP secrets — a
+	// lost key means re-enrolment, so back it up with the database.
+	totpKey, err := totp.ParseKey(os.Getenv("QIMING_TOTP_KEY"))
+	if err != nil {
+		log.Fatalf("TOTP key: %v", err)
+	}
+	if totpKey == nil {
+		totpKey, err = totp.LoadOrCreateKey(filepath.Join(*dataDir, "totp.key"))
+		if err != nil {
+			log.Fatalf("TOTP key: %v", err)
+		}
+	}
+	apiSrv.SetTOTPKey(totpKey)
 	apiSrv.SetAgentReleasesDir(releasesDir)
 	// The directory Xray's live config lives in — the api server
 	// needs it to write the exported panel-domain certificate files

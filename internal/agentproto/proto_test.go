@@ -44,6 +44,38 @@ func TestEnvelopeBadFrame(t *testing.T) {
 	}
 }
 
+func TestLogRequestResponseRoundTrip(t *testing.T) {
+	req := LogRequest{RequestID: "req-9", MaxLines: 50, Keyword: "failed", Level: "error"}
+	frame, err := MarshalEnvelope("log_request", req)
+	if err != nil {
+		t.Fatalf("MarshalEnvelope: %v", err)
+	}
+	msgType, payload, err := UnmarshalEnvelope(frame)
+	if err != nil || msgType != "log_request" {
+		t.Fatalf("unmarshal: type=%q err=%v", msgType, err)
+	}
+	var back LogRequest
+	if err := json.Unmarshal(payload, &back); err != nil || back != req {
+		t.Fatalf("log_request round-trip mismatch: %+v, %v", back, err)
+	}
+	resp := LogResponse{RequestID: "req-9", Lines: []string{"[Error] x"}, Matched: 1, Exists: true}
+	frame, err = MarshalEnvelope("log_response", resp)
+	if err != nil {
+		t.Fatalf("MarshalEnvelope: %v", err)
+	}
+	msgType, payload, err = UnmarshalEnvelope(frame)
+	if err != nil || msgType != "log_response" {
+		t.Fatalf("unmarshal: type=%q err=%v", msgType, err)
+	}
+	var backResp LogResponse
+	if err := json.Unmarshal(payload, &backResp); err != nil {
+		t.Fatalf("decode log_response: %v", err)
+	}
+	if backResp.RequestID != "req-9" || len(backResp.Lines) != 1 || !backResp.Exists {
+		t.Fatalf("log_response round-trip mismatch: %+v", backResp)
+	}
+}
+
 func TestCommandResultJSON(t *testing.T) {
 	cmd := Command{
 		ID: "cmd-1-v2", InboundID: 1, ConfigVersion: 2,

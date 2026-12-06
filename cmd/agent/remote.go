@@ -107,7 +107,7 @@ type remoteAgent struct {
 	// (the Master re-sends a pending command on every heartbeat
 	// until the Agent reports "started"); an upgrade to a different
 	// version while one is in progress is refused.
-	upgradeMu        sync.Mutex
+	upgradeMu         sync.Mutex
 	upgradeInProgress string
 	// trafficPoller polls this Agent's Xray stats API (ADR-012).
 	// Nil when StatsAPIPort is 0 (no stats API, no collection).
@@ -632,6 +632,32 @@ func (a *remoteAgent) reportUpgradeResult(ctx context.Context, res agentproto.Up
 	}
 }
 
+// handleLogRequest answers one Master log_request (v0.2, ADR-021):
+// the tail of this Agent's own Xray log, with the Master's filters
+// and caps. It only ever reads this Agent's configured log file —
+// the request carries no path. A missing log file is an empty
+// result (Exists=false), not an error: Xray may simply never have
+// started on this node.
+func (a *remoteAgent) handleLogRequest(req agentproto.LogRequest) agentproto.LogResponse {
+	resp := agentproto.LogResponse{RequestID: req.RequestID}
+	res, err := xrayconf.ReadLogTail(a.pm.LogPath(), xrayconf.LogReadOptions{
+		MaxLines: req.MaxLines, Keyword: req.Keyword, Level: req.Level,
+	})
+	if err != nil {
+		resp.Error = err.Error()
+		return resp
+	}
+	resp.Lines = res.Lines
+	if resp.Lines == nil {
+		resp.Lines = []string{}
+	}
+	resp.Matched = res.Matched
+	resp.Truncated = res.Truncated
+	resp.WindowTruncated = res.WindowTruncated
+	resp.Exists = res.Exists
+	return resp
+}
+
 // --- HTTP helpers ---
 
 func (a *remoteAgent) masterURL(path string) string {
@@ -711,7 +737,7 @@ func (a *remoteAgent) pullOnce(ctx context.Context) {
 	reportUpgrade := func(res agentproto.UpgradeResult) { a.reportUpgradeResult(ctx, res) }
 	for _, in := range state.Inbounds {
 		a.handleCommand(agentproto.Command{
-			ID: fmt.Sprintf("pull-%d-v%d", in.InboundID, in.ConfigVersion),
+			ID:        fmt.Sprintf("pull-%d-v%d", in.InboundID, in.ConfigVersion),
 			InboundID: in.InboundID, ConfigVersion: in.ConfigVersion,
 			Kind: "apply_config", DesiredConfig: in.DesiredConfig,
 			Empty: in.Empty, IssuedAt: state.IssuedAt,
@@ -719,7 +745,7 @@ func (a *remoteAgent) pullOnce(ctx context.Context) {
 	}
 	if state.Upgrade != nil {
 		a.handleCommand(agentproto.Command{
-			ID: fmt.Sprintf("upgrade-pull-%s", state.Upgrade.Version),
+			ID:   fmt.Sprintf("upgrade-pull-%s", state.Upgrade.Version),
 			Kind: "upgrade", Upgrade: state.Upgrade, IssuedAt: state.IssuedAt,
 		}, reportResult, reportUpgrade)
 	}
@@ -807,7 +833,7 @@ func (a *remoteAgent) runWS(ctx context.Context) error {
 	hello := agentproto.Hello{
 		ProtocolVersion: agentproto.ProtocolVersion,
 		AgentVersion:    version, Hostname: hostname,
-		Platform: agentPlatform(),
+		Platform:    agentPlatform(),
 		XrayRunning: a.pm.IsRunning(), Applied: a.appliedVersions(),
 	}
 	if err := a.wsSend(conn, "hello", hello); err != nil {
@@ -903,6 +929,17 @@ func (a *remoteAgent) runWS(ctx context.Context) error {
 					func(res agentproto.Result) { _ = wsSend("result", res) },
 					func(res agentproto.UpgradeResult) { _ = wsSend("upgrade_result", res) })
 			}
+		case "log_request":
+			// Remote log fetch (ADR-021): read this node's own
+			// Xray log and answer on the same socket. The reply
+			// carries the request id so the Master can match it
+			// to the waiting admin request.
+			var req agentproto.LogRequest
+			if err := json.Unmarshal(payload, &req); err != nil {
+				log.Printf("agent: bad log_request: %v", err)
+				continue
+			}
+			_ = wsSend("log_response", a.handleLogRequest(req))
 		default:
 			log.Printf("agent: unknown message type %q", msgType)
 		}

@@ -586,7 +586,9 @@ cd .. && make build-go                    # Go embed 嵌进新产物
 
 | 页面 | 主要接口 |
 |---|---|
-| 登录 | `POST /api/v1/login`（401 显示用户名或密码错误，429 提示限流）；`POST /api/v1/logout`（服务端删会话） |
+| 登录 | `POST /api/v1/login`（用户名/密码 + 可选动态码；401 不区分密码错还是码错，429 提示限流）；`POST /api/v1/logout`（服务端删会话） |
+| 安全设置 | TOTP：`POST /api/v1/admin/totp/setup`（取 otpauth 地址与密钥，仅一次）、`POST /api/v1/admin/totp/enable`（验码开启，返回 10 个备用恢复码，仅一次）、`POST /api/v1/admin/totp/disable`（密码 + 码关闭）、`POST /api/v1/admin/totp/recovery-codes`（密码 + 码重生成）；会话：`GET /api/v1/admin/sessions`、`DELETE /api/v1/admin/sessions/{id}`、`POST /api/v1/admin/sessions/revoke-all`（保留当前会话）。会话默认 7 天（`QIMING_SESSION_TTL`），TOTP 密钥文件 `<data-dir>/totp.key` 随库备份（见 `docs/adr/ADR-021.md`） |
+| 日志 | `GET /api/v1/admin/logs?server_id=&lines=&keyword=&level=`（本机读 xray.log，远端走 Agent WebSocket，Agent 离线时 503；最多 1000 行） |
 | 入站管理 | `GET /api/v1/admin/inbounds`、`GET /api/v1/admin/inbounds/{id}/nodes`、`POST /api/v1/admin/inbounds`、`PATCH /api/v1/admin/inbounds/{id}`、`DELETE /api/v1/admin/inbounds/{id}`、`POST /api/v1/admin/inbounds/{id}/apply`（立即下发 / 重试）、`POST /api/v1/admin/inbounds/{id}/clone`（克隆，客户端不复制；带 `target_server_id` 为跨节点克隆）、`POST /api/v1/admin/inbounds/{id}/move`（跨节点移动，客户端跟随）、`POST /api/v1/admin/nodes/{id}/toggle` |
 | 服务器与 Agent 升级 | `GET /api/v1/admin/servers`、`POST /api/v1/admin/servers`、`POST /api/v1/admin/servers/{id}/revoke`、`DELETE /api/v1/admin/servers/{id}`、`GET/POST /api/v1/admin/agent/releases`（上传/列出 Agent 发布）、`POST /api/v1/admin/servers/{id}/upgrade`（一键升级 Agent） |
 | 用户与套餐 | `GET/POST /api/v1/admin/users`、`GET/POST /api/v1/admin/plans`、`GET/PATCH/DELETE /api/v1/admin/plans/{id}`、`PATCH /api/v1/admin/users/{id}`、`POST /api/v1/admin/users/{id}/password`、`DELETE /api/v1/admin/users/{id}` |
@@ -602,6 +604,7 @@ cd .. && make build-go                    # Go embed 嵌进新产物
 ## 数据与备份
 
 - SQLite 文件：`./data/qiming.db`（`QIMING_DB_DSN` 可改路径）
+- TOTP 密钥文件：`./data/totp.key`（0600，首次启动自动生成；**随数据库一起备份**，丢了它就要重新绑定全部验证器）
 - Xray 配置：`./data/xray/config.json`，备份保留最近 5 份于 `./data/xray/backups/`
 - Agent 托管的 Xray 进程：`./data/xray/xray.pid`、`./data/xray/xray.log`
 - 备份整库：打包 `./data/` 即可迁移；升级前先备份，migration 失败自动中止。

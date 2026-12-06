@@ -12,8 +12,10 @@ import UserDetailPage from './pages/UserDetailPage'
 import CertPage from './pages/CertPage'
 import AuditPage from './pages/AuditPage'
 import TelegramPage from './pages/TelegramPage'
+import SecurityPage from './pages/SecurityPage'
+import LogsPage from './pages/LogsPage'
 
-type View = 'inbounds' | 'routing' | 'outbounds' | 'probe' | 'servers' | 'users' | 'userDetail' | 'cert' | 'audit' | 'telegram'
+type View = 'inbounds' | 'routing' | 'outbounds' | 'probe' | 'servers' | 'users' | 'userDetail' | 'cert' | 'audit' | 'telegram' | 'security' | 'logs'
 
 export default function App() {
   const [health, setHealth] = useState('检查中…')
@@ -24,6 +26,12 @@ export default function App() {
   const [selectedUser, setSelectedUser] = useState<number | null>(null)
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  // Optional second factor (ADR-021): shown always, filled only
+  // when the account has TOTP on. The server answers every login
+  // failure with the same 401, so the field is never shown or
+  // hidden based on the server's answer — the admin just fills it
+  // when their account needs it (a recovery code goes here too).
+  const [totpCode, setTotpCode] = useState('')
   const [loginErr, setLoginErr] = useState('')
   const [loggingIn, setLoggingIn] = useState(false)
 
@@ -65,12 +73,13 @@ export default function App() {
     setLoginErr('')
     setLoggingIn(true)
     try {
-      const m = await api.post<Me>('/api/v1/login', { username, password })
+      const m = await api.post<Me>('/api/v1/login', { username, password, totp_code: totpCode || undefined })
       setMe(m)
       setPassword('')
+      setTotpCode('')
       await probe()
     } catch (err) {
-      if (err instanceof AuthError) setLoginErr('用户名或密码错误')
+      if (err instanceof AuthError) setLoginErr('用户名、密码或动态码错误（已开启双因素认证时请填写动态码或备用恢复码）')
       else if (err instanceof ApiError && err.status === 429) setLoginErr('登录过于频繁，请稍后再试')
       else setLoginErr(err instanceof Error ? err.message : '登录失败')
     } finally {
@@ -123,6 +132,16 @@ export default function App() {
               onChange={(e) => setPassword(e.target.value)}
               autoComplete="current-password"
               required
+            />
+          </label>
+          <label className="field">
+            <span>动态码（仅已开启双因素认证的账号需要；手机丢失时填备用恢复码）</span>
+            <input
+              value={totpCode}
+              onChange={(e) => setTotpCode(e.target.value)}
+              autoComplete="one-time-code"
+              inputMode="numeric"
+              placeholder="6 位动态码或备用恢复码"
             />
           </label>
           <ErrorBox msg={loginErr} />
@@ -245,8 +264,28 @@ export default function App() {
         >
           Telegram
         </button>
+        <button
+          className={view === 'security' ? 'nav-btn active' : 'nav-btn'}
+          onClick={() => {
+            setView('security')
+            setSelectedUser(null)
+          }}
+        >
+          安全设置
+        </button>
+        <button
+          className={view === 'logs' ? 'nav-btn active' : 'nav-btn'}
+          onClick={() => {
+            setView('logs')
+            setSelectedUser(null)
+          }}
+        >
+          日志
+        </button>
       </nav>
       {view === 'inbounds' && <InboundsPage onAuthError={handleAuthError} />}
+      {view === 'security' && <SecurityPage onAuthError={handleAuthError} />}
+      {view === 'logs' && <LogsPage onAuthError={handleAuthError} />}
       {view === 'routing' && <RoutingPage onAuthError={handleAuthError} />}
       {view === 'outbounds' && <OutboundsPage onAuthError={handleAuthError} />}
       {view === 'probe' && <ProbePage onAuthError={handleAuthError} />}

@@ -56,7 +56,9 @@ Xray-core 版本：**v26.11.9**（XTLS/Xray-core，2026-11-09），见 `.tools/x
 
 打开 http://127.0.0.1:12889/ ，用初始管理员登录（首次启动见启动日志或 `QIMING_ADMIN_USER` / `QIMING_ADMIN_PASSWORD`），进入管理页：
 
-- **登录页**：用户名 / 密码，`POST /api/v1/login`，会话是 HttpOnly cookie（`qiming_session`）；未登录访问管理页自动回登录页；退出调用 `POST /api/v1/logout`，服务端会话真正删除。
+- **登录页**：用户名 / 密码 + 可选动态码，`POST /api/v1/login`，会话是 HttpOnly cookie（`qiming_session`）；未登录访问管理页自动回登录页；退出调用 `POST /api/v1/logout`，服务端会话真正删除。已开启双因素认证的账号登录时还要填 6 位动态码（或备用恢复码），密码错、码错、没给码都返回同一个 401，不区分哪一步错。
+- **安全设置**：双因素认证（TOTP）开启/关闭、备用恢复码（只显示一次，哈希存储、一次性）、登录会话列表与吊销（单吊销 / 吊销其他全部）。会话存在 SQLite 里，默认 7 天（`QIMING_SESSION_TTL` 可配），重启面板后仍然有效；TOTP 密钥 AES-256-GCM 加密存储，密钥文件在 `<data-dir>/totp.key`（`QIMING_TOTP_KEY` 可覆盖），见 `docs/adr/ADR-021.md`。
+- **日志**：Xray 日志查看页，本机读 `<xray-config-dir>/xray.log`，远端服务器走 Agent 的 WebSocket 取（Agent 离线时明确报不可用，不显示过期日志）；行数/关键字/级别过滤，单次最多 1000 行。
 - **入站管理**：列表（协议、端口、客户端数、config_version、sync_status——pending 显示“待下发到 Xray”，syncing 显示“下发中…”，failed 显示失败原因 + “重试下发”按钮；每行“复制链接”“测延迟”“克隆”）、新建默认**简易模式**（先选协议：VLESS（TCP/WS/gRPC/XHTTP）/ Trojan（TCP/gRPC）/ VMess（TCP/WS/TLS）/ Hysteria2（UDP + TLS）/ Shadowsocks / SOCKS5，传输与安全层只显示该协议的合法组合——非法组合根本选不出来；再只填服务器、节点名、端口、REALITY 域名、指纹——SS 只选加密方法，默认 2022-blake3-aes-256-gcm；VMess 的 WS 只填路径和 Host；VLESS WS/XHTTP+TLS、VMess+TLS 与 Trojan+TLS 用面板域名的 ACME 证书，不用填域名和密钥；SOCKS5 只填端口；密钥对与 shortId 由服务器自动生成；端口提交前预检占用、域名可探测延迟选最优）、**专家模式**保留手写 settings / stream_settings JSON（协议下拉 vless / trojan / vmess / hysteria2 / shadowsocks / socks5）、编辑（简易模板建的入站用简易表单改，换域名不换密钥，SS 编辑不丢服务端密钥；保存后 version+1、自动下发）、停用、节点开关、每行“立即下发”按钮（手动触发一次下发）。入站是节点的唯一事实来源，没有单独创建节点的入口。入站变 pending 后约 1 秒内自动下发，列表每 2 秒静默刷新直到状态落定（synced/failed），无需手动轮询。
 - **用户与套餐**：用户列表与创建（密码至少 8 位）、改状态/套餐/到期/流量、改密码、停用（级联禁用 clients、吊销订阅）；重新启用会恢复 grants（订阅 token 不恢复，需重新签发）。套餐列表与创建、编辑、删除（仍有用户引用时拒绝删除）。列表里永远不出现 `password_hash`。
 - **审计日志**：全部写操作与扫描器状态变更的列表，按操作者（用户 ID）/ 操作 / 对象类型筛选，分页查看；只追加、不删除。

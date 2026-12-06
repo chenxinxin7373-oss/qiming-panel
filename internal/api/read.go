@@ -70,16 +70,18 @@ func (s *Server) handleListInboundNodes(w http.ResponseWriter, r *http.Request) 
 
 // POST /api/v1/logout — deletes the server-side session and clears the
 // cookie. The UI calls this on 退出; without it a "logout" would only
-// hide the page while the cookie stayed valid for up to 24h.
+// hide the page while the cookie stayed valid for up to 7 days.
+// Sessions are persistent (ADR-021), so the delete hits SQLite —
+// the row is gone even if the Master restarts afterwards.
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie("qiming_session"); err == nil && c.Value != "" {
-		sessionsMu.Lock()
-		delete(sessions, c.Value)
-		sessionsMu.Unlock()
+		if sess, err := s.Store.GetSessionByTokenHash(r.Context(), HashToken(c.Value)); err == nil && sess != nil {
+			_ = s.Store.DeleteSession(r.Context(), sess.ID)
+		}
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name: "qiming_session", Value: "", Path: "/",
-		HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		HttpOnly: true, Secure: s.secureCookies, SameSite: http.SameSiteLaxMode,
 		MaxAge: -1, Expires: time.Unix(0, 0),
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"logged_out": true})

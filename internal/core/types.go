@@ -25,18 +25,44 @@ const (
 
 // User — users table. traffic_limit_bytes is the plan-derived quota in
 // effect for this user; expires_at is the package expiry.
+//
+// TOTP (v0.2, ADR-021): TOTPEnabled marks an enrolled authenticator.
+// TOTPSecretEnc is the AES-256-GCM ciphertext of the base32 secret
+// (never plaintext, never a hash — verification needs the secret
+// itself); TOTPPendingSecretEnc is the not-yet-verified secret from
+// setup, promoted to TOTPSecretEnc only after one code verifies.
 type User struct {
-	ID                int64      `json:"id"`
-	Username          string     `json:"username"`
-	PasswordHash      string     `json:"-"`
-	Role              Role       `json:"role"`
-	Status            Status     `json:"status"`
-	PlanID            *int64     `json:"plan_id,omitempty"`
-	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
-	TrafficLimitBytes int64      `json:"traffic_limit_bytes"`
-	TrafficResetDay   int        `json:"traffic_reset_day"`
-	CreatedAt         time.Time  `json:"created_at"`
-	UpdatedAt         time.Time  `json:"updated_at"`
+	ID                   int64      `json:"id"`
+	Username             string     `json:"username"`
+	PasswordHash         string     `json:"-"`
+	Role                 Role       `json:"role"`
+	Status               Status     `json:"status"`
+	PlanID               *int64     `json:"plan_id,omitempty"`
+	ExpiresAt            *time.Time `json:"expires_at,omitempty"`
+	TrafficLimitBytes    int64      `json:"traffic_limit_bytes"`
+	TrafficResetDay      int        `json:"traffic_reset_day"`
+	TOTPEnabled          bool       `json:"totp_enabled"`
+	TOTPSecretEnc        string     `json:"-"`
+	TOTPPendingSecretEnc string     `json:"-"`
+	TOTPEnabledAt        *time.Time `json:"totp_enabled_at,omitempty"`
+	CreatedAt            time.Time  `json:"created_at"`
+	UpdatedAt            time.Time  `json:"updated_at"`
+}
+
+// Session — sessions table (v0.2, ADR-021): one login session. Only
+// the SHA-256 hash of the token is stored (same pattern as
+// subscription / agent tokens); the plaintext lives only in the
+// HttpOnly cookie. Username is joined from users for the admin
+// session list and is never a stored column.
+type Session struct {
+	ID         int64     `json:"id"`
+	TokenHash  string    `json:"-"`
+	UserID     int64     `json:"user_id"`
+	Username   string    `json:"username,omitempty"`
+	UserAgent  string    `json:"user_agent,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
 }
 
 // Plan — plans table. price_note is a note only; the open-source edition
@@ -67,21 +93,21 @@ type Plan struct {
 // machine for a one-click Agent upgrade (ADR-017): idle | pending |
 // upgrading | failed | done.
 type Server struct {
-	ID             int64      `json:"id"`
-	Name           string     `json:"name"`
-	Address        string     `json:"address"`
-	AgentTokenHash string     `json:"-"`
-	AgentVersion   string     `json:"agent_version,omitempty"`
-	LastSeenAt     *time.Time `json:"last_seen_at,omitempty"`
-	Status         string     `json:"status"`
-	IsLocal        bool       `json:"is_local"`
-	XrayRunning    bool       `json:"xray_running"`
-	AgentPlatform  string     `json:"agent_platform,omitempty"`
-	UpgradeStatus  string     `json:"upgrade_status,omitempty"`
-	UpgradeTargetVersion string `json:"upgrade_target_version,omitempty"`
-	UpgradeError   string     `json:"upgrade_error,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID                   int64      `json:"id"`
+	Name                 string     `json:"name"`
+	Address              string     `json:"address"`
+	AgentTokenHash       string     `json:"-"`
+	AgentVersion         string     `json:"agent_version,omitempty"`
+	LastSeenAt           *time.Time `json:"last_seen_at,omitempty"`
+	Status               string     `json:"status"`
+	IsLocal              bool       `json:"is_local"`
+	XrayRunning          bool       `json:"xray_running"`
+	AgentPlatform        string     `json:"agent_platform,omitempty"`
+	UpgradeStatus        string     `json:"upgrade_status,omitempty"`
+	UpgradeTargetVersion string     `json:"upgrade_target_version,omitempty"`
+	UpgradeError         string     `json:"upgrade_error,omitempty"`
+	CreatedAt            time.Time  `json:"created_at"`
+	UpdatedAt            time.Time  `json:"updated_at"`
 }
 
 // Inbound — inbounds table. Settings / StreamSettings are JSON blobs
@@ -257,7 +283,7 @@ type Outbound struct {
 	ID        int64     `json:"id"`
 	ServerID  int64     `json:"server_id"`
 	Name      string    `json:"name"`
-	Kind      string    `json:"kind"` // vless | trojan | shadowsocks | vmess | warp
+	Kind      string    `json:"kind"`     // vless | trojan | shadowsocks | vmess | warp
 	Settings  string    `json:"settings"` // JSON
 	Enabled   bool      `json:"enabled"`
 	Sort      int       `json:"sort"`

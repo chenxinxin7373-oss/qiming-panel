@@ -526,6 +526,17 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 			if err := s.applyUpgradeResult(r.Context(), sv.ID, ures); err != nil {
 				log.Printf("agent: server %d upgrade result: %v", sv.ID, err)
 			}
+		case "log_response":
+			// Remote log fetch answer (ADR-021): hand it to the
+			// HTTP handler waiting on the request id. An
+			// unsolicited reply (no waiter) is dropped, never
+			// treated as an error.
+			var lresp agentproto.LogResponse
+			if err := json.Unmarshal(payload, &lresp); err != nil {
+				log.Printf("agent: server %d sent a bad log_response: %v", sv.ID, err)
+				continue
+			}
+			s.deliverAgentLogResponse(lresp)
 		case "heartbeat":
 			var hb agentproto.Heartbeat
 			if err := json.Unmarshal(payload, &hb); err != nil {
@@ -742,7 +753,8 @@ type registerServerRequest struct {
 // its Agent token. The plaintext token is returned exactly once, in
 // this response; the database stores only its SHA-256 hash (same
 // pattern as subscription tokens). The Agent runs with:
-//   qiming-agent -master http://<master>:12889 -token <token>
+//
+//	qiming-agent -master http://<master>:12889 -token <token>
 func (s *Server) handleRegisterServer(w http.ResponseWriter, r *http.Request) {
 	var req registerServerRequest
 	if !decodeJSONBody(w, r, &req) {
@@ -851,4 +863,3 @@ func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, "server.delete", fmt.Sprintf("server:%d", id), fmt.Sprintf("name=%s", sv.Name))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
-

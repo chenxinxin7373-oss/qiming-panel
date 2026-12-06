@@ -42,6 +42,10 @@ func NewProcessManager(xrayBin, configDir string) *ProcessManager {
 
 func (pm *ProcessManager) pidFile() string { return filepath.Join(pm.ConfigDir, "xray.pid") }
 func (pm *ProcessManager) logFile() string { return filepath.Join(pm.ConfigDir, "xray.log") }
+
+// LogPath is the managed Xray process's log file (v0.2, ADR-021):
+// the log viewer reads this file, and only this file.
+func (pm *ProcessManager) LogPath() string { return pm.logFile() }
 func (pm *ProcessManager) configPath() string {
 	return filepath.Join(pm.ConfigDir, "config.json")
 }

@@ -29,9 +29,56 @@ type Store interface {
 	ProbeStore
 	RoutingStore
 	WarpStore
+	SessionStore
+	TOTPStore
 	// Migrate applies versioned migrations; Close releases the handle.
 	Migrate(ctx context.Context) error
 	Close() error
+}
+
+// SessionStore is the persistent-session surface (v0.2, ADR-021):
+// sessions live in SQLite, not in a process-memory map, so a Master
+// restart keeps logins alive and every session can be revoked.
+type SessionStore interface {
+	// CreateSession inserts one session (TokenHash is the SHA-256
+	// of the plaintext token; the plaintext is never stored).
+	CreateSession(ctx context.Context, s *core.Session) error
+	// GetSessionByTokenHash resolves a presented token (already
+	// hashed by the caller) or (nil, nil) when unknown.
+	GetSessionByTokenHash(ctx context.Context, tokenHash string) (*core.Session, error)
+	// ListSessions returns every session, newest last-seen first,
+	// with Username joined in for the admin page.
+	ListSessions(ctx context.Context) ([]core.Session, error)
+	// DeleteSession revokes one session by id.
+	DeleteSession(ctx context.Context, id int64) error
+	// DeleteSessionsByUserExcept revokes all of one user's sessions
+	// except exceptID (0 = all of them).
+	DeleteSessionsByUserExcept(ctx context.Context, userID, exceptID int64) (int64, error)
+	// DeleteAllSessionsExcept revokes every session except exceptID
+	// (0 = all of them) — the admin "revoke all" hammer.
+	DeleteAllSessionsExcept(ctx context.Context, exceptID int64) (int64, error)
+	// DeleteExpiredSessions removes sessions past expires_at.
+	DeleteExpiredSessions(ctx context.Context, now time.Time) (int64, error)
+	// TouchSession refreshes last_seen_at (throttled by the caller:
+	// the middleware only touches when the last touch is stale).
+	TouchSession(ctx context.Context, id int64, at time.Time) error
+}
+
+// TOTPStore is the recovery-code surface (v0.2, ADR-021). The TOTP
+// secret itself lives on core.User (encrypted) and is written via
+// UpdateUser; only the one-time recovery codes need their own
+// table: each code is stored as a SHA-256 hash and consumed
+// atomically, so a code can never be used twice.
+type TOTPStore interface {
+	// CreateRecoveryCodes replaces a user's codes with the given
+	// hashes (old codes — used or not — are deleted first).
+	CreateRecoveryCodes(ctx context.Context, userID int64, hashes []string) error
+	// UseRecoveryCode atomically marks one unused code as used and
+	// reports whether it matched. The atomic UPDATE is what makes
+	// a code single-use under concurrency.
+	UseRecoveryCode(ctx context.Context, userID int64, codeHash string, at time.Time) (bool, error)
+	// CountUnusedRecoveryCodes reports how many codes are left.
+	CountUnusedRecoveryCodes(ctx context.Context, userID int64) (int, error)
 }
 
 type UserStore interface {

@@ -409,30 +409,37 @@ func (s *SQLiteStore) CreateUser(ctx context.Context, u *core.User) error {
 func scanUser(row *sql.Row) (*core.User, error) {
 	var u core.User
 	var planID sql.NullInt64
-	var expires sql.NullTime
+	var expires, totpEnabledAt sql.NullTime
+	var totpEnabled int
 	err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.Status,
-		&planID, &expires, &u.TrafficLimitBytes, &u.TrafficResetDay, &u.CreatedAt, &u.UpdatedAt)
+		&planID, &expires, &u.TrafficLimitBytes, &u.TrafficResetDay,
+		&u.TOTPSecretEnc, &u.TOTPPendingSecretEnc, &totpEnabled, &totpEnabledAt,
+		&u.CreatedAt, &u.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
 	u.PlanID = ptrInt64(planID)
 	u.ExpiresAt = ptrTime(expires)
+	u.TOTPEnabled = totpEnabled != 0
+	u.TOTPEnabledAt = ptrTime(totpEnabledAt)
 	return &u, nil
 }
 
+const userCols = `id,username,password_hash,role,status,plan_id,expires_at,traffic_limit_bytes,traffic_reset_day,totp_secret_enc,totp_pending_secret_enc,totp_enabled,totp_enabled_at,created_at,updated_at`
+
 func (s *SQLiteStore) GetUserByID(ctx context.Context, id int64) (*core.User, error) {
 	return scanUser(s.db.QueryRowContext(ctx,
-		`SELECT id,username,password_hash,role,status,plan_id,expires_at,traffic_limit_bytes,traffic_reset_day,created_at,updated_at FROM users WHERE id = ?`, id))
+		`SELECT `+userCols+` FROM users WHERE id = ?`, id))
 }
 
 func (s *SQLiteStore) GetUserByUsername(ctx context.Context, username string) (*core.User, error) {
 	return scanUser(s.db.QueryRowContext(ctx,
-		`SELECT id,username,password_hash,role,status,plan_id,expires_at,traffic_limit_bytes,traffic_reset_day,created_at,updated_at FROM users WHERE username = ?`, username))
+		`SELECT `+userCols+` FROM users WHERE username = ?`, username))
 }
 
 func (s *SQLiteStore) ListUsers(ctx context.Context) ([]core.User, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,username,password_hash,role,status,plan_id,expires_at,traffic_limit_bytes,traffic_reset_day,created_at,updated_at FROM users ORDER BY id`)
+		`SELECT `+userCols+` FROM users ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -441,13 +448,18 @@ func (s *SQLiteStore) ListUsers(ctx context.Context) ([]core.User, error) {
 	for rows.Next() {
 		var u core.User
 		var planID sql.NullInt64
-		var expires sql.NullTime
+		var expires, totpEnabledAt sql.NullTime
+		var totpEnabled int
 		if err := rows.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.Status,
-			&planID, &expires, &u.TrafficLimitBytes, &u.TrafficResetDay, &u.CreatedAt, &u.UpdatedAt); err != nil {
+			&planID, &expires, &u.TrafficLimitBytes, &u.TrafficResetDay,
+			&u.TOTPSecretEnc, &u.TOTPPendingSecretEnc, &totpEnabled, &totpEnabledAt,
+			&u.CreatedAt, &u.UpdatedAt); err != nil {
 			return nil, err
 		}
 		u.PlanID = ptrInt64(planID)
 		u.ExpiresAt = ptrTime(expires)
+		u.TOTPEnabled = totpEnabled != 0
+		u.TOTPEnabledAt = ptrTime(totpEnabledAt)
 		out = append(out, u)
 	}
 	return out, rows.Err()
@@ -455,9 +467,10 @@ func (s *SQLiteStore) ListUsers(ctx context.Context) ([]core.User, error) {
 
 func (s *SQLiteStore) UpdateUser(ctx context.Context, u *core.User) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE users SET username=?,password_hash=?,role=?,status=?,plan_id=?,expires_at=?,traffic_limit_bytes=?,traffic_reset_day=?,updated_at=datetime('now') WHERE id=?`,
+		`UPDATE users SET username=?,password_hash=?,role=?,status=?,plan_id=?,expires_at=?,traffic_limit_bytes=?,traffic_reset_day=?,totp_secret_enc=?,totp_pending_secret_enc=?,totp_enabled=?,totp_enabled_at=?,updated_at=datetime('now') WHERE id=?`,
 		u.Username, u.PasswordHash, u.Role, u.Status, nullInt64(u.PlanID), nullTime(u.ExpiresAt),
-		u.TrafficLimitBytes, u.TrafficResetDay, u.ID)
+		u.TrafficLimitBytes, u.TrafficResetDay, u.TOTPSecretEnc, u.TOTPPendingSecretEnc,
+		boolToInt(u.TOTPEnabled), nullTime(u.TOTPEnabledAt), u.ID)
 	return err
 }
 
@@ -876,7 +889,7 @@ func (s *SQLiteStore) SetClientPassword(ctx context.Context, id int64, password 
 }
 
 // ListClientsWithEmptyPassword returns pre-007 rows (password IS NULL
-// or '') for the startup backfill (ADR-009). The uuid is never used
+// or ”) for the startup backfill (ADR-009). The uuid is never used
 // here — only the row id matters.
 func (s *SQLiteStore) ListClientsWithEmptyPassword(ctx context.Context) ([]core.Client, error) {
 	rows, err := s.db.QueryContext(ctx,
@@ -1228,7 +1241,10 @@ func (s *SQLiteStore) PruneProbeHistory(ctx context.Context, olderThan time.Time
 		if err != nil {
 			return total, err
 		}
-		type target struct{ typ string; id int64 }
+		type target struct {
+			typ string
+			id  int64
+		}
 		var targets []target
 		for rows.Next() {
 			var t target
@@ -1929,6 +1945,146 @@ func (s *SQLiteStore) ReplaceDatabase(ctx context.Context, srcPath string) (stri
 	_ = os.Remove(s.dsn + "-wal")
 	_ = os.Remove(s.dsn + "-shm")
 	return backupPath, nil
+}
+
+// --- sessions + TOTP recovery codes (v0.2, ADR-021) ---
+
+const sessionCols = `s.id,s.token_hash,s.user_id,u.username,s.user_agent,s.created_at,s.last_seen_at,s.expires_at`
+
+func scanSessionRow(rows *sql.Rows) (core.Session, error) {
+	var sess core.Session
+	err := rows.Scan(&sess.ID, &sess.TokenHash, &sess.UserID, &sess.Username,
+		&sess.UserAgent, &sess.CreatedAt, &sess.LastSeenAt, &sess.ExpiresAt)
+	return sess, err
+}
+
+func (s *SQLiteStore) CreateSession(ctx context.Context, sess *core.Session) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO sessions (token_hash,user_id,user_agent,expires_at) VALUES (?,?,?,?)`,
+		sess.TokenHash, sess.UserID, sess.UserAgent, sess.ExpiresAt)
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	sess.ID = id
+	_ = s.db.QueryRowContext(ctx,
+		`SELECT created_at, last_seen_at FROM sessions WHERE id=?`, id).Scan(&sess.CreatedAt, &sess.LastSeenAt)
+	return nil
+}
+
+func (s *SQLiteStore) GetSessionByTokenHash(ctx context.Context, tokenHash string) (*core.Session, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+sessionCols+` FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?`, tokenHash)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, nil
+	}
+	sess, err := scanSessionRow(rows)
+	if err != nil {
+		return nil, err
+	}
+	return &sess, rows.Err()
+}
+
+func (s *SQLiteStore) ListSessions(ctx context.Context) ([]core.Session, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+sessionCols+` FROM sessions s JOIN users u ON u.id=s.user_id ORDER BY s.last_seen_at DESC, s.id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Session{}
+	for rows.Next() {
+		sess, err := scanSessionRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) DeleteSession(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id=?`, id)
+	return err
+}
+
+func (s *SQLiteStore) DeleteSessionsByUserExcept(ctx context.Context, userID, exceptID int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM sessions WHERE user_id=? AND id<>?`, userID, exceptID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *SQLiteStore) DeleteAllSessionsExcept(ctx context.Context, exceptID int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id<>?`, exceptID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *SQLiteStore) DeleteExpiredSessions(ctx context.Context, now time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at<=?`, now)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *SQLiteStore) TouchSession(ctx context.Context, id int64, at time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET last_seen_at=? WHERE id=?`, at, id)
+	return err
+}
+
+func (s *SQLiteStore) CreateRecoveryCodes(ctx context.Context, userID int64, hashes []string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM totp_recovery_codes WHERE user_id=?`, userID); err != nil {
+		return err
+	}
+	for _, h := range hashes {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO totp_recovery_codes (user_id,code_hash) VALUES (?,?)`, userID, h); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// UseRecoveryCode marks one unused code as used, atomically: the
+// WHERE clause requires used_at IS NULL, so two concurrent uses of
+// the same code can only ever mark one row — the second sees zero
+// rows affected and fails closed.
+func (s *SQLiteStore) UseRecoveryCode(ctx context.Context, userID int64, codeHash string, at time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE totp_recovery_codes SET used_at=? WHERE user_id=? AND code_hash=? AND used_at IS NULL`,
+		at, userID, codeHash)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+func (s *SQLiteStore) CountUnusedRecoveryCodes(ctx context.Context, userID int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM totp_recovery_codes WHERE user_id=? AND used_at IS NULL`, userID).Scan(&n)
+	return n, err
 }
 
 // Compile-time check: SQLiteStore implements Store.

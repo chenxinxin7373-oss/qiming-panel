@@ -80,36 +80,68 @@ type UpgradeResult struct {
 	AgentVersion  string `json:"agent_version"`
 }
 
+// --- v0.2 log viewing (docs/adr/ADR-021.md) ---
+//
+// Message types:
+//   - "log_request":  Master -> Agent. Wraps a LogRequest: fetch the
+//     tail of this Agent's Xray log, with the same filters and caps
+//     the Master's local log endpoint applies.
+//   - "log_response": Agent -> Master. Wraps a LogResponse: the
+//     filtered tail, or an error. The RequestID echoes the request
+//     so the Master can match an out-of-order reply to its waiter.
+//
+// Remote logs need the live WebSocket: the HTTP pull channel has no
+// request/response round-trip for an ad-hoc read (a heartbeat answer
+// can only carry desired state), so a disconnected Agent's logs are
+// reported unavailable instead of silently stale.
+type LogRequest struct {
+	RequestID string `json:"request_id"`
+	MaxLines  int    `json:"max_lines"`
+	Keyword   string `json:"keyword,omitempty"`
+	Level     string `json:"level,omitempty"`
+}
+
+// LogResponse is the Agent's answer to a LogRequest.
+type LogResponse struct {
+	RequestID       string   `json:"request_id"`
+	Lines           []string `json:"lines"`
+	Matched         int      `json:"matched"`
+	Truncated       bool     `json:"truncated"`
+	WindowTruncated bool     `json:"window_truncated"`
+	Exists          bool     `json:"exists"`
+	Error           string   `json:"error,omitempty"`
+}
+
 // Result is the Agent's reply to a Command.
 type Result struct {
-	CommandID     string    `json:"command_id"`
-	InboundID     int64     `json:"inbound_id,omitempty"`
-	ConfigVersion int64     `json:"config_version"`
-	OK            bool      `json:"ok"`
-	Error         string    `json:"error,omitempty"`
+	CommandID     string `json:"command_id"`
+	InboundID     int64  `json:"inbound_id,omitempty"`
+	ConfigVersion int64  `json:"config_version"`
+	OK            bool   `json:"ok"`
+	Error         string `json:"error,omitempty"`
 	// Empty echoes the Command's Empty flag so the Master records
 	// the "empty:" marker without re-deriving it.
-	Empty         bool      `json:"empty,omitempty"`
-	AppliedAt     time.Time `json:"applied_at"`
-	AgentVersion  string    `json:"agent_version"`
+	Empty        bool      `json:"empty,omitempty"`
+	AppliedAt    time.Time `json:"applied_at"`
+	AgentVersion string    `json:"agent_version"`
 	// Platform is the GOOS/GOARCH this Agent runs on (ADR-017):
 	// the Master records it on the server row so the admin knows
 	// which release binary an upgrade needs.
-	Platform      string    `json:"platform,omitempty"`
+	Platform string `json:"platform,omitempty"`
 }
 
 // Report is the Agent's periodic status + traffic push.
 type Report struct {
-	ServerID    int64     `json:"server_id"`
-	AgentVersion string   `json:"agent_version"`
-	Online      bool      `json:"online"`
+	ServerID     int64  `json:"server_id"`
+	AgentVersion string `json:"agent_version"`
+	Online       bool   `json:"online"`
 	// Traffic is per-user bytes since the last report; the Master
 	// aggregates, the Agent never decides quota (doc §6).
-	Traffic     []TrafficSample `json:"traffic,omitempty"`
+	Traffic []TrafficSample `json:"traffic,omitempty"`
 	// Host is a minimal host snapshot; detailed probing is v0.2.
-	CPUPercent  float64   `json:"cpu_percent,omitempty"`
-	MemPercent  float64   `json:"mem_percent,omitempty"`
-	ReportedAt  time.Time `json:"reported_at"`
+	CPUPercent float64   `json:"cpu_percent,omitempty"`
+	MemPercent float64   `json:"mem_percent,omitempty"`
+	ReportedAt time.Time `json:"reported_at"`
 }
 
 // TrafficSample is one user's traffic delta since the Agent's last
@@ -139,9 +171,9 @@ type InboundTrafficSample struct {
 // for a long-lived per-server token (doc §5). The token itself is never
 // stored in plaintext on the Master — only its hash (see store.servers).
 type Registration struct {
-	OneTimeCode string `json:"one_time_code"`
+	OneTimeCode  string `json:"one_time_code"`
 	AgentVersion string `json:"agent_version"`
-	Hostname    string `json:"hostname,omitempty"`
+	Hostname     string `json:"hostname,omitempty"`
 }
 
 // --- v0.2 transport (docs/adr/ADR-005.md) ---
@@ -169,6 +201,8 @@ type Registration struct {
 //     succeeded (already on the target version) or failed. A
 //     successful binary swap is reported by the new process's hello
 //     instead, not by this message.
+//   - "log_request":  Master -> Agent. Wraps a LogRequest (ADR-021).
+//   - "log_response": Agent -> Master. Wraps a LogResponse (ADR-021).
 //
 // HeartbeatInterval is how often the Agent reports in; OfflineAfter is
 // how long without any authenticated agent contact before the Master
@@ -218,13 +252,13 @@ type AppliedVersion struct {
 
 // Hello is the Agent's first frame on a new WebSocket connection.
 type Hello struct {
-	ProtocolVersion int64            `json:"protocol_version"`
-	AgentVersion    string           `json:"agent_version"`
-	Hostname        string           `json:"hostname,omitempty"`
+	ProtocolVersion int64  `json:"protocol_version"`
+	AgentVersion    string `json:"agent_version"`
+	Hostname        string `json:"hostname,omitempty"`
 	// Platform is the GOOS/GOARCH this Agent runs on (ADR-017).
-	Platform        string           `json:"platform,omitempty"`
-	XrayRunning     bool             `json:"xray_running"`
-	Applied         []AppliedVersion `json:"applied,omitempty"`
+	Platform    string           `json:"platform,omitempty"`
+	XrayRunning bool             `json:"xray_running"`
+	Applied     []AppliedVersion `json:"applied,omitempty"`
 }
 
 // Heartbeat is the Agent's periodic liveness report (also sent over
@@ -235,14 +269,14 @@ type Hello struct {
 // traffic (first poll after an Agent restart seeds the baselines)
 // simply has empty lists — the absence is normal, not a gap.
 type Heartbeat struct {
-	AgentVersion string           `json:"agent_version"`
+	AgentVersion string `json:"agent_version"`
 	// Platform is the GOOS/GOARCH this Agent runs on (ADR-017).
-	Platform     string           `json:"platform,omitempty"`
-	XrayRunning  bool             `json:"xray_running"`
-	Applied      []AppliedVersion `json:"applied,omitempty"`
-	Traffic      []TrafficSample        `json:"traffic,omitempty"`
+	Platform       string                 `json:"platform,omitempty"`
+	XrayRunning    bool                   `json:"xray_running"`
+	Applied        []AppliedVersion       `json:"applied,omitempty"`
+	Traffic        []TrafficSample        `json:"traffic,omitempty"`
 	InboundTraffic []InboundTrafficSample `json:"inbound_traffic,omitempty"`
-	ReportedAt   time.Time        `json:"reported_at"`
+	ReportedAt     time.Time              `json:"reported_at"`
 }
 
 // Commands is the Master's reply to a hello or heartbeat: every
@@ -264,9 +298,9 @@ type PullInbound struct {
 // The Agent applies any entry whose version is newer than what it
 // has applied, and reports each outcome via POST /api/v1/agent/result.
 type PullState struct {
-	ServerID  int64         `json:"server_id"`
-	Inbounds  []PullInbound `json:"inbounds"`
-	IssuedAt  time.Time     `json:"issued_at"`
+	ServerID int64         `json:"server_id"`
+	Inbounds []PullInbound `json:"inbounds"`
+	IssuedAt time.Time     `json:"issued_at"`
 	// Certs are the TLS certificates any of the Inbounds references
 	// (ADR-014 §4): the Agent writes them before applying. Empty
 	// when no inbound on this server terminates TLS.

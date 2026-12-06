@@ -402,6 +402,55 @@ export interface InboundChain {
   updated_at: string
 }
 
+// TOTPStatus mirrors GET /api/v1/admin/totp/status (v0.2, ADR-021).
+// The secret is never in it — only whether 2FA is on and how many
+// recovery codes are left.
+export interface TotpStatus {
+  totp_enabled: boolean
+  totp_enabled_at?: string | null
+  recovery_codes_remaining: number
+  has_pending_setup: boolean
+}
+
+// TotpSetup mirrors POST /api/v1/admin/totp/setup: the otpauth://
+// URI to scan and the base32 secret to type in by hand. Both are
+// shown exactly once — the server stores only the encrypted secret.
+export interface TotpSetup {
+  otpauth_uri: string
+  secret: string
+}
+
+// TotpEnabled mirrors POST /api/v1/admin/totp/enable: the recovery
+// codes are shown exactly once — the server stores only hashes.
+export interface TotpEnabled {
+  totp_enabled: boolean
+  recovery_codes: string[]
+}
+
+// SessionView mirrors internal/api.SessionView (v0.2, ADR-021): one
+// persistent login session. No token or hash is ever in it.
+export interface SessionView {
+  id: number
+  user_id: number
+  username?: string
+  user_agent?: string
+  created_at: string
+  last_seen_at: string
+  expires_at: string
+  current: boolean
+}
+
+// XrayLog mirrors GET /api/v1/admin/logs (v0.2, ADR-021).
+export interface XrayLog {
+  server_id: number
+  source: 'local' | 'agent'
+  lines: string[]
+  matched: number
+  truncated: boolean
+  window_truncated: boolean
+  exists: boolean
+}
+
 // RouteTestResult mirrors xrayconf.MatchResult: the outbound a
 // test input would leave through, and what sent it there.
 export interface RouteTestResult {

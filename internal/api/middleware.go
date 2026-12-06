@@ -13,23 +13,17 @@ import (
 type ctxKey string
 
 const ctxUserKey ctxKey = "qiming-user"
-
-// Session is an in-memory login session (v0.1 skeleton).
-// TODO(v0.2): persist sessions in the store with expiry + revocation.
-type Session struct {
-	UserID    int64
-	ExpiresAt time.Time
-}
-
-var (
-	sessionsMu sync.Mutex
-	sessions   = map[string]Session{}
-)
+const ctxSessionKey ctxKey = "qiming-session"
 
 // AuthMiddleware loads the session from the qiming_session cookie or a
 // Bearer token and puts the user in the request context. No session means
 // 401 — there is no anonymous access to /api/v1/ (only /api/v1/health
 // and /api/v1/version are public).
+//
+// Sessions are persistent (v0.2, ADR-021): the token is hashed and
+// looked up in the sessions table, so a Master restart keeps logins
+// alive. An expired session is deleted on sight and answers 401 like
+// an unknown token — the two are indistinguishable on purpose.
 func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := ""
@@ -43,10 +37,15 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		sessionsMu.Lock()
-		sess, ok := sessions[token]
-		sessionsMu.Unlock()
-		if !ok || time.Now().After(sess.ExpiresAt) {
+		sess, err := s.Store.GetSessionByTokenHash(r.Context(), HashToken(token))
+		if err != nil || sess == nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if time.Now().After(sess.ExpiresAt) {
+			// Best effort: an expired row is garbage, but its
+			// removal must never turn a 401 into a 500.
+			_ = s.Store.DeleteSession(r.Context(), sess.ID)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -55,7 +54,16 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		// last_seen_at is the "last active" column the session list
+		// shows. It is refreshed at most once per 5 minutes per
+		// session, so an active admin does not rewrite the row on
+		// every single request.
+		if time.Since(sess.LastSeenAt) > 5*time.Minute {
+			_ = s.Store.TouchSession(r.Context(), sess.ID, time.Now())
+			sess.LastSeenAt = time.Now()
+		}
 		ctx := context.WithValue(r.Context(), ctxUserKey, u)
+		ctx = context.WithValue(ctx, ctxSessionKey, sess)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -64,6 +72,15 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 func UserFromContext(ctx context.Context) *core.User {
 	u, _ := ctx.Value(ctxUserKey).(*core.User)
 	return u
+}
+
+// SessionFromContext returns the authenticated session, if any —
+// the row the current request authenticated with. Revoke-all uses
+// it to spare the caller's own session; the session list uses it
+// to mark the current row.
+func SessionFromContext(ctx context.Context) *core.Session {
+	sess, _ := ctx.Value(ctxSessionKey).(*core.Session)
+	return sess
 }
 
 // RequireAdmin only allows role=admin. Admin and user routes use

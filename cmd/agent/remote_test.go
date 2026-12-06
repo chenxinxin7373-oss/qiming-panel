@@ -161,6 +161,36 @@ func TestAgentStateSaveLoad(t *testing.T) {
 	}
 }
 
+func TestHandleLogRequest(t *testing.T) {
+	dir := t.TempDir()
+	logContent := "2026-12-06T10:00:00Z [Info] xray started\n" +
+		"2026-12-06T10:00:01Z [Error] inbound 443 bind failed\n" +
+		"2026-12-06T10:00:02Z [Info] inbound 443 listening\n"
+	if err := os.WriteFile(filepath.Join(dir, "xray.log"), []byte(logContent), 0o600); err != nil {
+		t.Fatalf("write xray.log: %v", err)
+	}
+	a := newRemoteAgent(remoteConfig{ConfigDir: dir})
+	resp := a.handleLogRequest(agentproto.LogRequest{RequestID: "r1", MaxLines: 100})
+	if resp.RequestID != "r1" || !resp.Exists || len(resp.Lines) != 3 || resp.Error != "" {
+		t.Fatalf("log request: %+v", resp)
+	}
+	// Filters apply on the Agent exactly like on the Master.
+	resp = a.handleLogRequest(agentproto.LogRequest{RequestID: "r2", MaxLines: 100, Level: "error"})
+	if len(resp.Lines) != 1 || resp.Matched != 1 {
+		t.Fatalf("level filter on agent: %+v", resp)
+	}
+	resp = a.handleLogRequest(agentproto.LogRequest{RequestID: "r3", MaxLines: 1})
+	if len(resp.Lines) != 1 || !resp.Truncated {
+		t.Fatalf("line cap on agent: %+v", resp)
+	}
+	// No log file yet: empty, not an error.
+	b := newRemoteAgent(remoteConfig{ConfigDir: t.TempDir()})
+	resp = b.handleLogRequest(agentproto.LogRequest{RequestID: "r4", MaxLines: 100})
+	if resp.Exists || len(resp.Lines) != 0 || resp.Error != "" {
+		t.Fatalf("missing log on agent: %+v", resp)
+	}
+}
+
 func TestApplyCommandIdempotent(t *testing.T) {
 	dir := t.TempDir()
 	a := newRemoteAgent(remoteConfig{ConfigDir: dir, XrayBin: "xray"})

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -42,8 +43,9 @@ func HashToken(plaintext string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// NewSessionToken generates a random session token (in-memory sessions
-// in this skeleton; v0.2 moves sessions to the store).
+// NewSessionToken generates a random session token and returns the
+// plaintext (the caller stores only its SHA-256 hash, via
+// HashToken, in the sessions table — ADR-021).
 func NewSessionToken() (string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
@@ -51,3 +53,8 @@ func NewSessionToken() (string, error) {
 	}
 	return hex.EncodeToString(b), nil
 }
+
+// DefaultSessionTTL is the session lifetime when nothing configures
+// one: 7 days (168 hours, the same default MiaomiaoWu X uses).
+// QIMING_SESSION_TTL overrides it (a Go duration, e.g. "24h").
+const DefaultSessionTTL = 7 * 24 * time.Hour
