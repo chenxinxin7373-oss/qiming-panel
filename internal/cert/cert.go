@@ -58,11 +58,11 @@ const RenewalWindow = 30 * 24 * time.Hour
 // ACME directory itself and is test-only — never enable it in
 // production, it lets anyone impersonate the CA.
 type Config struct {
-	Domain           string
-	Email            string
-	Staging          bool
-	CacheDir         string
-	DirectoryURL     string
+	Domain            string
+	Email             string
+	Staging           bool
+	CacheDir          string
+	DirectoryURL      string
 	InsecureDirectory bool
 }
 
@@ -175,11 +175,23 @@ type Manager struct {
 	// a fresh issuance or a renewal. The Master uses it to export
 	// the certificate to the TLS inbounds and mark them pending
 	// (internal/certdist, ADR-014 §4). It is never called for a
-	// repeat handshake serving the same leaf.
+	// repeat handshake serving the same leaf, or for the first
+	// handshake after a restart serving the cached leaf (that leaf
+	// is primed into seen at construction, see NewManager).
 	onChange func(domain string)
 
-	mu   sync.Mutex
+	mu sync.Mutex
+	// last is the last certificate actually served this process
+	// (Status reports it as Source "memory").
 	last *issuedCert
+	// seen is the leaf this Manager already knows about: the last
+	// served leaf, or the cached leaf primed at construction when
+	// the process has not served anything yet. noteServed compares
+	// against seen, not last — otherwise the first handshake after
+	// a restart (last == nil, same cached leaf) would look like a
+	// renewal, log "cert: renewed", and bump every TLS inbound's
+	// version once for no reason.
+	seen *issuedCert
 }
 
 // SetOnChange installs the new-certificate hook (see onChange).
@@ -243,7 +255,34 @@ func NewManager(cfg Config, record func(cert core.Certificate)) (*Manager, error
 	// ever being tried. Calling HTTPHandler once here marks http-01
 	// as available from the start; the returned handler is discarded.
 	_ = m.HTTPHandler(nil)
-	return &Manager{cfg: cfg, m: m, record: record}, nil
+	mgr := &Manager{cfg: cfg, m: m, record: record}
+	// Prime the known-leaf baseline from the on-disk cache, so the
+	// first handshake after a restart is not mistaken for a
+	// renewal (see seen). With no cached cert yet there is nothing
+	// to prime, and the first issuance still fires OnChange.
+	mgr.primeFromCache()
+	return mgr, nil
+}
+
+// primeFromCache records the leaf already in the autocert cache as
+// the known leaf, without marking it served: Status still reports
+// Source "cache" until a handshake actually serves it, and a
+// renewal (a different NotAfter) still fires OnChange.
+func (m *Manager) primeFromCache() {
+	leaf := m.cachedLeaf(context.Background())
+	if leaf == nil {
+		return
+	}
+	m.seen = &issuedCert{Issuer: issuerOf(leaf), NotAfter: leaf.NotAfter}
+}
+
+// issuerOf returns the leaf's issuer display name: the first
+// Organization entry, falling back to the Common Name.
+func issuerOf(leaf *x509.Certificate) string {
+	if len(leaf.Issuer.Organization) > 0 {
+		return leaf.Issuer.Organization[0]
+	}
+	return leaf.Issuer.CommonName
 }
 
 // Config returns the effective configuration.
@@ -282,7 +321,9 @@ func (m *Manager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, 
 // noteServed records a served certificate. It is called on every
 // handshake but only persists when the leaf actually changed (a new
 // issuance or renewal), so the certificates table gets one row per
-// issuance, not one per handshake.
+// issuance, not one per handshake. The comparison is against seen,
+// which NewManager primes from the on-disk cache: a restart serving
+// the same cached leaf is not a change.
 func (m *Manager) noteServed(cert *tls.Certificate) {
 	if len(cert.Certificate) == 0 {
 		return
@@ -291,17 +332,16 @@ func (m *Manager) noteServed(cert *tls.Certificate) {
 	if err != nil {
 		return
 	}
-	issuer := ""
-	if len(leaf.Issuer.Organization) > 0 {
-		issuer = leaf.Issuer.Organization[0]
-	} else if leaf.Issuer.CommonName != "" {
-		issuer = leaf.Issuer.CommonName
-	}
+	issuer := issuerOf(leaf)
 	m.mu.Lock()
-	changed := m.last == nil || !m.last.NotAfter.Equal(leaf.NotAfter)
+	changed := m.seen == nil || !m.seen.NotAfter.Equal(leaf.NotAfter)
 	if changed {
-		m.last = &issuedCert{Issuer: issuer, NotAfter: leaf.NotAfter}
+		m.seen = &issuedCert{Issuer: issuer, NotAfter: leaf.NotAfter}
 	}
+	// last tracks the last leaf actually served, even when it is the
+	// primed cached leaf: Status then reports Source "memory" once
+	// a handshake has served the certificate.
+	m.last = m.seen
 	onChange := m.onChange
 	m.mu.Unlock()
 	if changed && m.record != nil {
@@ -324,7 +364,7 @@ func (m *Manager) Status(ctx context.Context) Status {
 	st := Status{
 		Enabled: true, Domain: m.cfg.Domain, Staging: m.cfg.Staging,
 		DirectoryURL: m.cfg.EffectiveDirectoryURL(),
-		AutoRenew: true, CacheDir: m.cfg.CacheDir,
+		AutoRenew:    true, CacheDir: m.cfg.CacheDir,
 	}
 	m.mu.Lock()
 	last := m.last
@@ -464,10 +504,14 @@ func (m *Manager) ForceRenew(ctx context.Context) error {
 		return fmt.Errorf("renewal failed: %w", err)
 	}
 	// Point this Manager at the fresh state (it shares the same cache,
-	// so future handshakes see the new certificate).
+	// so future handshakes see the new certificate). Copy seen too:
+	// the fresh Manager's baseline is the new leaf, and without it
+	// the next handshake would fire OnChange a second time for a
+	// renewal that already fired.
 	m.mu.Lock()
 	m.m = fresh.m
 	m.last = fresh.last
+	m.seen = fresh.seen
 	m.mu.Unlock()
 	return nil
 }

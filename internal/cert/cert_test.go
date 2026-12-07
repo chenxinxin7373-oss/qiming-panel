@@ -310,11 +310,38 @@ func TestExportPEMNoCert(t *testing.T) {
 	}
 }
 
-// TestOnChangeFiresOnNewLeaf pins the renewal hook (ADR-014 §4):
+// newLeafCert builds an in-memory leaf certificate for noteServed:
+// a fresh issuance the manager has not seen before.
+func newLeafCert(t *testing.T, domain string, notAfter time.Time) *tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{Organization: []string{"Test CA"}, CommonName: domain},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     notAfter,
+		DNSNames:     []string{domain},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	return &tls.Certificate{Certificate: [][]byte{der}}
+}
+
+// TestOnChangeFiresOnlyOnNewLeaf pins the renewal hook (ADR-014 §4):
 // serving a leaf the manager has not seen before fires OnChange
 // once with the domain; serving the same leaf again does not fire,
 // so a renewal triggers exactly one re-issue of the TLS inbounds.
-func TestOnChangeFiresOnNewLeaf(t *testing.T) {
+// Serving the cached leaf for the first time after a restart is NOT
+// a new leaf: NewManager primes the known-leaf baseline from the
+// cache, so the first handshake must not fire (previously it did,
+// logging a bogus "cert: renewed" and bumping every TLS inbound's
+// version once per restart).
+func TestOnChangeFiresOnlyOnNewLeaf(t *testing.T) {
 	dir := t.TempDir()
 	writeCachedCert(t, dir, "panel.example.com", time.Now().Add(45*24*time.Hour))
 	mgr, err := NewManager(Config{Domain: "panel.example.com", CacheDir: dir, Staging: true}, nil)
@@ -337,18 +364,28 @@ func TestOnChangeFiresOnNewLeaf(t *testing.T) {
 	if _, err := mgr.GetCertificate(hello); err != nil {
 		t.Fatalf("GetCertificate: %v", err)
 	}
+	// First serve after (re)construction serves the cached leaf:
+	// not a renewal, so no fire.
+	select {
+	case d := <-fired:
+		t.Fatalf("OnChange fired for the cached leaf after restart: %q", d)
+	case <-time.After(300 * time.Millisecond):
+	}
+	// A genuinely new leaf (a renewal) fires exactly once.
+	renewed := newLeafCert(t, "panel.example.com", time.Now().Add(90*24*time.Hour))
+	mgr.noteServed(renewed)
 	select {
 	case d := <-fired:
 		if d != "panel.example.com" {
 			t.Fatalf("OnChange domain = %q", d)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("OnChange did not fire on the first serve of a new leaf")
+		t.Fatal("OnChange did not fire on a new leaf")
 	}
-	// The same leaf again: no second fire.
-	if _, err := mgr.GetCertificate(hello); err != nil {
-		t.Fatalf("GetCertificate again: %v", err)
-	}
+	// The same leaf again: no second fire. (noteServed directly:
+	// a GetCertificate here would serve the older cached leaf and
+	// correctly look like a change again.)
+	mgr.noteServed(renewed)
 	select {
 	case d := <-fired:
 		t.Fatalf("OnChange fired again for the same leaf: %q", d)
