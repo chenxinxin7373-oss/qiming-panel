@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"embed"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -568,21 +569,22 @@ func (s *SQLiteStore) CreatePlan(ctx context.Context, p *core.Plan) error {
 
 func (s *SQLiteStore) GetPlanByID(ctx context.Context, id int64) (*core.Plan, error) {
 	var p core.Plan
-	var gid, fallbackID sql.NullInt64
+	var gid, fallbackID, templateID sql.NullInt64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id,name,traffic_limit_bytes,duration_days,node_group_id,price_note,direction_multiplier,fallback_plan_id,grace_days,created_at,updated_at FROM plans WHERE id=?`, id).
-		Scan(&p.ID, &p.Name, &p.TrafficLimitBytes, &p.DurationDays, &gid, &p.PriceNote, &p.DirectionMultiplier, &fallbackID, &p.GraceDays, &p.CreatedAt, &p.UpdatedAt)
+		`SELECT id,name,traffic_limit_bytes,duration_days,node_group_id,price_note,direction_multiplier,fallback_plan_id,template_id,grace_days,created_at,updated_at FROM plans WHERE id=?`, id).
+		Scan(&p.ID, &p.Name, &p.TrafficLimitBytes, &p.DurationDays, &gid, &p.PriceNote, &p.DirectionMultiplier, &fallbackID, &templateID, &p.GraceDays, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
 	p.NodeGroupID = ptrInt64(gid)
 	p.FallbackPlanID = ptrInt64(fallbackID)
+	p.TemplateID = ptrInt64(templateID)
 	return &p, nil
 }
 
 func (s *SQLiteStore) ListPlans(ctx context.Context) ([]core.Plan, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id,name,traffic_limit_bytes,duration_days,node_group_id,price_note,direction_multiplier,fallback_plan_id,grace_days,created_at,updated_at FROM plans ORDER BY id`)
+		`SELECT id,name,traffic_limit_bytes,duration_days,node_group_id,price_note,direction_multiplier,fallback_plan_id,template_id,grace_days,created_at,updated_at FROM plans ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -590,12 +592,13 @@ func (s *SQLiteStore) ListPlans(ctx context.Context) ([]core.Plan, error) {
 	out := []core.Plan{}
 	for rows.Next() {
 		var p core.Plan
-		var gid, fallbackID sql.NullInt64
-		if err := rows.Scan(&p.ID, &p.Name, &p.TrafficLimitBytes, &p.DurationDays, &gid, &p.PriceNote, &p.DirectionMultiplier, &fallbackID, &p.GraceDays, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		var gid, fallbackID, templateID sql.NullInt64
+		if err := rows.Scan(&p.ID, &p.Name, &p.TrafficLimitBytes, &p.DurationDays, &gid, &p.PriceNote, &p.DirectionMultiplier, &fallbackID, &templateID, &p.GraceDays, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		p.NodeGroupID = ptrInt64(gid)
 		p.FallbackPlanID = ptrInt64(fallbackID)
+		p.TemplateID = ptrInt64(templateID)
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -603,14 +606,122 @@ func (s *SQLiteStore) ListPlans(ctx context.Context) ([]core.Plan, error) {
 
 func (s *SQLiteStore) UpdatePlan(ctx context.Context, p *core.Plan) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE plans SET name=?,traffic_limit_bytes=?,duration_days=?,node_group_id=?,price_note=?,direction_multiplier=?,fallback_plan_id=?,grace_days=?,updated_at=datetime('now') WHERE id=?`,
-		p.Name, p.TrafficLimitBytes, p.DurationDays, nullInt64(p.NodeGroupID), p.PriceNote, p.DirectionMultiplier, nullInt64(p.FallbackPlanID), p.GraceDays, p.ID)
+		`UPDATE plans SET name=?,traffic_limit_bytes=?,duration_days=?,node_group_id=?,price_note=?,direction_multiplier=?,fallback_plan_id=?,template_id=?,grace_days=?,updated_at=datetime('now') WHERE id=?`,
+		p.Name, p.TrafficLimitBytes, p.DurationDays, nullInt64(p.NodeGroupID), p.PriceNote, p.DirectionMultiplier, nullInt64(p.FallbackPlanID), nullInt64(p.TemplateID), p.GraceDays, p.ID)
 	return err
 }
 
 func (s *SQLiteStore) DeletePlan(ctx context.Context, id int64) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM plans WHERE id=?`, id)
 	return err
+}
+
+// --- subscription templates (v0.3, ADR-033) ---
+
+func scanSubTemplate(row interface {
+	Scan(dest ...any) error
+}, t *core.SubTemplate) error {
+	var isDefault int
+	if err := row.Scan(&t.ID, &t.Name, &t.Format, &t.Content, &isDefault, &t.CreatedAt, &t.UpdatedAt); err != nil {
+		return err
+	}
+	t.IsDefault = isDefault != 0
+	return nil
+}
+
+const subTemplateCols = `id,name,format,content,is_default,created_at,updated_at`
+
+func (s *SQLiteStore) CreateSubTemplate(ctx context.Context, t *core.SubTemplate) error {
+	if t.Format == "" {
+		t.Format = "clash"
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO templates (name,format,content,is_default) VALUES (?,?,?,?)`,
+		t.Name, t.Format, t.Content, boolToInt(t.IsDefault))
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	t.ID = id
+	return scanSubTemplate(s.db.QueryRowContext(ctx,
+		`SELECT `+subTemplateCols+` FROM templates WHERE id=?`, id), t)
+}
+
+func (s *SQLiteStore) GetSubTemplateByID(ctx context.Context, id int64) (*core.SubTemplate, error) {
+	var t core.SubTemplate
+	if err := scanSubTemplate(s.db.QueryRowContext(ctx,
+		`SELECT `+subTemplateCols+` FROM templates WHERE id=?`, id), &t); err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func (s *SQLiteStore) ListSubTemplates(ctx context.Context) ([]core.SubTemplate, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+subTemplateCols+` FROM templates ORDER BY is_default DESC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.SubTemplate{}
+	for rows.Next() {
+		var t core.SubTemplate
+		if err := scanSubTemplate(rows, &t); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) GetDefaultSubTemplate(ctx context.Context) (*core.SubTemplate, error) {
+	var t core.SubTemplate
+	err := scanSubTemplate(s.db.QueryRowContext(ctx,
+		`SELECT `+subTemplateCols+` FROM templates WHERE is_default=1 ORDER BY id LIMIT 1`), &t)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &t, nil
+}
+
+func (s *SQLiteStore) UpdateSubTemplate(ctx context.Context, t *core.SubTemplate) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE templates SET name=?,content=?,is_default=?,updated_at=datetime('now') WHERE id=?`,
+		t.Name, t.Content, boolToInt(t.IsDefault), t.ID)
+	return err
+}
+
+func (s *SQLiteStore) DeleteSubTemplate(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM templates WHERE id=?`, id)
+	return err
+}
+
+func (s *SQLiteStore) SetDefaultSubTemplate(ctx context.Context, id int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE templates SET is_default=0`); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE templates SET is_default=1,updated_at=datetime('now') WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) CountPlansByTemplateID(ctx context.Context, templateID int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plans WHERE template_id=?`, templateID).Scan(&n)
+	return n, err
 }
 
 // --- servers ---

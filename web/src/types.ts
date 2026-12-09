@@ -38,6 +38,10 @@ export interface Plan {
   direction_multiplier: number
   fallback_plan_id?: number | null
   grace_days: number
+  // V3 subscription template (ADR-033): the Clash template bound
+  // to this plan (null = none — the subscription falls back to the
+  // system default template, then to the built-in renderer).
+  template_id?: number | null
   created_at: string
   updated_at: string
 }

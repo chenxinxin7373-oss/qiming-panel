@@ -31,6 +31,7 @@ type Store interface {
 	WarpStore
 	SessionStore
 	TOTPStore
+	SubTemplateStore
 	// Migrate applies versioned migrations; Close releases the handle.
 	Migrate(ctx context.Context) error
 	Close() error
@@ -102,6 +103,34 @@ type PlanStore interface {
 	// does not need to cascade; the FK on users.plan_id is the
 	// backstop.
 	DeletePlan(ctx context.Context, id int64) error
+}
+
+// SubTemplateStore is the subscription-template surface (v0.3,
+// ADR-033): declarative Clash templates bound to plans or set as
+// the system default. IsDefault uniqueness is enforced by
+// SetDefaultSubTemplate (one transaction clears the others first),
+// not by a DB constraint.
+type SubTemplateStore interface {
+	CreateSubTemplate(ctx context.Context, t *core.SubTemplate) error
+	GetSubTemplateByID(ctx context.Context, id int64) (*core.SubTemplate, error)
+	// ListSubTemplates returns every template, default first, then
+	// by id — the order the admin page shows.
+	ListSubTemplates(ctx context.Context) ([]core.SubTemplate, error)
+	// GetDefaultSubTemplate returns the is_default template, or
+	// (nil, nil) when none is set.
+	GetDefaultSubTemplate(ctx context.Context) (*core.SubTemplate, error)
+	UpdateSubTemplate(ctx context.Context, t *core.SubTemplate) error
+	// DeleteSubTemplate removes a template row. The API refuses it
+	// while any plan still references the template (409), so the
+	// implementation does not need to cascade; the FK on
+	// plans.template_id is the backstop.
+	DeleteSubTemplate(ctx context.Context, id int64) error
+	// SetDefaultSubTemplate clears is_default on every other row
+	// and sets it on id, in one transaction.
+	SetDefaultSubTemplate(ctx context.Context, id int64) error
+	// CountPlansByTemplateID reports how many plans reference a
+	// template (the delete guard).
+	CountPlansByTemplateID(ctx context.Context, templateID int64) (int, error)
 }
 
 type ServerStore interface {

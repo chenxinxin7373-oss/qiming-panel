@@ -94,6 +94,9 @@ type Session struct {
 // days during which the downgrade holds and a renewal restores the
 // original plan (0 = no grace: expiry stops service directly, the
 // fallback is never entered).
+// TemplateID (v0.3, ADR-033) is the Clash subscription template bound
+// to the plan (nil = no template: the subscription falls back to the
+// system default template, then to the built-in renderer).
 type Plan struct {
 	ID                  int64     `json:"id"`
 	Name                string    `json:"name"`
@@ -103,9 +106,26 @@ type Plan struct {
 	PriceNote           string    `json:"price_note,omitempty"`
 	DirectionMultiplier float64   `json:"direction_multiplier"`
 	FallbackPlanID      *int64    `json:"fallback_plan_id,omitempty"`
+	TemplateID          *int64    `json:"template_id,omitempty"`
 	GraceDays           int       `json:"grace_days"`
 	CreatedAt           time.Time `json:"created_at"`
 	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+// SubTemplate — templates table (v0.3, ADR-033): a declarative Clash
+// subscription template. Format is 'clash' only this round; Content
+// is the raw template text with __PROXY_NODES__ / __PROXY_PROVIDERS__
+// placeholders and a `proxies: null` injection point (see
+// sub.RenderClashTemplated). IsDefault marks the system default
+// template — at most one row has it set.
+type SubTemplate struct {
+	ID        int64     `json:"id"`
+	Name      string    `json:"name"`
+	Format    string    `json:"format"`
+	Content   string    `json:"content"`
+	IsDefault bool      `json:"is_default"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // Server — servers table. AgentTokenHash stores only the hash of the

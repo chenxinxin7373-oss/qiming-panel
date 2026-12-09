@@ -13,6 +13,10 @@ export default function UsersPage({
 }) {
   const [users, setUsers] = useState<User[]>([])
   const [plans, setPlans] = useState<Plan[]>([])
+  // V3 subscription templates (ADR-033): only id / name / default
+  // are needed for the plan form's dropdown; the full template
+  // type lives in SubTemplatesPage.
+  const [templates, setTemplates] = useState<{ id: number; name: string; is_default: boolean }[]>([])
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
   const [notice, setNotice] = useState('')
@@ -20,7 +24,7 @@ export default function UsersPage({
   const [showPlanForm, setShowPlanForm] = useState(false)
   const [userForm, setUserForm] = useState({ username: '', password: '', role: 'user', planId: '', expires: '', trafficGB: '100' })
   const [userFormErr, setUserFormErr] = useState('')
-  const [planForm, setPlanForm] = useState({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '', directionMultiplier: '1', fallbackPlanId: '', graceDays: '0' })
+  const [planForm, setPlanForm] = useState({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '', directionMultiplier: '1', fallbackPlanId: '', graceDays: '0', templateId: '' })
   // Renewal view (ADR-025): per-row +30/+60/+90/+365d renewal and a
   // traffic-reset button. Renewal only moves expires_at (usage is
   // NOT cleared); reset is a separate explicit action.
@@ -105,6 +109,15 @@ export default function UsersPage({
       setUsers(u)
       setPlans(p)
       setBilling(bs)
+      // Templates are fetched separately and failure-tolerated: the
+      // dropdown just stays empty when the route is not wired yet
+      // (ADR-033 §5) — a template endpoint failure must not blank
+      // the whole users page.
+      try {
+        setTemplates(await api.get<{ id: number; name: string; is_default: boolean }[]>('/api/v1/admin/sub-templates'))
+      } catch {
+        setTemplates([])
+      }
       setTrafficUnitBase(bs.traffic_unit_base)
     } catch (e) {
       if (e instanceof AuthError) return onAuthError()
@@ -213,6 +226,7 @@ export default function UsersPage({
       direction_multiplier: Number(planForm.directionMultiplier || 1),
       fallback_plan_id: planForm.fallbackPlanId ? Number(planForm.fallbackPlanId) : null,
       grace_days: Number(planForm.graceDays || 0),
+      template_id: planForm.templateId ? Number(planForm.templateId) : null,
     }
     try {
       if (editingPlan) {
@@ -224,7 +238,7 @@ export default function UsersPage({
       }
       setShowPlanForm(false)
       setEditingPlan(null)
-      setPlanForm({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '', directionMultiplier: '1', fallbackPlanId: '', graceDays: '0' })
+      setPlanForm({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '', directionMultiplier: '1', fallbackPlanId: '', graceDays: '0', templateId: '' })
       await load()
     } catch (err) {
       if (err instanceof AuthError) return onAuthError()
@@ -242,6 +256,7 @@ export default function UsersPage({
       directionMultiplier: String(p.direction_multiplier ?? 1),
       fallbackPlanId: p.fallback_plan_id ? String(p.fallback_plan_id) : '',
       graceDays: String(p.grace_days ?? 0),
+      templateId: p.template_id ? String(p.template_id) : '',
     })
     setPlanFormErr('')
     setShowPlanForm(true)
@@ -375,7 +390,7 @@ export default function UsersPage({
             className="btn"
             onClick={() => {
               setEditingPlan(null)
-              setPlanForm({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '', directionMultiplier: '1', fallbackPlanId: '', graceDays: '0' })
+              setPlanForm({ name: '', trafficGB: '100', durationDays: '30', nodeGroupId: '', directionMultiplier: '1', fallbackPlanId: '', graceDays: '0', templateId: '' })
               setShowPlanForm((v) => !v)
             }}
           >
@@ -551,6 +566,22 @@ export default function UsersPage({
                 onChange={(e) => setPlanForm({ ...planForm, graceDays: e.target.value })}
               />
               <small>0 = 无宽限期，到期直接停用，不触发降级。</small>
+            </label>
+            <label className="field">
+              <span>订阅模板（Clash，可选）</span>
+              <select
+                value={planForm.templateId}
+                onChange={(e) => setPlanForm({ ...planForm, templateId: e.target.value })}
+              >
+                <option value="">不使用模板（用默认模板或内置渲染）</option>
+                {templates.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                    {t.is_default ? '（默认）' : ''}
+                  </option>
+                ))}
+              </select>
+              <small>绑定后该套餐用户的 Clash 订阅按此模板渲染；不绑定时用默认模板或内置渲染。</small>
             </label>
           </div>
           <ErrorBox msg={planFormErr} />

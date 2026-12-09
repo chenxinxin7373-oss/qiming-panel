@@ -1010,7 +1010,8 @@ func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {
 
 // PATCH /api/v1/admin/plans/{id} — name / traffic_limit_bytes /
 // duration_days / node_group_id (null clears) / price_note /
-// direction_multiplier / fallback_plan_id (null clears) / grace_days.
+// direction_multiplier / fallback_plan_id (null clears) / grace_days /
+// template_id (null clears; v0.3, ADR-033).
 // Changing a plan does not touch the users on it: their quota and
 // expiry were copied onto the user row at creation, so a plan edit
 // only affects users bound afterwards. The one exception is the
@@ -1120,6 +1121,28 @@ func (s *Server) handlePatchPlan(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			changed = append(changed, "fallback_plan_id")
+		case "template_id":
+			// V3 subscription template (v0.3, ADR-033): null clears
+			// the binding; a non-existent template is a 400.
+			if string(raw) == "null" {
+				p.TemplateID = nil
+			} else {
+				var v int64
+				if err := json.Unmarshal(raw, &v); err != nil || v < 0 {
+					http.Error(w, "template_id must be a non-negative integer or null", http.StatusBadRequest)
+					return
+				}
+				if v == 0 {
+					p.TemplateID = nil
+				} else {
+					if _, err := s.Store.GetSubTemplateByID(r.Context(), v); err != nil {
+						http.Error(w, "订阅模板不存在", http.StatusBadRequest)
+						return
+					}
+					p.TemplateID = &v
+				}
+			}
+			changed = append(changed, "template_id")
 		case "grace_days":
 			var v int
 			if err := json.Unmarshal(raw, &v); err != nil || v < 0 {

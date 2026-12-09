@@ -10,6 +10,7 @@ import RoutingPage from './pages/RoutingPage'
 import OutboundsPage from './pages/OutboundsPage'
 import ServersPage from './pages/ServersPage'
 import UsersPage from './pages/UsersPage'
+import SubTemplatesPage from './pages/SubTemplatesPage'
 import UserDetailPage from './pages/UserDetailPage'
 import CertPage from './pages/CertPage'
 import AuditPage from './pages/AuditPage'
@@ -25,6 +26,7 @@ type View =
   | 'probe'
   | 'servers'
   | 'users'
+  | 'sub-templates'
   | 'userDetail'
   | 'cert'
   | 'audit'
@@ -45,7 +47,13 @@ const NAV_GROUPS: { title: string; items: { view: View; label: string }[] }[] = 
       { view: 'outbounds', label: '出站' },
     ],
   },
-  { title: '用户与订阅', items: [{ view: 'users', label: '用户与套餐' }] },
+  {
+    title: '用户与订阅',
+    items: [
+      { view: 'users', label: '用户与套餐' },
+      { view: 'sub-templates', label: '订阅模板' },
+    ],
+  },
   {
     title: '监控',
     items: [
@@ -339,6 +347,7 @@ export default function App() {
           {view === 'servers' && <ServersPage onAuthError={handleAuthError} />}
           {view === 'cert' && <CertPage onAuthError={handleAuthError} />}
           {view === 'audit' && <AuditPage onAuthError={handleAuthError} />}
+          {view === 'sub-templates' && <SubTemplatesPage onAuthError={handleAuthError} />}
           {view === 'users' && (
             <UsersPage
               onAuthError={handleAuthError}

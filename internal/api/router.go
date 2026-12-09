@@ -387,6 +387,13 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("GET /plans", s.handleListPlans)
 	admin.HandleFunc("POST /plans", s.handleCreatePlan)
 	admin.HandleFunc("GET /plans/{id}", s.handleGetPlan)
+	// Subscription templates (v0.3, ADR-033).
+	admin.HandleFunc("GET /sub-templates", s.handleListSubTemplates)
+	admin.HandleFunc("POST /sub-templates", s.handleCreateSubTemplate)
+	admin.HandleFunc("GET /sub-templates/{id}", s.handleGetSubTemplate)
+	admin.HandleFunc("PATCH /sub-templates/{id}", s.handlePatchSubTemplate)
+	admin.HandleFunc("DELETE /sub-templates/{id}", s.handleDeleteSubTemplate)
+	admin.HandleFunc("POST /sub-templates/{id}/set-default", s.handleSetDefaultSubTemplate)
 	admin.HandleFunc("PATCH /plans/{id}", s.handlePatchPlan)
 	admin.HandleFunc("DELETE /plans/{id}", s.handleDeletePlan)
 	admin.HandleFunc("GET /audit-logs", s.handleListAuditLogs)
@@ -799,6 +806,39 @@ func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request) {
 
 // --- subscription ---
 
+// renderClashSubscription renders a Clash subscription for a user,
+// choosing the template in this order (v0.3, ADR-033):
+//
+//  1. the template bound to the user's plan (plan.template_id),
+//  2. the system default template (is_default),
+//  3. the built-in renderer (sub.RenderClash) when neither exists.
+//
+// A bound or default template that fails to render is an error, not
+// a silent fall back to the built-in renderer: falling back would
+// make the admin believe the template was in effect while clients
+// got something else. A missing template row (deleted out from
+// under a plan — the API's 409 guard should prevent it) falls
+// through to the next choice instead of failing the subscription.
+func (s *Server) renderClashSubscription(ctx context.Context, u *core.User, nodes []sub.Node) (string, error) {
+	var content string
+	if u.PlanID != nil {
+		if plan, err := s.Store.GetPlanByID(ctx, *u.PlanID); err == nil && plan != nil && plan.TemplateID != nil {
+			if tpl, err := s.Store.GetSubTemplateByID(ctx, *plan.TemplateID); err == nil && tpl != nil {
+				content = tpl.Content
+			}
+		}
+	}
+	if content == "" {
+		if tpl, err := s.Store.GetDefaultSubTemplate(ctx); err == nil && tpl != nil {
+			content = tpl.Content
+		}
+	}
+	if content == "" {
+		return sub.RenderClash(nodes)
+	}
+	return sub.RenderClashTemplated(nodes, content)
+}
+
 // handleSubscription serves /sub/{token}?client=clash|singbox|links|surge|loon|shadowrocket|stash|qx|surfboard|egern.
 // Flow (doc §7): hash token -> load subscription -> load user, reject
 // expired/disabled -> enforce the token's own limits (ADR-013) ->
@@ -929,7 +969,7 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
 		_, _ = w.Write([]byte(out))
 	default: // clash is the default
-		out, err := sub.RenderClash(nodes)
+		out, err := s.renderClashSubscription(r.Context(), u, nodes)
 		if err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
