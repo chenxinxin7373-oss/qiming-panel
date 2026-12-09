@@ -356,6 +356,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/version", s.handleVersion)
 	mux.Handle("POST /api/v1/login", s.loginLimiter.middleware(http.HandlerFunc(s.handleLogin)))
 	mux.Handle("POST /api/v1/logout", s.AuthMiddleware(http.HandlerFunc(s.handleLogout)))
+	// Certificate upload (ADR-032) is registered on the top mux, not
+	// under the admin mux: its handler does its own dual auth
+	// (admin session or global API Token) and must not be wrapped in
+	// AuthMiddleware / RequireAdmin. The more specific pattern wins
+	// over the /api/v1/admin/ subtree mount below.
+	mux.HandleFunc("POST /api/v1/admin/certificates/upload", s.handleCertUpload)
 
 	// Admin routes.
 	admin := http.NewServeMux()
@@ -403,6 +409,13 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("GET /cert/status", s.handleCertStatus)
 	admin.HandleFunc("POST /cert/domain", s.handleSetCertDomain)
 	admin.HandleFunc("POST /cert/renew", s.handleCertRenew)
+	// Certificate upload + API Token (v0.3, ADR-032).
+	admin.HandleFunc("POST /certificates/{domain}/revert-to-acme", s.handleCertRevertToACME)
+	admin.HandleFunc("GET /certificates/{domain}", s.handleGetCertificate)
+	admin.HandleFunc("GET /api-token", s.handleGetAPIToken)
+	admin.HandleFunc("POST /api-token", s.handleCreateAPIToken)
+	admin.HandleFunc("POST /api-token/rotate", s.handleRotateAPIToken)
+	admin.HandleFunc("DELETE /api-token", s.handleDeleteAPIToken)
 	admin.HandleFunc("GET /inbounds/{id}/desired-config", s.handleDesiredConfig)
 	admin.HandleFunc("POST /inbounds/{id}/sync-status", s.handleSyncStatus)
 	admin.HandleFunc("POST /inbounds/{id}/apply", s.handleApplyInbound)
