@@ -60,6 +60,13 @@ interface CanvasRule extends RoutingRule {
   user_label: string
   shadowed: boolean
   shadowed_by?: number | null
+  stale: boolean
+  stale_reason?: string
+}
+
+interface CanvasChain extends InboundChain {
+  stale: boolean
+  stale_reason?: string
 }
 
 interface CanvasOutbound {
@@ -85,7 +92,7 @@ interface RoutingCanvasData {
   rules: CanvasRule[]
   outbounds: CanvasOutbound[]
   inbounds: CanvasInbound[]
-  chains: InboundChain[]
+  chains: CanvasChain[]
 }
 
 const CANVAS_W = 920
@@ -130,11 +137,17 @@ function RoutingCanvasSvg({ canvas }: { canvas: RoutingCanvasData }) {
       </text>
 
       {/* 规则的边：inbound 类规则从对应入站连到规则；所有规则连到目标出站。
-          已遮蔽的规则画虚线——它永远不会有流量。目标出站已删除的规则没有边。 */}
+          已遮蔽的规则画虚线——它永远不会有流量。已失效的规则画灰色虚线——
+          它指向的东西已不在。目标出站已删除的规则没有边。 */}
       {canvas.rules.map((r, i) => {
         const edges: ReactNode[] = []
         const targetKey = r.target_kind === 'outbound' ? `outbound:${r.target_outbound_id}` : r.target_kind
         const tRow = outboundRow.get(targetKey)
+        // 已失效的边是灰色虚线；已遮蔽的边是虚线（原有配色）；两者都
+        // 有时按已失效算（灰色优先，仍是虚线）。
+        const edgeDashed = r.shadowed || r.stale
+        const edgeStroke = r.stale ? 'var(--muted)' : 'var(--border-strong)'
+        const edgeOpacity = r.stale ? 0.6 : r.shadowed ? 0.45 : 0.9
         if (tRow != null) {
           edges.push(
             <path
@@ -142,10 +155,10 @@ function RoutingCanvasSvg({ canvas }: { canvas: RoutingCanvasData }) {
               d={edgePath(CANVAS_COL_X[1] + CANVAS_COL_W[1], cy(i), CANVAS_COL_X[2], cy(tRow))}
               fill="none"
               style={{
-                stroke: 'var(--border-strong)',
+                stroke: edgeStroke,
                 strokeWidth: 1.5,
-                strokeDasharray: r.shadowed ? '4 3' : undefined,
-                opacity: r.shadowed ? 0.45 : 0.9,
+                strokeDasharray: edgeDashed ? '4 3' : undefined,
+                opacity: edgeOpacity,
               }}
             />,
           )
@@ -159,10 +172,10 @@ function RoutingCanvasSvg({ canvas }: { canvas: RoutingCanvasData }) {
                 d={edgePath(CANVAS_COL_X[0] + CANVAS_COL_W[0], cy(sRow), CANVAS_COL_X[1], cy(i))}
                 fill="none"
                 style={{
-                  stroke: 'var(--border-strong)',
+                  stroke: edgeStroke,
                   strokeWidth: 1.5,
-                  strokeDasharray: r.shadowed ? '4 3' : undefined,
-                  opacity: r.shadowed ? 0.45 : 0.9,
+                  strokeDasharray: edgeDashed ? '4 3' : undefined,
+                  opacity: edgeOpacity,
                 }}
               />,
             )
@@ -172,7 +185,7 @@ function RoutingCanvasSvg({ canvas }: { canvas: RoutingCanvasData }) {
       })}
 
       {/* 转发链的边：入站直通目标出站，跳过所有规则（链的优先级最高）。
-          蓝色虚线，与规则边区分。 */}
+          蓝色虚线，与规则边区分；已失效的链画灰色虚线。 */}
       {canvas.chains
         .filter((c) => c.enabled)
         .map((c) => {
@@ -185,7 +198,12 @@ function RoutingCanvasSvg({ canvas }: { canvas: RoutingCanvasData }) {
               key={`chain-${c.id}`}
               d={edgePath(CANVAS_COL_X[0] + CANVAS_COL_W[0], cy(sRow), CANVAS_COL_X[2], cy(tRow))}
               fill="none"
-              style={{ stroke: 'var(--accent)', strokeWidth: 1.5, strokeDasharray: '6 4', opacity: 0.7 }}
+              style={{
+                stroke: c.stale ? 'var(--muted)' : 'var(--accent)',
+                strokeWidth: 1.5,
+                strokeDasharray: '6 4',
+                opacity: c.stale ? 0.6 : 0.7,
+              }}
             />
           )
         })}
@@ -241,6 +259,28 @@ function RoutingCanvasSvg({ canvas }: { canvas: RoutingCanvasData }) {
           >
             {truncate(matchSummary(r), 26)}
           </text>
+          {/* 已失效与已遮蔽徽章并存：右对齐依次排开，悬停看失效原因。 */}
+          {r.stale && (
+            <g>
+              <title>{r.stale_reason}</title>
+              <rect
+                x={CANVAS_COL_X[1] + CANVAS_COL_W[1] - 62 - (r.shadowed ? 56 : 0)}
+                y={CANVAS_TOP + i * CANVAS_PITCH + 6}
+                width={52}
+                height={16}
+                rx={8}
+                style={{ fill: 'var(--warn-bg)' }}
+              />
+              <text
+                x={CANVAS_COL_X[1] + CANVAS_COL_W[1] - 36 - (r.shadowed ? 56 : 0)}
+                y={CANVAS_TOP + i * CANVAS_PITCH + 18}
+                textAnchor="middle"
+                style={{ fill: 'var(--warn-text)', fontSize: 10 }}
+              >
+                已失效
+              </text>
+            </g>
+          )}
           {r.shadowed && (
             <g>
               <rect
@@ -704,7 +744,7 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
               <small>
                 按 Xray first-match 的实际生效顺序画：左列入站 → 中列规则（数字 = 匹配顺序）→
                 右列出站。实线边是规则的走向；蓝色虚线边是转发链（入站直通出站，跳过所有规则）；
-                标「已遮蔽」的规则与更早的规则完全重复，永远不会命中。
+                标「已遮蔽」的规则与更早的规则完全重复，永远不会命中；标「已失效」的规则引用了已停用或已删除的入站、出站或用户。
               </small>
             </p>
             {canvas == null ? (
@@ -720,6 +760,16 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
                       有 {canvas.rules.filter((r) => r.shadowed).length}{' '}
                       条规则被遮蔽：与更早的规则 kind、匹配值、入站完全相同，first-match
                       下永远走不到。删掉或改掉它们可以减少误会。
+                    </small>
+                  </p>
+                )}
+                {canvas.rules.some((r) => r.stale) && (
+                  <p className="muted">
+                    <small>
+                      有 {canvas.rules.filter((r) => r.stale).length}{' '}
+                      条规则已失效：绑定的入站已停用或已删除、目标出站已删除，或限定的用户已删除。它们仍在匹配顺序里占位，但指向的东西已不在，改掉或删掉它们。
+                      {canvas.chains.some((c) => c.stale) &&
+                        `另有 ${canvas.chains.filter((c) => c.stale).length} 条转发链已失效。`}
                     </small>
                   </p>
                 )}

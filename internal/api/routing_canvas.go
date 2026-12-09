@@ -18,6 +18,15 @@
 // no verdict. A disabled rule neither shadows nor is shadowed —
 // it is out of the live config entirely, like a rule that was
 // never written.
+//
+// Stale (失效, ADR-034) is the row-level "reference is dead" flag
+// on top of that: an enabled rule is stale when its bound inbound
+// is disabled or gone, its target outbound is gone, or its scoped
+// user is gone — and a chain is stale when its inbound is missing
+// or disabled, or its target outbound is gone. Like shadowed it
+// is a row comparison, not a matcher proof: it says the rule
+// points at something that no longer exists, not that the rule
+// can never match.
 package api
 
 import (
@@ -31,12 +40,19 @@ import (
 // routingCanvasRule is one stored rule plus what the canvas needs
 // to place it: the resolved target label, the user label, and
 // whether an earlier identical rule already wins every match.
+// Stale (ADR-034) is the row-level "this rule's references are
+// dead" flag: its bound inbound is disabled or gone, its target
+// outbound is gone, or its scoped user is gone. A disabled rule
+// is never stale — it is out of the live config entirely, like a
+// rule that was never written.
 type routingCanvasRule struct {
 	core.RoutingRule
 	TargetLabel string `json:"target_label"`
 	UserLabel   string `json:"user_label"`
 	Shadowed    bool   `json:"shadowed"`
 	ShadowedBy  *int64 `json:"shadowed_by"`
+	Stale       bool   `json:"stale"`
+	StaleReason string `json:"stale_reason"`
 }
 
 // routingCanvasOutbound is one outbound node: a custom outbound
@@ -69,16 +85,26 @@ type routingCanvasInbound struct {
 	Enabled  bool   `json:"enabled"`
 }
 
+// routingCanvasChain is one stored forwarding chain plus its
+// stale flag (ADR-034): a chain is stale when its inbound is
+// missing or disabled, or its target outbound is gone. A disabled
+// chain is never stale, like a disabled rule.
+type routingCanvasChain struct {
+	core.InboundChain
+	Stale       bool   `json:"stale"`
+	StaleReason string `json:"stale_reason"`
+}
+
 // routingCanvasResponse is the GET /servers/{id}/routing/canvas
 // body: the server's rules in match order, every outbound as a
 // node (built-ins included), every inbound as a node, and the
-// forwarding chains as stored.
+// forwarding chains as stored (each with its stale flag).
 type routingCanvasResponse struct {
 	ServerID  int64                   `json:"server_id"`
 	Rules     []routingCanvasRule     `json:"rules"`
 	Outbounds []routingCanvasOutbound `json:"outbounds"`
 	Inbounds  []routingCanvasInbound  `json:"inbounds"`
-	Chains    []core.InboundChain     `json:"chains"`
+	Chains    []routingCanvasChain    `json:"chains"`
 }
 
 // canvasRuleKey is the exact-duplicate key for shadow detection:
@@ -133,6 +159,57 @@ func canvasUserLabel(userID *int64, usernameByID map[int64]string) string {
 	return fmt.Sprintf("仅用户 #%d", *userID)
 }
 
+// canvasRuleStale is the ADR-034 stale verdict for one enabled
+// rule. The checks run in a fixed order, so a rule with several
+// dead references reports the first: bound inbound, then target
+// outbound, then scoped user. usernameByID must hold every rule
+// user that still exists — handleRoutingCanvas looks each one up
+// and only inserts on success, so absence here means the user is
+// gone (the API refuses to delete a user with clients, but a
+// direct DB delete can still orphan one). A rule with no inbound
+// scope (nil InboundID) is never stale for its inbound: there is
+// no inbound to be disabled. A rule whose target outbound id is
+// nil is not stale here either — that is a stored error the API
+// refuses to create, and only the "已删除" (row gone) case is
+// flagged, matching the canvas label.
+func canvasRuleStale(r core.RoutingRule, inboundByID map[int64]core.Inbound, outboundByID map[int64]core.Outbound, usernameByID map[int64]string) (bool, string) {
+	if r.InboundID != nil {
+		if in, ok := inboundByID[*r.InboundID]; !ok {
+			return true, "入站已删除"
+		} else if !in.Enabled {
+			return true, "入站已停用"
+		}
+	}
+	if r.TargetKind == "outbound" && r.TargetOutboundID != nil {
+		if _, ok := outboundByID[*r.TargetOutboundID]; !ok {
+			return true, "目标出站已删除"
+		}
+	}
+	if r.UserID != nil {
+		if _, ok := usernameByID[*r.UserID]; !ok {
+			return true, "限定用户已删除"
+		}
+	}
+	return false, ""
+}
+
+// canvasChainStale is the same verdict for a forwarding chain: its
+// inbound is missing or disabled, or its target outbound is gone.
+// A blackhole target never goes stale on the target side.
+func canvasChainStale(c core.InboundChain, inboundByID map[int64]core.Inbound, outboundByID map[int64]core.Outbound) (bool, string) {
+	if in, ok := inboundByID[c.InboundID]; !ok {
+		return true, "入站已删除"
+	} else if !in.Enabled {
+		return true, "入站已停用"
+	}
+	if c.TargetKind == "outbound" && c.TargetOutboundID != nil {
+		if _, ok := outboundByID[*c.TargetOutboundID]; !ok {
+			return true, "目标出站已删除"
+		}
+	}
+	return false, ""
+}
+
 // buildRoutingCanvas assembles the canvas view from already-loaded
 // rows. rules must be in match order (sort, id) —
 // ListRoutingRulesByServer returns them that way, and the canvas
@@ -141,6 +218,10 @@ func buildRoutingCanvas(serverID int64, rules []core.RoutingRule, outbounds []co
 	outboundByID := make(map[int64]core.Outbound, len(outbounds))
 	for _, o := range outbounds {
 		outboundByID[o.ID] = o
+	}
+	inboundByID := make(map[int64]core.Inbound, len(inbounds))
+	for _, in := range inbounds {
+		inboundByID[in.ID] = in
 	}
 
 	// Shadow detection over enabled rules only, in match order:
@@ -163,6 +244,9 @@ func buildRoutingCanvas(serverID int64, rules []core.RoutingRule, outbounds []co
 			} else {
 				seen[key] = r.ID
 			}
+			// Stale is independent of shadowed: a rule can be
+			// both shadowed and stale, and both badges show.
+			cr.Stale, cr.StaleReason = canvasRuleStale(r, inboundByID, outboundByID, usernameByID)
 		}
 		canvasRules = append(canvasRules, cr)
 	}
@@ -258,21 +342,22 @@ func buildRoutingCanvas(serverID int64, rules []core.RoutingRule, outbounds []co
 
 	canvasInbounds := make([]routingCanvasInbound, 0, len(inbounds))
 	for _, in := range inbounds {
-		name := in.Group
-		if name == "" {
-			name = fmt.Sprintf("入站 #%d", in.ID)
-		}
 		canvasInbounds = append(canvasInbounds, routingCanvasInbound{
-			ID: in.ID, Name: name, Protocol: in.Protocol, Port: in.Port, Enabled: in.Enabled,
+			ID: in.ID, Name: canvasInboundName(in), Protocol: in.Protocol, Port: in.Port, Enabled: in.Enabled,
 		})
 	}
 
-	if chains == nil {
-		chains = []core.InboundChain{}
+	canvasChains := make([]routingCanvasChain, 0, len(chains))
+	for _, c := range chains {
+		cc := routingCanvasChain{InboundChain: c}
+		if c.Enabled {
+			cc.Stale, cc.StaleReason = canvasChainStale(c, inboundByID, outboundByID)
+		}
+		canvasChains = append(canvasChains, cc)
 	}
 	return routingCanvasResponse{
 		ServerID: serverID, Rules: canvasRules,
-		Outbounds: canvasOutbounds, Inbounds: canvasInbounds, Chains: chains,
+		Outbounds: canvasOutbounds, Inbounds: canvasInbounds, Chains: canvasChains,
 	}
 }
 
