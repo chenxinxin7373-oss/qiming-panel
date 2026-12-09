@@ -1096,6 +1096,29 @@ func (s *SQLiteStore) ListClientsByInbound(ctx context.Context, inboundID int64)
 	return out, rows.Err()
 }
 
+// ListAllClients returns every grant on every inbound, by id — the
+// consistency pre-check's (ADR-030) input: only a full scan can
+// find a grant whose user or inbound row is gone.
+func (s *SQLiteStore) ListAllClients(ctx context.Context) ([]core.Client, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,user_id,inbound_id,uuid,COALESCE(password,''),enabled,created_at,updated_at FROM clients ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Client{}
+	for rows.Next() {
+		var c core.Client
+		var enabled int
+		if err := rows.Scan(&c.ID, &c.UserID, &c.InboundID, &c.UUID, &c.Password, &enabled, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		c.Enabled = enabled != 0
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
 func (s *SQLiteStore) DisableClientsByUser(ctx context.Context, userID int64) error {
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE clients SET enabled=0,updated_at=datetime('now') WHERE user_id=?`, userID)
@@ -1105,6 +1128,15 @@ func (s *SQLiteStore) DisableClientsByUser(ctx context.Context, userID int64) er
 func (s *SQLiteStore) EnableClientsByUser(ctx context.Context, userID int64) error {
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE clients SET enabled=1,updated_at=datetime('now') WHERE user_id=?`, userID)
+	return err
+}
+
+// DeleteClient removes one grant row by id (ADR-030): the
+// consistency repair's only delete. It removes no user, inbound,
+// rule or outbound — the caller re-verifies the row is ownerless
+// before calling it.
+func (s *SQLiteStore) DeleteClient(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM clients WHERE id=?`, id)
 	return err
 }
 

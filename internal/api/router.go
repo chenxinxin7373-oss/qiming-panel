@@ -439,6 +439,8 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("POST /servers/{id}/routing/rules/reorder", s.handleReorderRoutingRules)
 	admin.HandleFunc("POST /servers/{id}/routing/test", s.handleRouteTest)
 	admin.HandleFunc("GET /servers/{id}/routing/canvas", s.handleRoutingCanvas)
+	admin.HandleFunc("GET /consistency", s.handleConsistencyCheck)
+	admin.HandleFunc("POST /consistency/repair", s.handleConsistencyRepair)
 	admin.HandleFunc("GET /servers/{id}/chains", s.handleListInboundChains)
 	admin.HandleFunc("POST /inbounds/{id}/chain", s.handleSetInboundChain)
 	admin.HandleFunc("DELETE /inbounds/{id}/chain", s.handleDeleteInboundChain)

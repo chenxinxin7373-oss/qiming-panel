@@ -8,7 +8,37 @@ import { fmtBytes, fmtDate } from '../lib'
 // attention list, a 7-day traffic chart, recent audit activity and
 // shortcuts — one GET /api/v1/admin/overview feeds all of it.
 // Cards and attention rows navigate to the page that owns the item.
+//
+// Consistency pre-check (ADR-030): the attention list also shows
+// GET /api/v1/admin/consistency error/warning groups, with a
+// repair button for orphan clients. The types live here, not in
+// types.ts — the pre-check is an overview-only concern.
 export type OverviewTarget = 'inbounds' | 'users' | 'servers' | 'cert' | 'audit'
+
+type ConsistencyIssue = {
+  kind: 'orphan_clients' | 'broken_routing_rules' | 'empty_inbounds' | 'users_without_credentials'
+  severity: 'error' | 'warning' | 'info'
+  count: number
+  items?: { id: number; label: string; detail: string }[]
+}
+
+type ConsistencyResponse = {
+  issues: ConsistencyIssue[]
+  checked_at: string
+}
+
+type ConsistencyRepairResponse = {
+  deleted_client_ids: number[]
+  deleted_count: number
+  message: string
+}
+
+const consistencyKindLabels: Record<ConsistencyIssue['kind'], string> = {
+  orphan_clients: '无主凭据',
+  broken_routing_rules: '路由规则目标缺失',
+  empty_inbounds: '空入站',
+  users_without_credentials: '无凭据的有效用户',
+}
 
 export default function OverviewPage({
   onAuthError,
@@ -20,6 +50,43 @@ export default function OverviewPage({
   const [data, setData] = useState<OverviewResponse | null>(null)
   const [err, setErr] = useState('')
   const [loading, setLoading] = useState(true)
+  // Consistency pre-check (ADR-030): loaded alongside the
+  // overview, but its failure must not take the page down.
+  const [consistency, setConsistency] = useState<ConsistencyResponse | null>(null)
+  const [consistencyErr, setConsistencyErr] = useState('')
+  const [repairing, setRepairing] = useState(false)
+  const [repairMsg, setRepairMsg] = useState('')
+
+  const loadConsistency = () => {
+    api
+      .get<ConsistencyResponse>('/api/v1/admin/consistency')
+      .then((d) => {
+        setConsistency(d)
+        setConsistencyErr('')
+      })
+      .catch((e) => {
+        if (e instanceof ApiError && e.status === 401) onAuthError()
+        else setConsistencyErr(errText(e))
+      })
+  }
+
+  const repairConsistency = () => {
+    setRepairing(true)
+    setRepairMsg('')
+    api
+      .post<ConsistencyRepairResponse>('/api/v1/admin/consistency/repair', {
+        kinds: ['orphan_clients'],
+      })
+      .then((r) => {
+        setRepairMsg(r.message || `已删除 ${r.deleted_count} 条无主凭据`)
+        loadConsistency()
+      })
+      .catch((e) => {
+        if (e instanceof ApiError && e.status === 401) onAuthError()
+        else setRepairMsg(`修复失败：${errText(e)}`)
+      })
+      .finally(() => setRepairing(false))
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -40,6 +107,11 @@ export default function OverviewPage({
       cancelled = true
     }
   }, [onAuthError])
+
+  useEffect(() => {
+    loadConsistency()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   if (loading) {
     return (
@@ -85,8 +157,21 @@ export default function OverviewPage({
   const certAttention =
     cert.enabled && cert.has_cert && cert.days_left != null && cert.days_left <= 30
 
+  // Consistency pre-check (ADR-030): only error/warning groups
+  // with items count toward "需要注意" — an info group (e.g.
+  // every inbound empty on a fresh install) is not attention.
+  const consistencyIssues = (consistency?.issues ?? []).filter(
+    (i) => i.count > 0 && (i.severity === 'error' || i.severity === 'warning'),
+  )
+  const orphanCount =
+    consistencyIssues.find((i) => i.kind === 'orphan_clients')?.count ?? 0
+
   const attentionCount =
-    data.failed_inbounds.length + data.over_limit_users.length + data.expiring_users.length + (certAttention ? 1 : 0)
+    data.failed_inbounds.length +
+    data.over_limit_users.length +
+    data.expiring_users.length +
+    (certAttention ? 1 : 0) +
+    consistencyIssues.reduce((n, i) => n + i.count, 0)
 
   const maxDay = Math.max(1, ...data.daily.map((d) => d.up_bytes + d.down_bytes))
   const chartW = 560
@@ -189,7 +274,36 @@ export default function OverviewPage({
                 </button>
               </li>
             )}
+            {consistencyIssues.map((issue) => (
+              <li key={`consistency-${issue.kind}`}>
+                <div className={`attention-item ${issue.severity === 'error' ? 'bad' : 'warn'}`}>
+                  <span>
+                    一致性预检：{consistencyKindLabels[issue.kind]} {issue.count} 条
+                    {issue.items?.[0] ? ` — ${issue.items[0].detail}` : ''}
+                  </span>
+                </div>
+              </li>
+            ))}
           </ul>
+        )}
+        {consistencyErr && (
+          <p className="muted" style={{ margin: '8px 0 0' }}>
+            一致性预检加载失败：{consistencyErr}
+          </p>
+        )}
+        {(orphanCount > 0 || repairMsg) && (
+          <div className="row" style={{ marginTop: 8 }}>
+            {orphanCount > 0 && (
+              <button className="btn btn-sm" disabled={repairing} onClick={repairConsistency}>
+                {repairing ? '修复中…' : '去修复（删除无主凭据）'}
+              </button>
+            )}
+            {repairMsg && (
+              <span className="muted" style={{ alignSelf: 'center' }}>
+                {repairMsg}
+              </span>
+            )}
+          </div>
         )}
       </div>
 

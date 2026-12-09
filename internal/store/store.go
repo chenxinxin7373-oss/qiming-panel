@@ -172,6 +172,9 @@ type ClientStore interface {
 	// backfill's input. A second backfill finds none: idempotent.
 	ListClientsWithEmptyPassword(ctx context.Context) ([]core.Client, error)
 	GetClientByUUID(ctx context.Context, uuid string) (*core.Client, error)
+	// ListAllClients returns every grant, by id — the consistency
+	// pre-check's (ADR-030) full scan input.
+	ListAllClients(ctx context.Context) ([]core.Client, error)
 	ListClientsByUser(ctx context.Context, userID int64) ([]core.Client, error)
 	// ListClientsByInbound returns every grant on one inbound — the
 	// desired-config builder merges these into settings.clients.
@@ -191,6 +194,10 @@ type ClientStore interface {
 	// so the users' subscriptions pick the new node up automatically.
 	// Returns the number of grants moved.
 	MoveClientsToInbound(ctx context.Context, fromInboundID, toInboundID int64) (int64, error)
+	// DeleteClient removes one grant row by id (ADR-030): the
+	// consistency repair's only delete. The caller re-verifies the
+	// row is ownerless before calling it.
+	DeleteClient(ctx context.Context, id int64) error
 }
 
 type TrafficStore interface {
