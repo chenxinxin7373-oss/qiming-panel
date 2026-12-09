@@ -1745,17 +1745,35 @@ func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, u)
 		return
 	}
+	changed, err = s.finalizeUserPatch(r.Context(), u, userID, wasDisabled, explicitStatus, explicitPlan, renewedExpiry, changed)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.audit(r, "user.update", u.Username, "changed: "+strings.Join(changed, ","))
+	writeJSON(w, http.StatusOK, u)
+}
+
+// finalizeUserPatch persists a mutated user and runs the shared
+// renewal / re-activation side effects (ADR-025 restore, ADR-031
+// renew): a downgraded user whose expiry moved into the future goes
+// back to its original plan; an expired user whose expiry moved into
+// the future re-activates now. It returns the updated changed list
+// (restore/reactivate append plan_id/status) or an error. PATCH
+// /users/{id} and POST /users/{id}/renew share it so the two paths
+// can never drift apart.
+func (s *Server) finalizeUserPatch(ctx context.Context, u *core.User, userID int64, wasDisabled bool, explicitStatus, explicitPlan, renewedExpiry bool, changed []string) ([]string, error) {
 	// Renewal restore (ADR-025): a downgraded user whose expiry was
 	// extended into the future goes back to its original plan — the
 	// downgrade markers are cleared either way (an explicit plan_id
-	// in this PATCH is the admin's choice and wins over the restore).
+	// in the call is the admin's choice and wins over the restore).
 	if u.OriginalPlanID != nil && u.Status != core.StatusDisabled {
 		if explicitPlan {
 			u.OriginalPlanID = nil
 			u.DowngradedAt = nil
 			u.GraceExpiresAt = nil
 		} else if renewedExpiry && u.ExpiresAt != nil && u.ExpiresAt.After(time.Now()) {
-			if orig, err := s.Store.GetPlanByID(r.Context(), *u.OriginalPlanID); err == nil && orig != nil {
+			if orig, err := s.Store.GetPlanByID(ctx, *u.OriginalPlanID); err == nil && orig != nil {
 				u.PlanID = &orig.ID
 				u.TrafficLimitBytes = orig.TrafficLimitBytes
 				changed = append(changed, "plan_id")
@@ -1766,55 +1784,50 @@ func (s *Server) handlePatchUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// Extending an expired user's expiry into the future re-activates
-	// it now (unless the PATCH explicitly set the status itself).
+	// it now (unless the caller explicitly set the status itself).
 	if !explicitStatus && u.Status == core.StatusExpired && u.ExpiresAt != nil && u.ExpiresAt.After(time.Now()) {
 		u.Status = core.StatusActive
 		changed = append(changed, "status")
 	}
 	if u.Status == core.StatusDisabled && !wasDisabled {
-		if err := s.disableUser(r.Context(), u); err != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-	} else if err := s.Store.UpdateUser(r.Context(), u); err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	} else {
-		// status / expires_at / traffic_limit_bytes all feed the
-		// active-client filter (desired.go), so changing any of them
-		// changes the desired config: mark the user's inbounds
-		// pending so auto-apply re-runs. Without this, setting a
-		// user expired (or re-enabling one) would leave the live
-		// config serving the old membership.
-		affectsActive := false
-		for _, c := range changed {
-			if c == "status" || c == "expires_at" || c == "traffic_limit_bytes" || c == "plan_id" {
-				affectsActive = true
-				break
-			}
-		}
-		if affectsActive {
-			// Re-enabling a disabled user restores its grants (the
-			// mirror of disableUser): otherwise the grants stay
-			// disabled forever and the user can never be served
-			// again (ADR-003). Do it before marking pending so the
-			// desired config includes them.
-			if wasDisabled && u.Status == core.StatusActive {
-				if err := s.Store.EnableClientsByUser(r.Context(), userID); err != nil {
-					http.Error(w, "internal error", http.StatusInternalServerError)
-					return
-				}
-			}
-			clients, _ := s.Store.ListClientsByUser(r.Context(), userID)
-			ids := make([]int64, 0, len(clients))
-			for _, c := range clients {
-				ids = append(ids, c.InboundID)
-			}
-			s.markInboundsPending(r.Context(), ids)
+		// disableUser persists the user itself (status + grants).
+		return changed, s.disableUser(ctx, u)
+	}
+	if err := s.Store.UpdateUser(ctx, u); err != nil {
+		return changed, err
+	}
+	// status / expires_at / traffic_limit_bytes all feed the
+	// active-client filter (desired.go), so changing any of them
+	// changes the desired config: mark the user's inbounds
+	// pending so auto-apply re-runs. Without this, setting a
+	// user expired (or re-enabling one) would leave the live
+	// config serving the old membership.
+	affectsActive := false
+	for _, c := range changed {
+		if c == "status" || c == "expires_at" || c == "traffic_limit_bytes" || c == "plan_id" {
+			affectsActive = true
+			break
 		}
 	}
-	s.audit(r, "user.update", u.Username, "changed: "+strings.Join(changed, ","))
-	writeJSON(w, http.StatusOK, u)
+	if affectsActive {
+		// Re-enabling a disabled user restores its grants (the
+		// mirror of disableUser): otherwise the grants stay
+		// disabled forever and the user can never be served
+		// again (ADR-003). Do it before marking pending so the
+		// desired config includes them.
+		if wasDisabled && u.Status == core.StatusActive {
+			if err := s.Store.EnableClientsByUser(ctx, userID); err != nil {
+				return changed, err
+			}
+		}
+		clients, _ := s.Store.ListClientsByUser(ctx, userID)
+		ids := make([]int64, 0, len(clients))
+		for _, c := range clients {
+			ids = append(ids, c.InboundID)
+		}
+		s.markInboundsPending(ctx, ids)
+	}
+	return changed, nil
 }
 
 // POST /admin/users/{id}/reset-traffic — clears one user's quota

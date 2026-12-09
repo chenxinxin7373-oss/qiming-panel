@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError, AuthError } from './api'
 import type { Me } from './types'
+import { setTrafficUnitBase } from './lib'
 import { ErrorBox, Loading } from './ui'
 import OverviewPage from './pages/OverviewPage'
 import InboundsPage from './pages/InboundsPage'
@@ -137,6 +138,15 @@ export default function App() {
       // but not an admin, 401 = not logged in.
       await api.get('/api/v1/admin/users')
       setAuthState('authed')
+      // Billing settings drive the traffic unit base used by every
+      // fmtBytes/fmtGB call (ADR-031); a failure just leaves the
+      // 1024 default in place.
+      try {
+        const bs = await api.get<{ traffic_unit_base: number }>('/api/v1/admin/billing/settings')
+        setTrafficUnitBase(bs.traffic_unit_base)
+      } catch {
+        // Keep the default; the Users page can still change it.
+      }
     } catch (e) {
       if (e instanceof ApiError && e.status === 403) {
         setAuthState('forbidden')

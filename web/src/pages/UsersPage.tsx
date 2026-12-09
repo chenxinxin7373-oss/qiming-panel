@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, AuthError } from '../api'
 import type { Plan, User } from '../types'
-import { GB, fmtBytes, fmtDate, fmtGB, fromDatetimeLocal, toDatetimeLocal } from '../lib'
+import { bytesPerGB, fmtBytes, fmtDate, fmtGB, fromDatetimeLocal, setTrafficUnitBase, toDatetimeLocal } from '../lib'
 import { ErrorBox, Loading, errText } from '../ui'
 
 export default function UsersPage({
@@ -26,6 +26,9 @@ export default function UsersPage({
   // NOT cleared); reset is a separate explicit action.
   const [renewView, setRenewView] = useState(false)
   const [renewBusy, setRenewBusy] = useState<number | null>(null)
+  // Billing settings (ADR-031): traffic unit base + natural-day
+  // renewal, fetched with the page and edited in the renewal view.
+  const [billing, setBilling] = useState<{ traffic_unit_base: number; renewal_natural_day: boolean } | null>(null)
   const [planFormErr, setPlanFormErr] = useState('')
   const [editingPlan, setEditingPlan] = useState<Plan | null>(null)
   const [editing, setEditing] = useState<User | null>(null)
@@ -90,12 +93,15 @@ export default function UsersPage({
     setLoading(true)
     setErr('')
     try {
-      const [u, p] = await Promise.all([
+      const [u, p, bs] = await Promise.all([
         api.get<User[]>('/api/v1/admin/users'),
         api.get<Plan[]>('/api/v1/admin/plans'),
+        api.get<{ traffic_unit_base: number; renewal_natural_day: boolean }>('/api/v1/admin/billing/settings'),
       ])
       setUsers(u)
       setPlans(p)
+      setBilling(bs)
+      setTrafficUnitBase(bs.traffic_unit_base)
     } catch (e) {
       if (e instanceof AuthError) return onAuthError()
       setErr(errText(e))
@@ -110,25 +116,41 @@ export default function UsersPage({
 
   const planName = (id?: number | null) => plans.find((p) => p.id === id)?.name ?? '—'
 
-  // renewUser: extend expires_at by `days` from the current expiry
-  // (or from now when expired / unset). Usage is NOT cleared — the
-  // renewal view's reset button is the separate action for that.
-  // A downgraded user renewed inside the grace period is restored
-  // to its original plan by the backend (ADR-025).
+  // renewUser: server-side renewal (ADR-031) — POST /users/{id}/renew
+  // computes the new expiry: from the current expiry when it is still
+  // in the future, otherwise from now; with natural-day renewal on
+  // (the default) the expiry snaps to the end of the natural day.
+  // Usage is NOT cleared — the renewal view's reset button is the
+  // separate action for that. A downgraded user renewed inside the
+  // grace period is restored to its original plan by the backend
+  // (ADR-025).
   async function renewUser(u: User, days: number) {
     setRenewBusy(u.id)
     setErr('')
     try {
-      const base = u.expires_at && new Date(u.expires_at).getTime() > Date.now() ? new Date(u.expires_at) : new Date()
-      const next = new Date(base.getTime() + days * 24 * 60 * 60 * 1000)
-      await api.patch<User>(`/api/v1/admin/users/${u.id}`, { expires_at: next.toISOString() })
-      setNotice(`用户 ${u.username} 已续费 ${days} 天（到期 ${next.toLocaleDateString()}，用量未清零）。`)
+      const next = await api.post<User>(`/api/v1/admin/users/${u.id}/renew`, { days })
+      setNotice(`用户 ${u.username} 已续费 ${days} 天（到期 ${fmtDate(next.expires_at)}，用量未清零）。`)
       await load()
     } catch (err) {
       if (err instanceof AuthError) return onAuthError()
       setErr(errText(err))
     } finally {
       setRenewBusy(null)
+    }
+  }
+
+  async function saveBilling(patch: { traffic_unit_base?: number; renewal_natural_day?: boolean }) {
+    try {
+      const bs = await api.post<{ traffic_unit_base: number; renewal_natural_day: boolean }>(
+        '/api/v1/admin/billing/settings',
+        patch,
+      )
+      setBilling(bs)
+      setTrafficUnitBase(bs.traffic_unit_base)
+      setNotice('计费设置已保存。')
+    } catch (err) {
+      if (err instanceof AuthError) return onAuthError()
+      setErr(errText(err))
     }
   }
 
@@ -159,7 +181,7 @@ export default function UsersPage({
         role: userForm.role,
         plan_id: userForm.planId ? Number(userForm.planId) : undefined,
         expires_at: fromDatetimeLocal(userForm.expires),
-        traffic_limit_bytes: Math.round(Number(userForm.trafficGB || 0) * GB),
+        traffic_limit_bytes: Math.round(Number(userForm.trafficGB || 0) * bytesPerGB()),
       })
       setShowUserForm(false)
       setUserForm({ username: '', password: '', role: 'user', planId: '', expires: '', trafficGB: '100' })
@@ -176,7 +198,7 @@ export default function UsersPage({
     if (!planForm.name.trim()) return setPlanFormErr('套餐名必填')
     const body = {
       name: planForm.name.trim(),
-      traffic_limit_bytes: Math.round(Number(planForm.trafficGB || 0) * GB),
+      traffic_limit_bytes: Math.round(Number(planForm.trafficGB || 0) * bytesPerGB()),
       duration_days: Number(planForm.durationDays || 30),
       node_group_id: planForm.nodeGroupId ? Number(planForm.nodeGroupId) : null,
       direction_multiplier: Number(planForm.directionMultiplier || 1),
@@ -205,7 +227,7 @@ export default function UsersPage({
     setEditingPlan(p)
     setPlanForm({
       name: p.name,
-      trafficGB: String(Math.round((p.traffic_limit_bytes / GB) * 10) / 10),
+      trafficGB: String(Math.round((p.traffic_limit_bytes / bytesPerGB()) * 10) / 10),
       durationDays: String(p.duration_days),
       nodeGroupId: p.node_group_id ? String(p.node_group_id) : '',
       directionMultiplier: String(p.direction_multiplier ?? 1),
@@ -234,7 +256,7 @@ export default function UsersPage({
       status: u.status,
       planId: u.plan_id ? String(u.plan_id) : '',
       expires: toDatetimeLocal(u.expires_at),
-      trafficGB: String(Math.round((u.traffic_limit_bytes / GB) * 10) / 10),
+      trafficGB: String(Math.round((u.traffic_limit_bytes / bytesPerGB()) * 10) / 10),
     })
     setEditErr('')
   }
@@ -247,7 +269,7 @@ export default function UsersPage({
         status: editForm.status,
         plan_id: editForm.planId ? Number(editForm.planId) : null,
         expires_at: fromDatetimeLocal(editForm.expires),
-        traffic_limit_bytes: Math.round(Number(editForm.trafficGB || 0) * GB),
+        traffic_limit_bytes: Math.round(Number(editForm.trafficGB || 0) * bytesPerGB()),
       })
       setEditing(null)
       setNotice('用户已更新。')
@@ -352,6 +374,35 @@ export default function UsersPage({
       {notice && (
         <div className="ok">
           {notice} <button className="btn btn-ghost btn-sm" onClick={() => setNotice('')}>关闭</button>
+        </div>
+      )}
+
+      {renewView && billing && (
+        <div className="card">
+          <h3>计费设置</h3>
+          <div className="row">
+            <label className="field">
+              <span>流量进制（1 GB = ? 字节，前后端统一口径）</span>
+              <select
+                value={String(billing.traffic_unit_base)}
+                onChange={(e) => void saveBilling({ traffic_unit_base: Number(e.target.value) })}
+              >
+                <option value="1024">1024（1 GB = 1024³ 字节）</option>
+                <option value="1000">1000（1 GB = 1000³ 字节）</option>
+              </select>
+            </label>
+            <label className="field">
+              <span>续期方式</span>
+              <select
+                value={billing.renewal_natural_day ? 'natural' : 'rolling'}
+                onChange={(e) => void saveBilling({ renewal_natural_day: e.target.value === 'natural' })}
+              >
+                <option value="natural">自然日（到期日为当天 23:59:59）</option>
+                <option value="rolling">滚动（到期时刻 + 天数 × 24 小时）</option>
+              </select>
+            </label>
+          </div>
+          <small>续期从当前到期日（已过期则从现在）起算；自然日续期永不缩短剩余有效期。</small>
         </div>
       )}
 

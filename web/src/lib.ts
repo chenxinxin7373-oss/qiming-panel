@@ -1,21 +1,41 @@
 // Small formatting helpers shared by the pages.
-export const GB = 1024 * 1024 * 1024
+// 流量进制（ADR-031）：1000 或 1024，默认 1024。App 在登录后从计费
+// 设置（GET /api/v1/admin/billing/settings）读取并调用
+// setTrafficUnitBase；fmtBytes/fmtGB 按该进制换算，所以一个 GB 在
+// 每个页面都表示同一个字节数。
+let trafficUnitBase = 1024
+export function setTrafficUnitBase(base: number) {
+  trafficUnitBase = base === 1000 ? 1000 : 1024
+}
+export function getTrafficUnitBase() {
+  return trafficUnitBase
+}
+
+/** Bytes in one "GB" at the current traffic unit base (ADR-031):
+ * 1024³ by default, 1000³ when the admin switches the base. Form
+ * inputs that take GB use this so a typed GB always means the same
+ * bytes the tables display. */
+export function bytesPerGB() {
+  return Math.pow(trafficUnitBase, 3)
+}
 
 export function fmtGB(bytes: number): string {
   if (!bytes) return '0 GB'
-  const gb = bytes / GB
+  const gb = bytes / Math.pow(trafficUnitBase, 3)
   return Number.isInteger(gb) ? `${gb} GB` : `${gb.toFixed(1)} GB`
 }
 
 /** Human-readable byte count for traffic figures: B / KB / MB / GB,
  * one decimal at most, so a 88-byte handshake does not read as
- * "0.0 GB" and a 150 GB month does not read as a raw integer. */
+ * "0.0 GB" and a 150 GB month does not read as a raw integer. The
+ * unit base comes from setTrafficUnitBase (ADR-031). */
 export function fmtBytes(bytes: number): string {
   if (!bytes) return '0 B'
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  if (bytes < GB) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  const gb = bytes / GB
+  const k = trafficUnitBase
+  if (bytes < k) return `${bytes} B`
+  if (bytes < k * k) return `${(bytes / k).toFixed(1)} KB`
+  if (bytes < k * k * k) return `${(bytes / (k * k)).toFixed(1)} MB`
+  const gb = bytes / (k * k * k)
   return Number.isInteger(gb) ? `${gb} GB` : `${gb.toFixed(1)} GB`
 }
 

@@ -263,7 +263,7 @@ export default function UserDetailPage({
           <span className="badge badge-bad">已停用</span>
         )}
         {' '}· 到期 {fmtDate(user.expires_at)} · 流量上限{' '}
-        {(user.traffic_limit_bytes / (1024 * 1024 * 1024)).toFixed(1)} GB
+        {user.traffic_limit_bytes > 0 ? fmtGB(user.traffic_limit_bytes) : '不限量'}
       </p>
 
       <h3>流量（30 天套餐窗口）</h3>
