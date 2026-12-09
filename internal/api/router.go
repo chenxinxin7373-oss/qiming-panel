@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -295,6 +296,16 @@ func (s *Server) StartAutoApply() error {
 	}
 	if err := s.syncer.Start(context.Background()); err != nil {
 		return err
+	}
+	// Startup orphan-plan repair (ADR-036): a plan row can only
+	// go missing under the API's nose (direct DB edit / stale
+	// restore — plan deletion is 409-guarded while referenced),
+	// so the boot scan fixes what the API could never create.
+	// A failure here must never block the panel from starting.
+	if fixed, err := repairOrphanPlanBindings(context.Background(), s.Store); err != nil {
+		log.Printf("plan repair: startup orphan plan scan failed: %v", err)
+	} else if len(fixed) > 0 {
+		log.Printf("plan repair: fixed %d orphan plan binding(s) at startup", len(fixed))
 	}
 	return nil
 }

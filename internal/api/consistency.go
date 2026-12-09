@@ -1,6 +1,9 @@
 // Consistency pre-check + orphan-credential repair (v0.3, ADR-030):
 // a read-only scan that surfaces stored inconsistencies, and a
-// repair that deletes only ownerless client rows — nothing else.
+// repair that deletes only ownerless client rows — nothing else —
+// plus, since ADR-036, an opt-in repair of orphan plan bindings
+// (a user's plan_id / original_plan_id pointing at a plan row
+// that no longer exists).
 //
 // Why a pre-check exists at all: the API never creates an orphan
 // (deleting an inbound is a soft disable; deleting a user cascades
@@ -47,7 +50,7 @@ type consistencyIssueItem struct {
 }
 
 // consistencyIssue is one kind of inconsistency. Kind is one of
-// the four fixed kinds below; every kind is always present in the
+// the five fixed kinds below; every kind is always present in the
 // response, even with count 0 (items is then omitted).
 type consistencyIssue struct {
 	Kind     string                 `json:"kind"`
@@ -66,9 +69,11 @@ type consistencyRepairRequest struct {
 }
 
 type consistencyRepairResponse struct {
-	DeletedClientIDs []int64 `json:"deleted_client_ids"`
-	DeletedCount     int     `json:"deleted_count"`
-	Message          string  `json:"message"`
+	DeletedClientIDs []int64        `json:"deleted_client_ids"`
+	DeletedCount     int            `json:"deleted_count"`
+	FixedPlans       []repairRecord `json:"fixed_plans"`
+	FixedPlansCount  int            `json:"fixed_plans_count"`
+	Message          string         `json:"message"`
 }
 
 // consistencyKinds is the fixed kind order of the response.
@@ -77,6 +82,7 @@ var consistencyKinds = []string{
 	"broken_routing_rules",
 	"empty_inbounds",
 	"users_without_credentials",
+	"orphan_plan_bindings",
 }
 
 // findOrphanClients returns the client rows whose user row or
@@ -155,7 +161,7 @@ func isUserEffectivelyActive(ctx context.Context, st store.Store, u core.User, n
 }
 
 // buildConsistencyReport scans the whole database and returns the
-// four issue groups in fixed kind order. It reads only — it never
+// five issue groups in fixed kind order. It reads only — it never
 // writes, audits or triggers an apply.
 func buildConsistencyReport(ctx context.Context, st store.Store, now time.Time) (consistencyResponse, error) {
 	users, err := st.ListUsers(ctx)
@@ -165,6 +171,16 @@ func buildConsistencyReport(ctx context.Context, st store.Store, now time.Time) 
 	userByID := make(map[int64]core.User, len(users))
 	for _, u := range users {
 		userByID[u.ID] = u
+	}
+	// Plan rows (ADR-036 §5): a user reference counts as orphaned
+	// only when the plan row is physically gone.
+	plans, err := st.ListPlans(ctx)
+	if err != nil {
+		return consistencyResponse{}, err
+	}
+	planExists := make(map[int64]bool, len(plans))
+	for _, p := range plans {
+		planExists[p.ID] = true
 	}
 	servers, err := st.ListServers(ctx)
 	if err != nil {
@@ -322,6 +338,22 @@ func buildConsistencyReport(ctx context.Context, st store.Store, now time.Time) 
 	}
 	issues["users_without_credentials"].Severity = "warning"
 
+	// 5. orphan_plan_bindings (error, ADR-036): a user's plan_id
+	// or original_plan_id pointing at a plan row that no longer
+	// exists. The API can never create one (plan deletion is
+	// 409-guarded while referenced), so it arrived from a direct
+	// DB edit or a stale restore. The detail says what a repair
+	// would do — restore to the original plan, or clear — so the
+	// admin can judge before asking for the fix.
+	for _, b := range scanOrphanPlanBindings(users, planExists) {
+		issues["orphan_plan_bindings"].Items = append(issues["orphan_plan_bindings"].Items, consistencyIssueItem{
+			ID:     b.user.ID,
+			Label:  fmt.Sprintf("用户 %s（%s 孤儿：套餐 #%d 不存在）", b.user.Username, b.field, b.orphanPlanID),
+			Detail: planBindingPreviewDetail(b) + "。",
+		})
+	}
+	issues["orphan_plan_bindings"].Severity = "error"
+
 	ordered := make([]consistencyIssue, 0, len(consistencyKinds))
 	for _, kind := range consistencyKinds {
 		iss := issues[kind]
@@ -348,14 +380,22 @@ func (s *Server) handleConsistencyCheck(w http.ResponseWriter, r *http.Request) 
 }
 
 // POST /api/v1/admin/consistency/repair — delete orphan clients
-// only (ADR-030). Body may be empty or {"kinds":
+// only, unless kinds explicitly asks for orphan_plans too
+// (ADR-030 + ADR-036). Body may be empty or {"kinds":
 // ["orphan_clients"]}; kinds defaults to ["orphan_clients"].
-// Any other kind is a 400: only orphan clients are repairable —
-// every other inconsistency needs a human decision, and the
-// repair must never delete a user, inbound, rule or outbound.
+// Any other kind is a 400: only orphan clients and (opt-in)
+// orphan plan bindings are repairable — every other
+// inconsistency needs a human decision, and the repair must never
+// delete a user, inbound, rule or outbound. The plan repair is
+// opt-in on purpose: the startup scan fixes plan bindings on
+// every boot, but a manual repair changes which plan a user is
+// on, so it takes an explicit kinds entry — an empty kinds must
+// never touch a plan binding by accident.
 // Each orphan is re-verified ownerless row by row just before
 // deletion, so a grant whose user and inbound were both restored
-// between the scan and the delete keeps its grant.
+// between the scan and the delete keeps its grant. The plan
+// repair re-scans live state inside repairOrphanPlanBindings, so
+// it has no stale-scan window either.
 //
 //	admin.HandleFunc("POST /consistency/repair", s.handleConsistencyRepair)
 func (s *Server) handleConsistencyRepair(w http.ResponseWriter, r *http.Request) {
@@ -375,67 +415,118 @@ func (s *Server) handleConsistencyRepair(w http.ResponseWriter, r *http.Request)
 	if len(kinds) == 0 {
 		kinds = []string{"orphan_clients"}
 	}
+	wantClients, wantPlans := false, false
 	for _, k := range kinds {
-		if k != "orphan_clients" {
-			http.Error(w, fmt.Sprintf("bad request: unsupported repair kind %q（仅支持 orphan_clients）", k), http.StatusBadRequest)
+		switch k {
+		case "orphan_clients":
+			wantClients = true
+		case "orphan_plans":
+			wantPlans = true
+		default:
+			http.Error(w, fmt.Sprintf("bad request: unsupported repair kind %q（仅支持 orphan_clients、orphan_plans）", k), http.StatusBadRequest)
 			return
 		}
 	}
 
 	ctx := r.Context()
-	orphans, err := findOrphanClients(ctx, s.Store)
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
 	deleted := []int64{}
-	for _, c := range orphans {
-		// Re-verify ownerlessness row by row, against live
-		// reads: the row is still an orphan when its user is
-		// gone OR its inbound is gone — it only keeps its
-		// grant when both are back (e.g. a user or inbound
-		// restored after the scan).
-		userMissing, inboundMissing := false, false
-		if _, err := s.Store.GetUserByID(ctx, c.UserID); err == nil {
-			// Restored since the scan.
-		} else if !isNotFound(err) {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		} else {
-			userMissing = true
-		}
-		if _, err := s.Store.GetInboundByID(ctx, c.InboundID); err == nil {
-			// Restored since the scan.
-		} else if !isNotFound(err) {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		} else {
-			inboundMissing = true
-		}
-		if !userMissing && !inboundMissing {
-			continue
-		}
-		if err := s.Store.DeleteClient(ctx, c.ID); err != nil {
+	if wantClients {
+		orphans, err := findOrphanClients(ctx, s.Store)
+		if err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
-		deleted = append(deleted, c.ID)
+		for _, c := range orphans {
+			// Re-verify ownerlessness row by row, against live
+			// reads: the row is still an orphan when its user is
+			// gone OR its inbound is gone — it only keeps its
+			// grant when both are back (e.g. a user or inbound
+			// restored after the scan).
+			userMissing, inboundMissing := false, false
+			if _, err := s.Store.GetUserByID(ctx, c.UserID); err == nil {
+				// Restored since the scan.
+			} else if !isNotFound(err) {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			} else {
+				userMissing = true
+			}
+			if _, err := s.Store.GetInboundByID(ctx, c.InboundID); err == nil {
+				// Restored since the scan.
+			} else if !isNotFound(err) {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			} else {
+				inboundMissing = true
+			}
+			if !userMissing && !inboundMissing {
+				continue
+			}
+			if err := s.Store.DeleteClient(ctx, c.ID); err != nil {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			deleted = append(deleted, c.ID)
+		}
 	}
 
-	var detail string
-	if len(deleted) == 0 {
-		detail = "没有无主凭据可删；未改动任何数据"
-	} else {
-		ids := make([]string, len(deleted))
-		for i, id := range deleted {
-			ids[i] = fmt.Sprintf("%d", id)
+	// The plan repair shares the startup function
+	// (repairOrphanPlanBindings): it re-scans live state, fixes
+	// each orphan binding with one whole-row UpdateUser per user,
+	// and writes one "plan.repair" audit row per fixed field.
+	fixedPlans := []repairRecord{}
+	if wantPlans {
+		fixed, err := repairOrphanPlanBindings(ctx, s.Store)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
 		}
-		detail = fmt.Sprintf("删除无主凭据 %d 条（凭据 #%s）", len(deleted), strings.Join(ids, ", #"))
+		fixedPlans = fixed
 	}
-	s.audit(r, "consistency.repair", "orphan_clients", detail)
+
+	// Keep the clients-only wording byte-identical when no plan
+	// repair was asked for: the plan fix rewrites user rows, so
+	// its message must not claim "不改动用户".
+	var detail, message string
+	if !wantPlans {
+		if len(deleted) == 0 {
+			detail = "没有无主凭据可删；未改动任何数据"
+		} else {
+			ids := make([]string, len(deleted))
+			for i, id := range deleted {
+				ids[i] = fmt.Sprintf("%d", id)
+			}
+			detail = fmt.Sprintf("删除无主凭据 %d 条（凭据 #%s）", len(deleted), strings.Join(ids, ", #"))
+		}
+		message = fmt.Sprintf("已删除 %d 条无主凭据；修复只删除无主凭据，不改动用户、入站、规则与出站。", len(deleted))
+	} else {
+		var parts []string
+		if len(deleted) == 0 {
+			parts = append(parts, "没有无主凭据可删")
+		} else {
+			ids := make([]string, len(deleted))
+			for i, id := range deleted {
+				ids[i] = fmt.Sprintf("%d", id)
+			}
+			parts = append(parts, fmt.Sprintf("删除无主凭据 %d 条（凭据 #%s）", len(deleted), strings.Join(ids, ", #")))
+		}
+		if len(fixedPlans) == 0 {
+			parts = append(parts, "没有孤儿套餐绑定可修")
+		} else {
+			parts = append(parts, fmt.Sprintf("修复孤儿套餐绑定 %d 条", len(fixedPlans)))
+		}
+		if len(deleted) == 0 && len(fixedPlans) == 0 {
+			parts = append(parts, "未改动任何数据")
+		}
+		detail = strings.Join(parts, "；")
+		message = fmt.Sprintf("已删除 %d 条无主凭据，已修复 %d 条孤儿套餐绑定；修复只改动无主凭据与孤儿套餐绑定，不改动入站、规则与出站。", len(deleted), len(fixedPlans))
+	}
+	s.audit(r, "consistency.repair", strings.Join(kinds, ","), detail)
 	writeJSON(w, http.StatusOK, consistencyRepairResponse{
 		DeletedClientIDs: deleted,
 		DeletedCount:     len(deleted),
-		Message:          fmt.Sprintf("已删除 %d 条无主凭据；修复只删除无主凭据，不改动用户、入站、规则与出站。", len(deleted)),
+		FixedPlans:       fixedPlans,
+		FixedPlansCount:  len(fixedPlans),
+		Message:          message,
 	})
 }

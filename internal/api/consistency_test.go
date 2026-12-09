@@ -111,10 +111,10 @@ func TestConsistencyOrphanClientsRepair(t *testing.T) {
 
 	mux := consistencyMux(t, st)
 	c := mustGetConsistency(t, mux)
-	if len(c.Issues) != 4 {
-		t.Fatalf("issues = %d, want 4 fixed kinds", len(c.Issues))
+	if len(c.Issues) != 5 {
+		t.Fatalf("issues = %d, want 5 fixed kinds", len(c.Issues))
 	}
-	for i, want := range []string{"orphan_clients", "broken_routing_rules", "empty_inbounds", "users_without_credentials"} {
+	for i, want := range []string{"orphan_clients", "broken_routing_rules", "empty_inbounds", "users_without_credentials", "orphan_plan_bindings"} {
 		if c.Issues[i].Kind != want {
 			t.Fatalf("issues[%d].kind = %q, want %q", i, c.Issues[i].Kind, want)
 		}
@@ -294,8 +294,8 @@ func TestConsistencyRepairBadKindAndEmpty(t *testing.T) {
 		t.Fatalf("repair empty db: deleted_count=%d ids=%v, want 0/[]", rep.DeletedCount, rep.DeletedClientIDs)
 	}
 	c := mustGetConsistency(t, mux)
-	if len(c.Issues) != 4 {
-		t.Fatalf("issues = %d, want 4 fixed kinds even when empty", len(c.Issues))
+	if len(c.Issues) != 5 {
+		t.Fatalf("issues = %d, want 5 fixed kinds even when empty", len(c.Issues))
 	}
 	for _, iss := range c.Issues {
 		if iss.Count != 0 || len(iss.Items) != 0 {
