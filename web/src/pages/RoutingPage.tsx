@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import type { ReactNode } from 'react'
 import { api, AuthError } from '../api'
 import type { Inbound, InboundChain, Outbound, RouteTestResult, RoutingRule, Server, User } from '../types'
 import { ErrorBox, Loading, errText } from '../ui'
@@ -49,6 +50,253 @@ function targetBadge(r: RoutingRule, outbounds: Outbound[]) {
   return <span className="badge badge-info">{targetLabel(r, outbounds)}</span>
 }
 
+// --- 路由生效画布（ADR-029）---
+//
+// 只做展示：读 GET /servers/{id}/routing/canvas，按 first-match
+// 生效顺序画 入站 → 规则 → 出站。类型定义只活在这个文件里，
+// 不动 web/src/types.ts。
+interface CanvasRule extends RoutingRule {
+  target_label: string
+  user_label: string
+  shadowed: boolean
+  shadowed_by?: number | null
+}
+
+interface CanvasOutbound {
+  id?: number | null
+  name: string
+  kind: string
+  target_kind: 'freedom' | 'blackhole' | 'outbound'
+  rule_count: number
+  user_count: number
+  usernames: string[]
+}
+
+interface CanvasInbound {
+  id: number
+  name: string
+  protocol: string
+  port: number
+  enabled: boolean
+}
+
+interface RoutingCanvasData {
+  server_id: number
+  rules: CanvasRule[]
+  outbounds: CanvasOutbound[]
+  inbounds: CanvasInbound[]
+  chains: InboundChain[]
+}
+
+const CANVAS_W = 920
+const CANVAS_COL_X = [8, 320, 680]
+const CANVAS_COL_W = [220, 280, 232]
+const CANVAS_TOP = 30
+const CANVAS_PITCH = 56
+const CANVAS_NODE_H = 44
+
+function truncate(s: string, n: number): string {
+  return s.length > n ? s.slice(0, n - 1) + '…' : s
+}
+
+function RoutingCanvasSvg({ canvas }: { canvas: RoutingCanvasData }) {
+  const rows = Math.max(canvas.inbounds.length, canvas.rules.length, canvas.outbounds.length, 1)
+  const height = CANVAS_TOP + rows * CANVAS_PITCH + 12
+  const cy = (i: number) => CANVAS_TOP + i * CANVAS_PITCH + CANVAS_NODE_H / 2
+  const inboundRow = new Map(canvas.inbounds.map((ib, i) => [ib.id, i]))
+  const outboundRow = new Map<string, number>()
+  canvas.outbounds.forEach((o, i) => {
+    outboundRow.set(o.target_kind === 'outbound' ? `outbound:${o.id}` : o.target_kind, i)
+  })
+  const edgePath = (x1: number, y1: number, x2: number, y2: number) =>
+    `M ${x1} ${y1} C ${x1 + 60} ${y1}, ${x2 - 60} ${y2}, ${x2} ${y2}`
+  const nodeFill = (shadowed: boolean) => (shadowed ? 'var(--warn-bg)' : 'var(--surface-muted)')
+
+  return (
+    <svg
+      viewBox={`0 0 ${CANVAS_W} ${height}`}
+      width="100%"
+      role="img"
+      aria-label="路由生效画布：入站、规则与出站的生效关系"
+    >
+      <text x={CANVAS_COL_X[0]} y={16} style={{ fill: 'var(--muted)', fontSize: 12 }}>
+        入站
+      </text>
+      <text x={CANVAS_COL_X[1]} y={16} style={{ fill: 'var(--muted)', fontSize: 12 }}>
+        规则（按匹配顺序）
+      </text>
+      <text x={CANVAS_COL_X[2]} y={16} style={{ fill: 'var(--muted)', fontSize: 12 }}>
+        出站
+      </text>
+
+      {/* 规则的边：inbound 类规则从对应入站连到规则；所有规则连到目标出站。
+          已遮蔽的规则画虚线——它永远不会有流量。目标出站已删除的规则没有边。 */}
+      {canvas.rules.map((r, i) => {
+        const edges: ReactNode[] = []
+        const targetKey = r.target_kind === 'outbound' ? `outbound:${r.target_outbound_id}` : r.target_kind
+        const tRow = outboundRow.get(targetKey)
+        if (tRow != null) {
+          edges.push(
+            <path
+              key={`r-o-${r.id}`}
+              d={edgePath(CANVAS_COL_X[1] + CANVAS_COL_W[1], cy(i), CANVAS_COL_X[2], cy(tRow))}
+              fill="none"
+              style={{
+                stroke: 'var(--border-strong)',
+                strokeWidth: 1.5,
+                strokeDasharray: r.shadowed ? '4 3' : undefined,
+                opacity: r.shadowed ? 0.45 : 0.9,
+              }}
+            />,
+          )
+        }
+        if (r.kind === 'inbound' && r.inbound_id != null) {
+          const sRow = inboundRow.get(r.inbound_id)
+          if (sRow != null) {
+            edges.push(
+              <path
+                key={`i-r-${r.id}`}
+                d={edgePath(CANVAS_COL_X[0] + CANVAS_COL_W[0], cy(sRow), CANVAS_COL_X[1], cy(i))}
+                fill="none"
+                style={{
+                  stroke: 'var(--border-strong)',
+                  strokeWidth: 1.5,
+                  strokeDasharray: r.shadowed ? '4 3' : undefined,
+                  opacity: r.shadowed ? 0.45 : 0.9,
+                }}
+              />,
+            )
+          }
+        }
+        return edges
+      })}
+
+      {/* 转发链的边：入站直通目标出站，跳过所有规则（链的优先级最高）。
+          蓝色虚线，与规则边区分。 */}
+      {canvas.chains
+        .filter((c) => c.enabled)
+        .map((c) => {
+          const sRow = inboundRow.get(c.inbound_id)
+          const targetKey = c.target_kind === 'outbound' ? `outbound:${c.target_outbound_id}` : c.target_kind
+          const tRow = outboundRow.get(targetKey)
+          if (sRow == null || tRow == null) return null
+          return (
+            <path
+              key={`chain-${c.id}`}
+              d={edgePath(CANVAS_COL_X[0] + CANVAS_COL_W[0], cy(sRow), CANVAS_COL_X[2], cy(tRow))}
+              fill="none"
+              style={{ stroke: 'var(--accent)', strokeWidth: 1.5, strokeDasharray: '6 4', opacity: 0.7 }}
+            />
+          )
+        })}
+
+      {canvas.inbounds.map((ib, i) => (
+        <g key={`ib-${ib.id}`} opacity={ib.enabled ? 1 : 0.55}>
+          <rect
+            x={CANVAS_COL_X[0]}
+            y={CANVAS_TOP + i * CANVAS_PITCH}
+            width={CANVAS_COL_W[0]}
+            height={CANVAS_NODE_H}
+            rx={8}
+            style={{ fill: 'var(--surface-muted)', stroke: 'var(--border)' }}
+          />
+          <text
+            x={CANVAS_COL_X[0] + 10}
+            y={CANVAS_TOP + i * CANVAS_PITCH + 18}
+            style={{ fill: 'var(--text)', fontSize: 12, fontWeight: 600 }}
+          >
+            :{ib.port}（{ib.protocol}）
+          </text>
+          <text
+            x={CANVAS_COL_X[0] + 10}
+            y={CANVAS_TOP + i * CANVAS_PITCH + 36}
+            style={{ fill: 'var(--muted)', fontSize: 11 }}
+          >
+            {truncate(ib.name, 24)}
+          </text>
+        </g>
+      ))}
+
+      {canvas.rules.map((r, i) => (
+        <g key={`rule-${r.id}`} opacity={r.enabled ? 1 : 0.55}>
+          <rect
+            x={CANVAS_COL_X[1]}
+            y={CANVAS_TOP + i * CANVAS_PITCH}
+            width={CANVAS_COL_W[1]}
+            height={CANVAS_NODE_H}
+            rx={8}
+            style={{ fill: nodeFill(r.shadowed), stroke: 'var(--border)' }}
+          />
+          <text
+            x={CANVAS_COL_X[1] + 10}
+            y={CANVAS_TOP + i * CANVAS_PITCH + 18}
+            style={{ fill: 'var(--text)', fontSize: 12, fontWeight: 600 }}
+          >
+            #{i + 1} · {KIND_LABEL[r.kind]}
+          </text>
+          <text
+            x={CANVAS_COL_X[1] + 10}
+            y={CANVAS_TOP + i * CANVAS_PITCH + 36}
+            style={{ fill: 'var(--muted)', fontSize: 11 }}
+          >
+            {truncate(matchSummary(r), 26)}
+          </text>
+          {r.shadowed && (
+            <g>
+              <rect
+                x={CANVAS_COL_X[1] + CANVAS_COL_W[1] - 62}
+                y={CANVAS_TOP + i * CANVAS_PITCH + 6}
+                width={52}
+                height={16}
+                rx={8}
+                style={{ fill: 'var(--danger-bg)' }}
+              />
+              <text
+                x={CANVAS_COL_X[1] + CANVAS_COL_W[1] - 36}
+                y={CANVAS_TOP + i * CANVAS_PITCH + 18}
+                textAnchor="middle"
+                style={{ fill: 'var(--danger-text)', fontSize: 10 }}
+              >
+                已遮蔽
+              </text>
+            </g>
+          )}
+        </g>
+      ))}
+
+      {canvas.outbounds.map((o, i) => (
+        <g key={`ob-${o.target_kind}-${o.id ?? 'v'}`}>
+          <rect
+            x={CANVAS_COL_X[2]}
+            y={CANVAS_TOP + i * CANVAS_PITCH}
+            width={CANVAS_COL_W[2]}
+            height={CANVAS_NODE_H}
+            rx={8}
+            style={{
+              fill: o.target_kind === 'blackhole' ? 'var(--danger-bg)' : 'var(--surface-muted)',
+              stroke: 'var(--border)',
+            }}
+          />
+          <text
+            x={CANVAS_COL_X[2] + 10}
+            y={CANVAS_TOP + i * CANVAS_PITCH + 18}
+            style={{ fill: 'var(--text)', fontSize: 12, fontWeight: 600 }}
+          >
+            {truncate(o.name, 22)}
+          </text>
+          <text
+            x={CANVAS_COL_X[2] + 10}
+            y={CANVAS_TOP + i * CANVAS_PITCH + 36}
+            style={{ fill: 'var(--muted)', fontSize: 11 }}
+          >
+            {o.rule_count === 0 ? '无规则' : `${o.rule_count} 条规则 · ${truncate(o.usernames.join('、'), 22)}`}
+          </text>
+        </g>
+      ))}
+    </svg>
+  )
+}
+
 export default function RoutingPage({ onAuthError }: { onAuthError: () => void }) {
   const [servers, setServers] = useState<Server[]>([])
   const [serverId, setServerId] = useState<number>(1)
@@ -60,6 +308,9 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
   const [notice, setNotice] = useState('')
+  // 生效画布：默认展开；接口未接线或加载失败时只影响画布区。
+  const [canvas, setCanvas] = useState<RoutingCanvasData | null>(null)
+  const [canvasOpen, setCanvasOpen] = useState(true)
 
   // Rule form.
   const [editing, setEditing] = useState<RoutingRule | null>(null)
@@ -107,6 +358,15 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
       setInbounds(ibs)
       setChains(chs)
       setUsers(us)
+      try {
+        const c = await api.get<RoutingCanvasData>(`/api/v1/admin/servers/${serverId}/routing/canvas`)
+        setCanvas(c)
+      } catch (e) {
+        // 画布接口未接线（router.go 由父任务统一接线）或加载失败时，
+        // 画布区显示提示，规则表与测试器不受影响。
+        if (e instanceof AuthError) return onAuthError()
+        setCanvas(null)
+      }
     } catch (e) {
       if (e instanceof AuthError) return onAuthError()
       setErr(errText(e))
@@ -424,6 +684,49 @@ export default function RoutingPage({ onAuthError }: { onAuthError: () => void }
             </span>
           )}
         </div>
+      </div>
+
+      <div className="card">
+        <div className="row" style={{ justifyContent: 'space-between' }}>
+          <h3 style={{ margin: 0, flex: 1 }}>生效视图</h3>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setCanvasOpen((v) => !v)}
+            aria-expanded={canvasOpen}
+          >
+            {canvasOpen ? '收起 ▾' : '展开 ▸'}
+          </button>
+        </div>
+        {canvasOpen && (
+          <>
+            <p className="muted">
+              <small>
+                按 Xray first-match 的实际生效顺序画：左列入站 → 中列规则（数字 = 匹配顺序）→
+                右列出站。实线边是规则的走向；蓝色虚线边是转发链（入站直通出站，跳过所有规则）；
+                标「已遮蔽」的规则与更早的规则完全重复，永远不会命中。
+              </small>
+            </p>
+            {canvas == null ? (
+              <div className="empty">生效视图加载失败，刷新页面重试。</div>
+            ) : canvas.rules.length === 0 && canvas.inbounds.length === 0 ? (
+              <div className="empty">这台服务器还没有入站和规则，全部流量默认直连。</div>
+            ) : (
+              <>
+                <RoutingCanvasSvg canvas={canvas} />
+                {canvas.rules.some((r) => r.shadowed) && (
+                  <p className="muted">
+                    <small>
+                      有 {canvas.rules.filter((r) => r.shadowed).length}{' '}
+                      条规则被遮蔽：与更早的规则 kind、匹配值、入站完全相同，first-match
+                      下永远走不到。删掉或改掉它们可以减少误会。
+                    </small>
+                  </p>
+                )}
+              </>
+            )}
+          </>
+        )}
       </div>
 
       <h3>路由规则（按匹配顺序）</h3>
