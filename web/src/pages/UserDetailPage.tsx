@@ -4,6 +4,16 @@ import type { Client, Inbound, IssuedSubscription, Subscription, User, UserTraff
 import { fmtBytes, fmtDate, fmtGB, copyText } from '../lib'
 import { ErrorBox, Loading, errText } from '../ui'
 
+// Telegram 绑定（v0.3，ADR-035）：类型只写在本文件（types.ts 不动）。
+// 绑定码明文只在生成接口返回一次，之后只能重新生成。
+type TelegramBindingStatus = { bound: boolean; chat_id: number | null }
+type TelegramBindCode = {
+  bind_code: string
+  expires_at: string
+  bot_username?: string
+  deep_link?: string
+}
+
 export default function UserDetailPage({
   userId,
   onBack,
@@ -37,6 +47,13 @@ export default function UserDetailPage({
   const [clientSearch, setClientSearch] = useState('')
   const [clientStatus, setClientStatus] = useState<'all' | 'enabled' | 'disabled'>('all')
   const [subStatusFilter, setSubStatusFilter] = useState<'all' | 'active' | 'expired' | 'exhausted'>('all')
+  // Telegram 绑定（v0.3，ADR-035）：绑定状态、刚生成的绑定码（只显示
+  // 一次）、吊销时是否同时通知用户。
+  const [tgStatus, setTgStatus] = useState<TelegramBindingStatus | null>(null)
+  const [tgCode, setTgCode] = useState<TelegramBindCode | null>(null)
+  const [tgErr, setTgErr] = useState('')
+  const [tgBusy, setTgBusy] = useState(false)
+  const [revokeNotify, setRevokeNotify] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -59,6 +76,13 @@ export default function UserDetailPage({
         setTraffic(await api.get<UserTraffic>(`/api/v1/admin/users/${userId}/traffic`))
       } catch {
         setTraffic(null)
+      }
+      // Telegram 绑定状态（ADR-035）：失败不影响页面其余部分——
+      // 接口未接线时这里只显示“加载失败”。
+      try {
+        setTgStatus(await api.get<TelegramBindingStatus>(`/api/v1/admin/users/${userId}/telegram`))
+      } catch {
+        setTgStatus(null)
       }
       // Display names live on nodes (the inbound is the source of truth,
       // the node carries the subscription-facing name — doc §4).
@@ -164,12 +188,52 @@ export default function UserDetailPage({
   async function revoke(id: number) {
     if (!window.confirm('吊销这个订阅 token？吊销后用它拉订阅会立即返回 404，无法恢复，只能重新签发。')) return
     try {
-      await api.post(`/api/v1/admin/subscriptions/${id}/revoke`, {})
-      setNotice('已吊销：该订阅地址立即返回 404。')
+      const res = await api.post<{ telegram_notified?: boolean }>(
+        `/api/v1/admin/subscriptions/${id}/revoke`,
+        { notify_telegram: revokeNotify },
+      )
+      setNotice(
+        `已吊销：该订阅地址立即返回 404。${res.telegram_notified ? '已通过 Telegram 通知用户。' : ''}`,
+      )
       await load()
     } catch (e) {
       if (e instanceof AuthError) return onAuthError()
       setErr(errText(e))
+    }
+  }
+
+  // Telegram 绑定（ADR-035）：生成绑定码（明文只显示一次）、解绑。
+  async function genBindCode() {
+    setTgErr('')
+    setTgBusy(true)
+    try {
+      const r = await api.post<TelegramBindCode>(
+        `/api/v1/admin/users/${userId}/telegram/bind-code`,
+        {},
+      )
+      setTgCode(r)
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setTgErr(errText(e))
+    } finally {
+      setTgBusy(false)
+    }
+  }
+
+  async function unbindTelegram() {
+    if (!window.confirm('解除该用户的 Telegram 绑定？解绑后重置通知将不再发送到该会话。')) return
+    setTgErr('')
+    setTgBusy(true)
+    try {
+      await api.del(`/api/v1/admin/users/${userId}/telegram`)
+      setTgCode(null)
+      setTgStatus({ bound: false, chat_id: null })
+      setNotice('已解除 Telegram 绑定。')
+    } catch (e) {
+      if (e instanceof AuthError) return onAuthError()
+      setTgErr(errText(e))
+    } finally {
+      setTgBusy(false)
     }
   }
 
@@ -265,6 +329,57 @@ export default function UserDetailPage({
         {' '}· 到期 {fmtDate(user.expires_at)} · 流量上限{' '}
         {user.traffic_limit_bytes > 0 ? fmtGB(user.traffic_limit_bytes) : '不限量'}
       </p>
+
+      <h3>Telegram 绑定</h3>
+      {tgStatus === null ? (
+        <p className="muted">绑定状态加载失败：接口可能尚未接线，刷新页面重试。</p>
+      ) : tgStatus.bound ? (
+        <p className="muted">
+          已绑定，chat_id：<code>{tgStatus.chat_id}</code>。重置密码、流量或吊销订阅时可勾选 Telegram 通知用户。{' '}
+          <button className="btn btn-ghost btn-sm" onClick={() => void unbindTelegram()} disabled={tgBusy}>
+            解绑
+          </button>
+        </p>
+      ) : (
+        <>
+          <p className="muted">
+            未绑定。生成绑定码后发给用户，让他在 Telegram 里打开链接或给机器人发送 /start 绑定码，15 分钟内有效。
+          </p>
+          <div className="row">
+            <button className="btn" onClick={() => void genBindCode()} disabled={tgBusy}>
+              {tgBusy ? '生成中…' : '生成绑定码'}
+            </button>
+            <button className="btn btn-ghost" onClick={() => void load()}>
+              刷新状态
+            </button>
+          </div>
+        </>
+      )}
+      {tgCode && (
+        <div className="warn" role="alert">
+          <strong>⚠ 绑定码只显示一次！</strong>
+          <p>把绑定码或链接发给用户，15 分钟内有效，过期需重新生成。关闭本框或离开本页后就再也看不到了。</p>
+          <label className="field">
+            <span>绑定码</span>
+            <input readOnly value={tgCode.bind_code} onFocus={(e) => e.target.select()} />
+          </label>
+          <div className="row">
+            <button className="btn" onClick={() => copy(tgCode.bind_code, '绑定码')}>
+              复制绑定码
+            </button>
+            {tgCode.deep_link && (
+              <a className="btn btn-ghost" href={tgCode.deep_link} target="_blank" rel="noreferrer">
+                打开 Telegram 绑定链接
+              </a>
+            )}
+            <button className="btn btn-ghost" onClick={() => setTgCode(null)}>
+              我已发送
+            </button>
+          </div>
+          {copied && <p className="muted">{copied}</p>}
+        </div>
+      )}
+      <ErrorBox msg={tgErr} onClose={() => setTgErr('')} />
 
       <h3>流量（30 天套餐窗口）</h3>
       {traffic === null ? (
@@ -525,6 +640,14 @@ export default function UserDetailPage({
             <span className="muted">
               共 {subs.length} 个订阅，筛选出 {visibleSubs.length} 个
             </span>
+            <label className="muted">
+              <input
+                type="checkbox"
+                checked={revokeNotify}
+                onChange={(e) => setRevokeNotify(e.target.checked)}
+              />{' '}
+              吊销时同时 Telegram 通知用户
+            </label>
           </div>
           {visibleSubs.length === 0 ? (
             <div className="empty">没有匹配的订阅，换个筛选条件试试。</div>

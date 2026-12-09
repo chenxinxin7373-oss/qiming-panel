@@ -431,6 +431,10 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("POST /telegram/settings", s.handleTelegramSettings)
 	admin.HandleFunc("POST /telegram/test", s.handleTelegramTest)
 	admin.HandleFunc("POST /telegram/notify", s.handleTelegramNotify)
+	// Telegram user binding (v0.3, ADR-035).
+	admin.HandleFunc("POST /users/{id}/telegram/bind-code", s.handleTelegramBindCode)
+	admin.HandleFunc("GET /users/{id}/telegram", s.handleTelegramBindingStatus)
+	admin.HandleFunc("DELETE /users/{id}/telegram", s.handleTelegramUnbind)
 	// TOTP two-factor auth + persistent sessions (v0.2, ADR-021).
 	// The verify endpoints are rate-limited like login: a 6-digit
 	// code must not be brute-forceable.

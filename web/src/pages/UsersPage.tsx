@@ -37,6 +37,10 @@ export default function UsersPage({
   const [pwUser, setPwUser] = useState<User | null>(null)
   const [pw, setPw] = useState('')
   const [pwErr, setPwErr] = useState('')
+  // 重置通知（v0.3, ADR-035）：改密码与重置流量的 Telegram 通知勾选，
+  // 默认关；与 UserDetailPage 的吊销勾选同一模式。
+  const [notifyPw, setNotifyPw] = useState(false)
+  const [notifyTraffic, setNotifyTraffic] = useState(false)
   // 用户列表工具栏：客户端搜索（用户名 / 套餐）+ 状态筛选 + 排序。
   const [userSearch, setUserSearch] = useState('')
   const [userStatus, setUserStatus] = useState<'all' | 'normal' | 'over' | 'expiring' | 'disabled'>('all')
@@ -159,8 +163,13 @@ export default function UsersPage({
     setRenewBusy(u.id)
     setErr('')
     try {
-      const res = await api.post<{ deleted_rows: number }>(`/api/v1/admin/users/${u.id}/reset-traffic`, {})
-      setNotice(`用户 ${u.username} 的流量已重置（清掉 ${res.deleted_rows} 行用量记录）。`)
+      const res = await api.post<{ deleted_rows: number; telegram_notified?: boolean }>(
+        `/api/v1/admin/users/${u.id}/reset-traffic`,
+        { notify_telegram: notifyTraffic },
+      )
+      setNotice(
+        `用户 ${u.username} 的流量已重置（清掉 ${res.deleted_rows} 行用量记录）。${res.telegram_notified ? '已通过 Telegram 通知用户。' : ''}`,
+      )
       await load()
     } catch (err) {
       if (err instanceof AuthError) return onAuthError()
@@ -285,10 +294,14 @@ export default function UsersPage({
     if (!pwUser) return
     if (pw.length < 8) return setPwErr('新密码至少 8 位')
     try {
-      await api.post(`/api/v1/admin/users/${pwUser.id}/password`, { password: pw })
+      const res = await api.post<{ telegram_notified?: boolean }>(`/api/v1/admin/users/${pwUser.id}/password`, {
+        password: pw,
+        notify_telegram: notifyPw,
+      })
       setPwUser(null)
       setPw('')
-      setNotice(`用户 ${pwUser.username} 的密码已修改。`)
+      setNotifyPw(false)
+      setNotice(`用户 ${pwUser.username} 的密码已修改。${res.telegram_notified ? '已通过 Telegram 通知用户。' : ''}`)
     } catch (err) {
       if (err instanceof AuthError) return onAuthError()
       setPwErr(errText(err))
@@ -711,6 +724,14 @@ export default function UsersPage({
                           >
                             重置流量
                           </button>
+                          <label className="muted">
+                            <input
+                              type="checkbox"
+                              checked={notifyTraffic}
+                              onChange={(e) => setNotifyTraffic(e.target.checked)}
+                            />{' '}
+                            同时 Telegram 通知
+                          </label>
                         </td>
                       )}
                       <td className="row">
@@ -726,6 +747,7 @@ export default function UsersPage({
                             setPwUser(u)
                             setPw('')
                             setPwErr('')
+                            setNotifyPw(false)
                           }}
                         >
                           改密码
@@ -808,6 +830,10 @@ export default function UsersPage({
           <label className="field">
             <span>新密码（至少 8 位）</span>
             <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} required />
+          </label>
+          <label className="muted">
+            <input type="checkbox" checked={notifyPw} onChange={(e) => setNotifyPw(e.target.checked)} />{' '}
+            同时 Telegram 通知用户
           </label>
           <ErrorBox msg={pwErr} />
           <div className="row">

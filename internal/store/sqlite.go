@@ -442,10 +442,15 @@ func scanUser(row *sql.Row) (*core.User, error) {
 	var planID, origPlanID sql.NullInt64
 	var expires, totpEnabledAt, downgradedAt, graceExpiresAt sql.NullTime
 	var totpEnabled int
+	// Telegram 绑定 (v0.3, ADR-035): 全是 NULL 列，旧行读出为 nil/""。
+	var tgChatID sql.NullInt64
+	var tgHash sql.NullString
+	var tgExpires sql.NullTime
 	err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.Status,
 		&planID, &expires, &u.TrafficLimitBytes, &u.TrafficResetDay,
 		&origPlanID, &downgradedAt, &graceExpiresAt,
 		&u.TOTPSecretEnc, &u.TOTPPendingSecretEnc, &totpEnabled, &totpEnabledAt,
+		&tgChatID, &tgHash, &tgExpires,
 		&u.CreatedAt, &u.UpdatedAt)
 	if err != nil {
 		return nil, err
@@ -457,10 +462,15 @@ func scanUser(row *sql.Row) (*core.User, error) {
 	u.GraceExpiresAt = ptrTime(graceExpiresAt)
 	u.TOTPEnabled = totpEnabled != 0
 	u.TOTPEnabledAt = ptrTime(totpEnabledAt)
+	u.TelegramChatID = ptrInt64(tgChatID)
+	if tgHash.Valid {
+		u.TelegramBindCodeHash = tgHash.String
+	}
+	u.TelegramBindExpiresAt = ptrTime(tgExpires)
 	return &u, nil
 }
 
-const userCols = `id,username,password_hash,role,status,plan_id,expires_at,traffic_limit_bytes,traffic_reset_day,original_plan_id,downgraded_at,grace_expires_at,totp_secret_enc,totp_pending_secret_enc,totp_enabled,totp_enabled_at,created_at,updated_at`
+const userCols = `id,username,password_hash,role,status,plan_id,expires_at,traffic_limit_bytes,traffic_reset_day,original_plan_id,downgraded_at,grace_expires_at,totp_secret_enc,totp_pending_secret_enc,totp_enabled,totp_enabled_at,telegram_chat_id,telegram_bind_code_hash,telegram_bind_expires_at,created_at,updated_at`
 
 func (s *SQLiteStore) GetUserByID(ctx context.Context, id int64) (*core.User, error) {
 	return scanUser(s.db.QueryRowContext(ctx,
@@ -485,10 +495,14 @@ func (s *SQLiteStore) ListUsers(ctx context.Context) ([]core.User, error) {
 		var planID, origPlanID sql.NullInt64
 		var expires, totpEnabledAt, downgradedAt, graceExpiresAt sql.NullTime
 		var totpEnabled int
+		var tgChatID sql.NullInt64
+		var tgHash sql.NullString
+		var tgExpires sql.NullTime
 		if err := rows.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.Status,
 			&planID, &expires, &u.TrafficLimitBytes, &u.TrafficResetDay,
 			&origPlanID, &downgradedAt, &graceExpiresAt,
 			&u.TOTPSecretEnc, &u.TOTPPendingSecretEnc, &totpEnabled, &totpEnabledAt,
+			&tgChatID, &tgHash, &tgExpires,
 			&u.CreatedAt, &u.UpdatedAt); err != nil {
 			return nil, err
 		}
@@ -499,17 +513,30 @@ func (s *SQLiteStore) ListUsers(ctx context.Context) ([]core.User, error) {
 		u.GraceExpiresAt = ptrTime(graceExpiresAt)
 		u.TOTPEnabled = totpEnabled != 0
 		u.TOTPEnabledAt = ptrTime(totpEnabledAt)
+		u.TelegramChatID = ptrInt64(tgChatID)
+		if tgHash.Valid {
+			u.TelegramBindCodeHash = tgHash.String
+		}
+		u.TelegramBindExpiresAt = ptrTime(tgExpires)
 		out = append(out, u)
 	}
 	return out, rows.Err()
 }
 
 func (s *SQLiteStore) UpdateUser(ctx context.Context, u *core.User) error {
+	// Telegram 绑定列 (v0.3, ADR-035) 随用户行一起写回：调用方都先
+	// 读出完整用户再改（GetUserByID / ListUsers），所以这里写回的
+	// 是读出的原值，不会清掉别人的绑定。
+	tgHash := sql.NullString{}
+	if u.TelegramBindCodeHash != "" {
+		tgHash = sql.NullString{String: u.TelegramBindCodeHash, Valid: true}
+	}
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE users SET username=?,password_hash=?,role=?,status=?,plan_id=?,expires_at=?,traffic_limit_bytes=?,traffic_reset_day=?,original_plan_id=?,downgraded_at=?,grace_expires_at=?,totp_secret_enc=?,totp_pending_secret_enc=?,totp_enabled=?,totp_enabled_at=?,updated_at=datetime('now') WHERE id=?`,
+		`UPDATE users SET username=?,password_hash=?,role=?,status=?,plan_id=?,expires_at=?,traffic_limit_bytes=?,traffic_reset_day=?,original_plan_id=?,downgraded_at=?,grace_expires_at=?,totp_secret_enc=?,totp_pending_secret_enc=?,totp_enabled=?,totp_enabled_at=?,telegram_chat_id=?,telegram_bind_code_hash=?,telegram_bind_expires_at=?,updated_at=datetime('now') WHERE id=?`,
 		u.Username, u.PasswordHash, u.Role, u.Status, nullInt64(u.PlanID), nullTime(u.ExpiresAt),
 		u.TrafficLimitBytes, u.TrafficResetDay, nullInt64(u.OriginalPlanID), nullTime(u.DowngradedAt), nullTime(u.GraceExpiresAt), u.TOTPSecretEnc, u.TOTPPendingSecretEnc,
-		boolToInt(u.TOTPEnabled), nullTime(u.TOTPEnabledAt), u.ID)
+		boolToInt(u.TOTPEnabled), nullTime(u.TOTPEnabledAt),
+		nullInt64(u.TelegramChatID), tgHash, nullTime(u.TelegramBindExpiresAt), u.ID)
 	return err
 }
 

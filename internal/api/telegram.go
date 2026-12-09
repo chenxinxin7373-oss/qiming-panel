@@ -115,6 +115,12 @@ func (s *Server) telegramClient(token string) *telegram.Client {
 // telegramBot builds the dispatcher with the panel's command
 // handlers. The handlers read live store state on every command —
 // a /status reply is never a stale snapshot.
+//
+// 注意（v0.3, ADR-035）："/start" 与 "/unbind" 不走这里的 map——
+// Bot.HandleUpdate 硬编码了 /start 的固定文案、且未知命令先过管理
+// 员白名单，所以带码的 /start 与 /unbind 由 runTelegramPollLoop 经
+// telegramDispatchUpdate 拦截（见 telegram_binding.go）；map 里
+// 的 "/start" 占位永不被调到，留着只为 HelpText 列出它。
 func (s *Server) newTelegramBot(client *telegram.Client, admins []int64) *telegram.Bot {
 	return telegram.NewBot(client, admins, map[string]telegram.CommandFunc{
 		"/status":  s.telegramCmdStatus,
@@ -163,10 +169,7 @@ func (s *Server) startTelegramBotLocked() {
 	if pollTimeout <= 0 {
 		pollTimeout = 30 * time.Second
 	}
-	go (&telegram.Poller{
-		Client: client, Bot: bot, Timeout: pollTimeout, RetryWait: 5 * time.Second,
-		OnError: func(err error) { log.Printf("telegram: poller: %v", err) },
-	}).Run(ctx)
+	go s.runTelegramPollLoop(ctx, client, bot, pollTimeout)
 	// Prove the token at startup (async — a bad token must not
 	// block boot, but the operator should see it in the log).
 	go func() {

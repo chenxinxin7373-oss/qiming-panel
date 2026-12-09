@@ -57,8 +57,14 @@ type User struct {
 	TOTPSecretEnc        string     `json:"-"`
 	TOTPPendingSecretEnc string     `json:"-"`
 	TOTPEnabledAt        *time.Time `json:"totp_enabled_at,omitempty"`
-	CreatedAt            time.Time  `json:"created_at"`
-	UpdatedAt            time.Time  `json:"updated_at"`
+	// Telegram 绑定 (v0.3, ADR-035): chat_id 供重置通知用；绑定码
+	// 只存 SHA-256 hash + 过期时间，永不进 JSON（hash 绝不向前端
+	// 输出，明文码只在生成接口返回一次）。
+	TelegramChatID        *int64     `json:"telegram_chat_id,omitempty"`
+	TelegramBindCodeHash  string     `json:"-"`
+	TelegramBindExpiresAt *time.Time `json:"-"`
+	CreatedAt             time.Time  `json:"created_at"`
+	UpdatedAt             time.Time  `json:"updated_at"`
 }
 
 // Session — sessions table (v0.2, ADR-021): one login session. Only

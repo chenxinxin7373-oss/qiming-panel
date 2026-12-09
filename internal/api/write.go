@@ -47,6 +47,32 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
+// decodeOptionalNotifyFlag reads an optional {"notify_telegram": bool}
+// body (v0.3, ADR-035). The reset-traffic / revoke handlers never read
+// a body before, so an empty body must stay valid — old clients and
+// bare curl calls keep working; only a non-empty, invalid body is a 400.
+func decodeOptionalNotifyFlag(w http.ResponseWriter, r *http.Request) (bool, bool) {
+	if r.Body == nil {
+		return false, true
+	}
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return false, false
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return false, true
+	}
+	var req struct {
+		NotifyTelegram bool `json:"notify_telegram"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		http.Error(w, "bad request: invalid JSON", http.StatusBadRequest)
+		return false, false
+	}
+	return req.NotifyTelegram, true
+}
+
 // decodePatchFields decodes a PATCH body into per-field raw JSON so the
 // handler can tell "absent" from "explicitly null".
 func decodePatchFields(w http.ResponseWriter, r *http.Request) (map[string]json.RawMessage, bool) {
@@ -1564,6 +1590,12 @@ func (s *Server) handleRevokeSubscription(w http.ResponseWriter, r *http.Request
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	// Optional body {"notify_telegram": true} (v0.3, ADR-035): parsed
+	// before mutating, so a bad body fails before the revoke lands.
+	notify, ok := decodeOptionalNotifyFlag(w, r)
+	if !ok {
+		return
+	}
 	sub, err := s.Store.GetSubscriptionByID(r.Context(), id)
 	if err != nil {
 		http.Error(w, "subscription not found", http.StatusNotFound)
@@ -1573,9 +1605,25 @@ func (s *Server) handleRevokeSubscription(w http.ResponseWriter, r *http.Request
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	s.audit(r, "subscription.revoke", fmt.Sprintf("subscription:%d", id),
-		fmt.Sprintf("user:%d", sub.UserID))
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "revoked": true})
+	// Best-effort Telegram notice after a successful revoke: it never
+	// fails the revoke, and the message carries no secret — the user
+	// re-issues from the panel.
+	notified, reason := false, ""
+	if notify {
+		if u, err := s.Store.GetUserByID(r.Context(), sub.UserID); err == nil {
+			notified, reason = s.notifyUserTelegram(r.Context(), u, "您的订阅凭据已被管理员吊销，请重新获取订阅地址。")
+		} else {
+			reason = "用户不存在"
+		}
+	}
+	detail := fmt.Sprintf("user:%d telegram_notified=%v", sub.UserID, notified)
+	if reason != "" {
+		detail += " (" + reason + ")"
+	}
+	s.audit(r, "subscription.revoke", fmt.Sprintf("subscription:%d", id), detail)
+	resp := map[string]any{"id": id, "revoked": true}
+	attachTelegramNotifyResult(resp, notified, reason)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // --- password change (separate from PATCH: the password never travels
@@ -1583,6 +1631,10 @@ func (s *Server) handleRevokeSubscription(w http.ResponseWriter, r *http.Request
 
 type changePasswordRequest struct {
 	Password string `json:"password"`
+	// NotifyTelegram (v0.3, ADR-035): also notify the user over Telegram
+	// after the password change. Default false; the notice never
+	// contains the new password.
+	NotifyTelegram bool `json:"notify_telegram"`
 }
 
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
@@ -1614,8 +1666,21 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	s.audit(r, "user.password_change", u.Username, "")
-	writeJSON(w, http.StatusOK, map[string]any{"id": u.ID, "updated": true})
+	// Best-effort Telegram notice after a successful change (see
+	// notifyUserTelegram: never fails the reset, never carries the
+	// new password).
+	notified, reason := false, ""
+	if req.NotifyTelegram {
+		notified, reason = s.notifyUserTelegram(r.Context(), u, "您的登录密码已被管理员重置。")
+	}
+	detail := fmt.Sprintf("telegram_notified=%v", notified)
+	if reason != "" {
+		detail += " (" + reason + ")"
+	}
+	s.audit(r, "user.password_change", u.Username, detail)
+	resp := map[string]any{"id": u.ID, "updated": true}
+	attachTelegramNotifyResult(resp, notified, reason)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // --- user update / disable ---
@@ -1845,6 +1910,13 @@ func (s *Server) handleResetUserTraffic(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	// Optional body {"notify_telegram": true} (v0.3, ADR-035): parsed
+	// before mutating; an empty body stays valid (see
+	// decodeOptionalNotifyFlag).
+	notify, ok := decodeOptionalNotifyFlag(w, r)
+	if !ok {
+		return
+	}
 	u, err := s.Store.GetUserByID(r.Context(), userID)
 	if err != nil {
 		http.Error(w, "user not found", http.StatusNotFound)
@@ -1859,8 +1931,20 @@ func (s *Server) handleResetUserTraffic(w http.ResponseWriter, r *http.Request) 
 	delete(s.overLimitCut, userID)
 	s.scannerMu.Unlock()
 	s.markUserInboundsPending(r.Context(), userID)
-	s.audit(r, "user.traffic_reset", u.Username, fmt.Sprintf("deleted %d traffic rows", n))
-	writeJSON(w, http.StatusOK, map[string]any{"user_id": userID, "deleted_rows": n})
+	// Best-effort Telegram notice after a successful reset (see
+	// notifyUserTelegram: never fails the reset).
+	notified, reason := false, ""
+	if notify {
+		notified, reason = s.notifyUserTelegram(r.Context(), u, "您的流量用量已被管理员重置。")
+	}
+	detail := fmt.Sprintf("deleted %d traffic rows telegram_notified=%v", n, notified)
+	if reason != "" {
+		detail += " (" + reason + ")"
+	}
+	s.audit(r, "user.traffic_reset", u.Username, detail)
+	resp := map[string]any{"user_id": userID, "deleted_rows": n}
+	attachTelegramNotifyResult(resp, notified, reason)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // DELETE /admin/users/{id} — soft-disable only, never a physical delete
